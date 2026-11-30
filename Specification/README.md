@@ -41,3 +41,4 @@ still needs verification.
 | 10 | Packaging and release qualification | [Plan](Parts/Part-10/PLAN.md) | [Handoff](Parts/Part-10/HANDOFF.md) |
 | 11 | Desktop behavior and session preferences | [Plan](Parts/Part-11/PLAN.md) | |
 | 12 | Desktop workflow and fullscreen input | [Plan](Parts/Part-12/PLAN.md) | [Handoff](Parts/Part-12/HANDOFF.md) |
+| 13 | Desktop behavior and background computer use | [Plan](Parts/Part-13/PLAN.md) | |
