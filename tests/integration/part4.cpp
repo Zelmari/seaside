@@ -36,6 +36,10 @@
 #include <wayland-client.h>
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
+extern "C" {
+#include <wlr/types/wlr_data_control_v1.h>
+#include <wlr/types/wlr_data_device.h>
+}
 
 extern "C" wl_event_source *__real_wl_event_loop_add_timer(wl_event_loop *loop,
                                                            wl_event_loop_timer_func_t callback,
@@ -186,6 +190,7 @@ struct Client {
     std::uint32_t decoration_mode = 0;
     zwlr_layer_shell_v1 *layers = nullptr;
     wl_data_device_manager *data_devices = nullptr;
+    bool clipboard_control_available = false;
     wl_seat *seat = nullptr;
     wl_keyboard *keyboard = nullptr;
     wl_pointer *pointer = nullptr;
@@ -417,6 +422,8 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     } else if (std::strcmp(interface, wl_data_device_manager_interface.name) == 0 && version >= 3) {
         client.data_devices = static_cast<wl_data_device_manager *>(
             wl_registry_bind(registry, name, &wl_data_device_manager_interface, 3));
+    } else if (std::strcmp(interface, "zwlr_data_control_manager_v1") == 0) {
+        client.clipboard_control_available = true;
     } else if (std::strcmp(interface, wl_seat_interface.name) == 0 && version >= 5) {
         if (++client.seat_globals == client.seat_index) {
             client.seat =
@@ -777,7 +784,8 @@ bool run_workspace_launch(const Fixture &fixture) {
     auto right = fixture.output();
     REQUIRE(left && right);
     auto capture = seaside::OutputCapture::create(fixture.display);
-    REQUIRE(capture);
+    REQUIRE(capture && wlr_data_device_manager_create(fixture.display));
+    REQUIRE(wlr_data_control_manager_v1_create(fixture.display));
     auto &desktop = fixture.desktop;
     REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
     REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
@@ -788,6 +796,7 @@ bool run_workspace_launch(const Fixture &fixture) {
     Connection connection(fixture.display);
     Client foreground;
     REQUIRE(connection.connect(foreground) && foreground.layers && foreground.activation);
+    REQUIRE(foreground.data_devices && foreground.clipboard_control_available);
     REQUIRE(connection.open(foreground));
     REQUIRE(connection.attach(foreground, ordinary_width, ordinary_height, true, red));
     const auto foreground_id = desktop.keyboard_window();
@@ -796,7 +805,8 @@ bool run_workspace_launch(const Fixture &fixture) {
     auto result = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
     Client app;
     REQUIRE(connection.connect_background(app, 2, [result](auto reply) { *result = reply; }));
-    REQUIRE(!app.layers && !app.activation);
+    REQUIRE(!app.layers && !app.activation && !app.clipboard_control_available);
+    REQUIRE(app.data_devices);
     REQUIRE(connection.open(app));
     REQUIRE(!*result && desktop.keyboard_window() == foreground_id);
     REQUIRE(windows.state().workspace(2)->windows.size() == 1);
