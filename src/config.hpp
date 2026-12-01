@@ -97,6 +97,7 @@ struct Config {
     } power;
     struct Monitors {
         std::optional<OutputSelector> primary;
+        std::optional<std::vector<OutputSelector>> left_to_right;
         MonitorSettings defaults;
         std::vector<MonitorOverride> output;
         bool operator==(const Monitors &) const = default;

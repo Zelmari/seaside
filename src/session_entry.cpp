@@ -784,6 +784,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 throw;
             }
             reposition_capture();
+            input_->refresh_pointer();
         }
         if (wallpaper) {
             scene_.set_wallpaper(std::move(*wallpaper));

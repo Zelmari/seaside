@@ -408,7 +408,8 @@ class Validator {
 
 void parse_monitors(Validator &v, const toml::table &table, Config::Monitors &target) {
     v.keys(table,
-           {"primary", "resolution", "refresh_rate", "scale", "rotation", "position", "output"},
+           {"primary", "left_to_right", "resolution", "refresh_rate", "scale", "rotation",
+            "position", "output"},
            "monitors");
     if (auto primary = v.string(table.get("primary"), "monitors.primary")) {
         if (*primary != "auto") {
@@ -417,6 +418,31 @@ void parse_monitors(Validator &v, const toml::table &table, Config::Monitors &ta
                 target.primary = std::move(*parsed);
             else
                 v.fail(table.get("primary"), "monitors.primary", parsed.error().message);
+        }
+    }
+    if (const auto *node = table.get("left_to_right")) {
+        constexpr auto field = "monitors.left_to_right";
+        const auto *array = node->as_array();
+        if (!array) {
+            v.fail(node, field, "Expected an array of output selectors");
+            return;
+        }
+        std::set<std::string> seen;
+        auto &order = target.left_to_right.emplace();
+        for (const auto &item : *array) {
+            auto value = v.string(&item, field);
+            if (!value)
+                return;
+            auto selector = parse_output_selector(*value);
+            if (!selector) {
+                v.fail(&item, field, selector.error().message);
+                return;
+            }
+            if (!seen.insert(std::move(*value)).second) {
+                v.fail(&item, field, "Duplicate output selector");
+                return;
+            }
+            order.push_back(std::move(*selector));
         }
     }
     target.defaults.resolution = v.resolution(table.get("resolution"), "monitors.resolution");

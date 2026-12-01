@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <linux/input-event-codes.h>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -45,9 +46,10 @@ struct FixtureDrm final : DrmOutputControl {
         return true;
     }
 
-    bool select_mode(wlr_output &, DrmOutputSettings &settings) const override {
-        settings.width = 160;
-        settings.height = 90;
+    bool select_mode(wlr_output &output, DrmOutputSettings &settings) const override {
+        const auto &display = descriptions.at(&output);
+        settings.width = display.preferred_width;
+        settings.height = display.preferred_height;
         settings.refresh_millihz = 60000;
         return true;
     }
@@ -548,6 +550,11 @@ TEST_F(OutputTrial, UsesModelAndModeHistoryAndKeepsDuplicateSerialsDistinct) {
     const auto invalid = outputs->apply(config);
     ASSERT_FALSE(invalid);
     EXPECT_EQ(invalid.error().field, "monitors.primary");
+    config.monitors.left_to_right = std::vector{*config.monitors.primary};
+    config.monitors.primary.reset();
+    const auto ambiguous_order = outputs->apply(config);
+    ASSERT_FALSE(ambiguous_order);
+    EXPECT_EQ(ambiguous_order.error().field, "monitors.left_to_right");
 
     detach(second, "right");
     second = make_output();
@@ -583,6 +590,136 @@ TEST_F(OutputTrial, PlacesFractionalRotatedOutputsUsingTransformedDimensions) {
     ASSERT_TRUE(outputs->apply(config));
     EXPECT_EQ(desktop->output_bounds(part3_output_handle(right.get())),
               (WindowRect{60, 0, 60, 106}));
+}
+
+TEST_F(OutputTrial, ReloadsRowOrderWithoutChangingPrimaryWorkspaces) {
+    auto primary = make_output();
+    auto secondary = make_output();
+    ASSERT_TRUE(primary && secondary);
+    auto secondary_mode = standard_display;
+    secondary_mode.preferred_width = 200;
+    secondary_mode.preferred_height = 120;
+    ASSERT_NO_FATAL_FAILURE(attach(primary.get(), "DP-1", 0, "main"));
+    ASSERT_NO_FATAL_FAILURE(attach(secondary.get(), "HDMI-A-1", 160, "side", secondary_mode));
+    auto *primary_handle = part3_output_handle(primary.get());
+    auto *secondary_handle = part3_output_handle(secondary.get());
+    const auto primary_id = connected("DP-1").id;
+    const auto secondary_id = connected("HDMI-A-1").id;
+    const auto &windows = desktop->windows();
+    const std::string header = "[monitors]\nprimary='connector:DP-1'\n";
+    const std::string scaled =
+        "[[monitors.output]]\nmatch='identity:side'\nscale=1.25\nrotation=90\n";
+    const auto reversed = header + "left_to_right=['identity:side','connector:DP-1']\n" + scaled;
+    const auto reversed_config = parse_config(reversed);
+    ASSERT_TRUE(reversed_config);
+    ASSERT_NO_FATAL_FAILURE(replace(reversed));
+    ASSERT_TRUE(wait([&] { return desktop->output_bounds(primary_handle).x == 96; }));
+    EXPECT_EQ(outputs->primary()->id, primary_id);
+    EXPECT_EQ(desktop->output_bounds(secondary_handle), (WindowRect{0, 0, 96, 160}));
+    EXPECT_EQ(desktop->output_bounds(primary_handle), (WindowRect{96, 0, 160, 90}));
+    EXPECT_EQ(windows.focused_output(), primary_id);
+    EXPECT_EQ(windows.workspace_owner(1), primary_id);
+    EXPECT_EQ(windows.workspace_owner(6), secondary_id);
+
+    const auto bounds = [this](wlr_output *handle) {
+        const auto rect = desktop->output_bounds(handle);
+        return seaside_cursor_box{rect.x, rect.y, rect.width, rect.height};
+    };
+    const auto left = bounds(secondary_handle);
+    const auto right = bounds(primary_handle);
+    const auto east = seaside_cursor_route_relative(left, {95, 80}, {97, 80}, &right);
+    EXPECT_EQ(east.x, 97);
+    EXPECT_EQ(east.y, 45);
+    const auto west = seaside_cursor_route_relative(right, east, {95, east.y}, &left);
+    EXPECT_EQ(west.x, 95);
+    EXPECT_EQ(west.y, 80);
+    desktop->button(0, BTN_LEFT, true, 0, west.x, west.y);
+    EXPECT_EQ(windows.focused_output(), secondary_id);
+    const auto toggle = decode_ipc_action("action.scratchpad_toggle", IpcJson::object());
+    ASSERT_TRUE(desktop->dispatch(toggle.action).value_or(false));
+    EXPECT_EQ(windows.focused_output(), primary_id);
+    EXPECT_EQ(windows.focused_workspace(), scratchpad_workspace);
+    ASSERT_TRUE(desktop->dispatch(toggle.action).value_or(false));
+
+    for (const auto &invalid :
+         {header + "left_to_right=['identity:side','connector:HDMI-A-1']\n" + scaled,
+          reversed + "position=[4,8]\n", header + "left_to_right=[]\nposition=[1,0]\n" + scaled}) {
+        ASSERT_NO_FATAL_FAILURE(replace(invalid));
+        ASSERT_TRUE(wait([this] { return live->transaction().diagnostic().has_value(); }));
+        EXPECT_EQ(live->transaction().diagnostic()->field, "monitors.left_to_right");
+        EXPECT_EQ(desktop->output_bounds(primary_handle), (WindowRect{96, 0, 160, 90}));
+        EXPECT_EQ(desktop->output_bounds(secondary_handle), (WindowRect{0, 0, 96, 160}));
+        EXPECT_EQ(live->transaction().active(), *reversed_config);
+        ASSERT_NO_FATAL_FAILURE(replace(reversed));
+        ASSERT_TRUE(wait([this] { return !live->transaction().diagnostic(); }));
+    }
+
+    detach(secondary, "HDMI-A-1");
+    ASSERT_TRUE(outputs->apply(live->transaction().active()));
+    EXPECT_EQ(desktop->output_bounds(primary_handle).x, 0);
+    EXPECT_EQ(windows.workspace_owner(6), primary_id);
+    secondary = make_output();
+    ASSERT_TRUE(secondary);
+    ASSERT_NO_FATAL_FAILURE(attach(secondary.get(), "HDMI-A-2", 160, "side", secondary_mode));
+    secondary_handle = part3_output_handle(secondary.get());
+    ASSERT_TRUE(outputs->apply(live->transaction().active()));
+    EXPECT_EQ(connected("HDMI-A-2").id, secondary_id);
+    EXPECT_EQ(windows.workspace_owner(6), secondary_id);
+    EXPECT_EQ(desktop->output_bounds(primary_handle).x, 96);
+
+    const auto primary_first = header + "left_to_right=['connector:DP-1']\n" + scaled;
+    ASSERT_NO_FATAL_FAILURE(replace(primary_first));
+    ASSERT_TRUE(wait([&] { return desktop->output_bounds(primary_handle).x == 0; }));
+    EXPECT_EQ(desktop->output_bounds(secondary_handle).x, 160);
+    EXPECT_EQ(outputs->primary()->id, primary_id);
+    EXPECT_EQ(windows.workspace_owner(1), primary_id);
+    EXPECT_EQ(windows.workspace_owner(6), secondary_id);
+
+    ASSERT_NO_FATAL_FAILURE(replace(header + scaled + "position=[-96,0]\n"));
+    ASSERT_TRUE(wait([&] { return desktop->output_bounds(secondary_handle).x == -96; }));
+    EXPECT_EQ(desktop->output_bounds(primary_handle).x, 0);
+    EXPECT_FALSE(live->transaction().diagnostic());
+}
+
+TEST_F(OutputTrial, PlacesAnArbitraryLengthRowAndAppendsUnlistedOutputsInAutoOrder) {
+    auto primary = make_output();
+    auto chosen = make_output();
+    auto unlisted = make_output();
+    ASSERT_TRUE(primary && chosen && unlisted);
+    ASSERT_NO_FATAL_FAILURE(attach(primary.get(), "main", 0, "a"));
+    ASSERT_NO_FATAL_FAILURE(attach(chosen.get(), "chosen", 160, "b"));
+    auto faster_mode = standard_display;
+    faster_mode.max_refresh_millihz = 144000;
+    ASSERT_NO_FATAL_FAILURE(
+        attach(unlisted.get(), "unlisted", 320, "c", faster_mode, "two-display limit"));
+    // Use the DRM policy with three synthetic active outputs, without changing
+    // desktop admission or projecting a third workspace owner.
+    ASSERT_NE(outputs->enabled(part3_output_handle(unlisted.get()), true), nullptr);
+    const auto config = parse_config(R"(
+[monitors]
+primary='identity:a'
+left_to_right=['connector:missing', 'identity:b']
+position=[12,34]
+[[monitors.output]]
+match='identity:a'
+position='auto'
+[[monitors.output]]
+match='identity:b'
+scale=1.25
+rotation=90
+position='auto'
+[[monitors.output]]
+match='identity:c'
+position='auto'
+)");
+    ASSERT_TRUE(config);
+    ASSERT_TRUE(outputs->apply(*config, false));
+    EXPECT_EQ(outputs->primary()->connector, "main");
+    EXPECT_EQ(connected("chosen").status.settings.x, 0);
+    EXPECT_EQ(connected("main").status.settings.x, 72);
+    EXPECT_EQ(connected("unlisted").status.settings.x, 232);
+    EXPECT_EQ(connected("unlisted").status.settings.y, 0);
+    EXPECT_EQ(desktop->windows().state().output_count(), 2U);
 }
 
 TEST_F(OutputTrial, KeepsUsableOutputsWhenAdaptiveSyncIsUnsupportedOrRejected) {

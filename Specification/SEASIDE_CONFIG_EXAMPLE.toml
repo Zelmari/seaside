@@ -57,6 +57,10 @@ default_input = "auto"
 # or a selector: "identity:<as-reported>" / "connector:<output-name>".
 # Use `seasidectl outputs` to discover valid monitor selectors.
 primary = "auto"
+# Optional left-to-right order, independent of the primary display.
+# Absent selectors are skipped. Unlisted displays follow in auto order.
+# Use automatic positions on every active display when setting this list.
+# left_to_right = ["connector:HDMI-A-1", "connector:DP-1"]
 # Mode: "auto" = preferred/native resolution + highest Hz at that res.
 # Resolution override: "WIDTHxHEIGHT", e.g. "2560x1440".
 # Refresh rate override: unquoted positive Hz number, e.g. 180 or 59.94.

@@ -264,6 +264,16 @@ for each display. Use that value in a `[[monitors.output]]` override to set
 mode, scale, rotation or position for one monitor. The example shows how to
 write an override. Seaside selects the closest advertised refresh at the
 requested resolution within 0.5 Hz. For example, 60 Hz can select 59.951 Hz.
+
+Set `left_to_right = ["connector:HDMI-A-1", "connector:DP-1"]` in
+`[monitors]` to put HDMI-A-1 on the left. The list affects placement while
+`primary` still controls workspace ownership and which monitor shows the
+scratchpad. Seaside skips absent displays and appends unlisted displays in
+its usual automatic order. Each selector must identify at most one active
+display, and each display can appear only once. Use `position = "auto"`
+for all active displays with `left_to_right`. Saving the file applies a valid
+new order without restarting the session.
+
 One monitor owns workspaces 1–10. With two monitors, the primary owns 1–5
 and the secondary owns 6–10. A third connected monitor stays disabled until
 a slot opens. The pointer crosses anywhere along a side-by-side edge at the

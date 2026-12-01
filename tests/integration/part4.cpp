@@ -1088,6 +1088,17 @@ bool run_edge_drag(const Fixture &fixture) {
     desktop.button(0, BTN_LEFT, false, super, 145, 45);
     REQUIRE(windows.state().window(tiled)->home_workspace == 6);
     REQUIRE(windows.view(tiled).tile_layout && windows.view(tiled).geometry == right_bounds);
+    REQUIRE(desktop.update_output(part3_output_handle(left.get()), right_bounds));
+    REQUIRE(desktop.update_output(part3_output_handle(right.get()), output_bounds));
+    REQUIRE(windows.focused_output() == "right");
+    REQUIRE(windows.primary_output() == "left");
+    REQUIRE(windows.view(tiled).geometry == output_bounds);
+    REQUIRE(begin_drag(fixture, tiled, BTN_LEFT, 100, 45));
+    desktop.motion(185, 45);
+    desktop.button(0, BTN_LEFT, false, super, 185, 45);
+    REQUIRE(windows.state().window(tiled)->home_workspace == 1);
+    REQUIRE(windows.focused_window() == tiled && windows.focused_output() == "left");
+    REQUIRE(windows.view(tiled).geometry == right_bounds);
     REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
     desktop.remove_output(part3_output_handle(right.get()));
     desktop.remove_output(part3_output_handle(left.get()));
