@@ -129,6 +129,7 @@ IpcAction decode_ipc_action(std::string_view method, const IpcJson &params) {
         {"action.window_to_scratchpad", ActionKind::move_to_scratchpad},
         {"action.window_toggle_tiling", ActionKind::toggle_window_tiling},
         {"action.window_toggle_pin", ActionKind::toggle_window_pin},
+        {"action.window_toggle_always_on_top", ActionKind::toggle_window_always_on_top},
         {"action.window_toggle_maximize", ActionKind::toggle_window_maximize},
         {"action.window_toggle_fullscreen", ActionKind::toggle_window_fullscreen},
         {"action.window_close", ActionKind::close_window},
@@ -229,7 +230,8 @@ IpcJson SessionControl::PublishedWindow::json() const {
                                                {"floating", !flags.tiled},
                                                {"fullscreen", flags.fullscreen},
                                                {"maximized", flags.maximized},
-                                               {"pinned", flags.pinned}});
+                                               {"pinned", flags.pinned},
+                                               {"always_on_top", flags.always_on_top}});
 }
 
 IpcJson SessionControl::windows() const {

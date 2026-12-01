@@ -30,6 +30,7 @@ constexpr std::string_view usage =
     "       seasidectl workspace ID\n"
     "       seasidectl scratchpad toggle\n"
     "       seasidectl window toggle-tiling|toggle-pin|toggle-maximize|toggle-fullscreen|close\n"
+    "       seasidectl window toggle-always-on-top [ID]\n"
     "       seasidectl window move|swap DIR\n"
     "       seasidectl window resize DIR [DELTA]\n"
     "       seasidectl window to-workspace ID | to-scratchpad\n"
@@ -63,6 +64,13 @@ std::optional<Command> window_command(Args args) {
         {"to-scratchpad", "action.window_to_scratchpad"},
     };
     const std::string_view operation = args[0];
+    if (args.size() <= 2 && operation == "toggle-always-on-top") {
+        IpcJson params = IpcJson::object();
+        if (args.size() == 2) {
+            params["window_id"] = integer(args[1]);
+        }
+        return Command{"action.window_toggle_always_on_top", std::move(params)};
+    }
     if (args.size() == 1) {
         for (const auto &[name, method] : simple) {
             if (name == operation) {

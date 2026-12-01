@@ -715,7 +715,8 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     const bool had_drag = drag_.has_value();
     WindowId resized = 0;
     bool changed = false;
-    if (action.kind != ActionKind::cycle_focus_mru) {
+    if (action.kind != ActionKind::cycle_focus_mru &&
+        action.kind != ActionKind::toggle_window_always_on_top) {
         finish_focus_cycle();
     }
     switch (action.kind) {
@@ -757,6 +758,12 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         }
         discard_drag();
         changed = windows_.toggle_scratchpad();
+        break;
+    case ActionKind::toggle_window_always_on_top:
+        if (const auto valid = require_window(); !valid) {
+            return std::unexpected(valid.error());
+        }
+        changed = windows_.toggle_always_on_top(id);
         break;
     case ActionKind::night_light:
     case ActionKind::media_play_pause:

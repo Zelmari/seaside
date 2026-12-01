@@ -2707,6 +2707,178 @@ struct RelativeEvents {
     double dx = 0, dy = 0, raw_x = 0, raw_y = 0;
 };
 
+bool run_window_stacking(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    const auto &windows = desktop.windows();
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right);
+    auto *left_output = part3_output_handle(left.get());
+    auto *right_output = part3_output_handle(right.get());
+    REQUIRE(desktop.add_output(left_output, "left", output_bounds));
+    REQUIRE(desktop.add_output(right_output, "right", {160, 0, 160, 90}));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+
+    Connection connection(fixture.display);
+    Client game, overlay, dialog, remote;
+    seat.click(165, 30);
+    REQUIRE(connection.connect(remote) && connection.open(remote));
+    REQUIRE(connection.attach(remote, 60, 40, true, blue));
+    const auto remote_id = desktop.keyboard_window();
+    REQUIRE(remote_id);
+    const auto remote_geometry = windows.view(*remote_id).geometry;
+
+    seat.click(5, 30);
+    REQUIRE(connection.connect(game) && connection.open(game));
+    REQUIRE(connection.attach(game, 70, 50, true, red));
+    const auto game_id = desktop.keyboard_window();
+    REQUIRE(game_id && game_id != remote_id);
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_tiling)).value_or(false));
+    REQUIRE(connection.wait(game, [&] { return game.configured.tiled_edges == all_tiled_edges; }));
+    REQUIRE(connection.attach_configured(game, red));
+
+    REQUIRE(connection.connect(overlay) && connection.open(overlay));
+    REQUIRE(connection.attach(overlay, 36, 30, true, green));
+    const auto overlay_id = desktop.keyboard_window();
+    REQUIRE(overlay_id && overlay_id != game_id);
+    for (const auto direction :
+         {Direction::left, Direction::left, Direction::left, Direction::up}) {
+        REQUIRE(desktop.dispatch(directional_action(ActionKind::move_window, direction))
+                    .value_or(false));
+    }
+    const auto overlap = windows.view(*overlay_id).geometry;
+    const auto alt_tab = [&] {
+        seat.key_state(KEY_LEFTALT, true);
+        seat.key(KEY_TAB);
+        seat.key_state(KEY_LEFTALT, false);
+    };
+    REQUIRE(hit(scene, overlap, *overlay_id));
+    REQUIRE(wait_pixel(connection, overlay, left.get(), overlap.x + 3, overlap.y + 3, green));
+    alt_tab();
+    REQUIRE(desktop.keyboard_window() == game_id);
+    REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
+    seat.click(overlap.x + 3, overlap.y + 3);
+    REQUIRE(connection.roundtrip(game) && game.button_serial && !overlay.button_serial);
+    alt_tab();
+    REQUIRE(desktop.keyboard_window() == overlay_id && hit(scene, overlap, *overlay_id));
+    REQUIRE(wait_pixel(connection, overlay, left.get(), overlap.x + 3, overlap.y + 3, green));
+
+    REQUIRE(game.layers && game.outputs[0]);
+    Layer panel;
+    constexpr auto anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                             ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    panel.create(game, game.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, anchors, 0, 8, 8);
+    REQUIRE(map_layer(connection, game, panel, 160, 8, blue));
+    REQUIRE(wait_pixel(connection, game, left.get(), 5, 5, blue));
+
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
+                .value_or(false));
+    REQUIRE(
+        desktop.dispatch(action(ActionKind::toggle_window_maximize), 0, game_id).value_or(false));
+    REQUIRE(connection.wait(game, [&] { return game.configured.maximized; }));
+    REQUIRE(connection.attach_configured(game, red));
+    const auto over_maximized = windows.view(*overlay_id).geometry;
+    REQUIRE(wait_pixel(connection, overlay, left.get(), over_maximized.x + 3, over_maximized.y + 3,
+                       green));
+
+    REQUIRE(
+        desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0, game_id).value_or(false));
+    REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
+    REQUIRE(connection.attach_configured(game, red));
+    REQUIRE(desktop.keyboard_window() == game_id && desktop.fullscreen_inhibits_idle(left_output));
+    REQUIRE(wait_pixel(connection, game, left.get(), 5, 5, red));
+    REQUIRE(wait_pixel(connection, overlay, left.get(), overlap.x + 3, overlap.y + 3, green));
+    part3_output_allow_scanout(left.get());
+    const auto presented_as = [&](std::string_view mode) {
+        return connection.wait(
+            game, [&] { return scene.render_status(left_output).presentation_mode == mode; });
+    };
+    REQUIRE(presented_as("composed"));
+
+    // Turning the flag off by ID restores the underlying scene with the same
+    // keyboard focus, and toggling it back exposes the window again.
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
+                .value_or(false));
+    REQUIRE(desktop.keyboard_window() == game_id);
+    REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
+    REQUIRE(presented_as("scanout"));
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
+                .value_or(false));
+    REQUIRE(desktop.keyboard_window() == game_id);
+    REQUIRE(presented_as("composed"));
+
+    REQUIRE(connection.connect_sibling(dialog, overlay) && connection.open(dialog));
+    xdg_toplevel_set_parent(dialog.toplevel, overlay.toplevel);
+    REQUIRE(connection.attach(dialog, 14, 12, true, blue));
+    WindowId dialog_id = 0;
+    for (const auto &[id, entry] : windows.state().windows()) {
+        if (windows.is_descendant(id, *overlay_id)) {
+            dialog_id = id;
+        }
+    }
+    REQUIRE(dialog_id && desktop.keyboard_window() == game_id);
+    const auto dialog_geometry = windows.view(dialog_id).geometry;
+    REQUIRE(hit(scene, dialog_geometry, dialog_id));
+    REQUIRE(wait_pixel(connection, dialog, left.get(), dialog_geometry.x + 3, dialog_geometry.y + 3,
+                       blue));
+
+    seat.x = 5;
+    seat.y = 15;
+    seat.input->refresh_pointer();
+    REQUIRE(connection.wait(game, [&] { return game.pointer_surface == game.surface; }));
+    unsigned unlocked = 0;
+    const std::unique_ptr<zwp_locked_pointer_v1, decltype(&zwp_locked_pointer_v1_destroy)> lock(
+        zwp_pointer_constraints_v1_lock_pointer(game.constraints, game.surface, game.pointer,
+                                                nullptr,
+                                                ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+        zwp_locked_pointer_v1_destroy);
+    const zwp_locked_pointer_v1_listener lock_listener{
+        .locked = [](void *, zwp_locked_pointer_v1 *) {},
+        .unlocked = [](void *data, zwp_locked_pointer_v1 *) { ++*static_cast<unsigned *>(data); }};
+    zwp_locked_pointer_v1_add_listener(lock.get(), &lock_listener, &unlocked);
+    REQUIRE(connection.roundtrip(game) && seat.locked);
+    alt_tab();
+    REQUIRE(desktop.keyboard_window() == overlay_id);
+    REQUIRE(connection.roundtrip(game) && unlocked == 1 && !seat.locked);
+    REQUIRE(desktop.fullscreen_inhibits_idle(left_output) &&
+            !desktop.fullscreen_inhibits_idle(right_output));
+    REQUIRE(wait_pixel(connection, game, left.get(), 5, 5, red));
+
+    seat.click(dialog_geometry.x + 3, dialog_geometry.y + 3);
+    REQUIRE(connection.roundtrip(dialog) && dialog.button_serial &&
+            dialog.pointer_surface == dialog.surface);
+    REQUIRE(desktop.keyboard_window() == dialog_id &&
+            desktop.fullscreen_inhibits_idle(left_output));
+    const auto game_keys = game.keys;
+    const auto dialog_keys = dialog.keys;
+    seat.key(KEY_A);
+    REQUIRE(connection.roundtrip(dialog) && connection.roundtrip(game) &&
+            dialog.keys == dialog_keys + 1 && game.keys == game_keys);
+
+    seat.click(remote_geometry.x + 3, remote_geometry.y + 3);
+    REQUIRE(desktop.keyboard_window() == remote_id && hit(scene, dialog_geometry, dialog_id));
+    REQUIRE(desktop.fullscreen_inhibits_idle(left_output) &&
+            !desktop.fullscreen_inhibits_idle(right_output));
+    REQUIRE(wait_pixel(connection, remote, right.get(), remote_geometry.x - 160 + 3,
+                       remote_geometry.y + 3, blue));
+    dialog.destroy_window();
+    REQUIRE(connection.roundtrip(overlay) && hit(scene, overlap, *overlay_id));
+    seat.click(overlap.x + 3, overlap.y + 3);
+    REQUIRE(desktop.keyboard_window() == overlay_id);
+    wl_surface_attach(overlay.surface, nullptr, 0, 0);
+    wl_surface_commit(overlay.surface);
+    REQUIRE(connection.roundtrip(overlay));
+    REQUIRE(desktop.keyboard_window() == game_id && desktop.fullscreen_inhibits_idle(left_output));
+    REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
+    REQUIRE(presented_as("scanout"));
+    desktop.remove_output(right_output);
+    desktop.remove_output(left_output);
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
 bool run_fullscreen_lock(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto primary = fixture.output();
@@ -3446,6 +3618,18 @@ int main(int argc, char **argv) {
                        run_fixture(config, [](const Fixture &fixture) {
                            return run_fullscreen_lock_cycle(fixture, true);
                        })
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "window-stacking") {
+        config.window.tiling = false;
+        config.window.gaps_outer = 0;
+        config.window.gaps_inner = 0;
+        config.window.border_width = 0;
+        auto scrolling = config;
+        scrolling.window.layout = seaside::Layout::scrolling;
+        return run_fixture(config, run_window_stacking) &&
+                       run_fixture(scrolling, run_window_stacking)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }

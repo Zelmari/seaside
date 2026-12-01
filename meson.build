@@ -759,6 +759,10 @@ test('part13-fullscreen-lock-cycle', part4_fixture, args: ['fullscreen-lock-cycl
   suite: ['integration', 'part13'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.4'},
 )
+test('part13-window-stacking', part4_fixture, args: ['window-stacking'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,6.1,6.2,7.2'},
+)
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},
 )

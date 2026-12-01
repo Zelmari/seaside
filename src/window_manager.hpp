@@ -12,6 +12,7 @@ struct WindowFlags {
     bool fullscreen;
     bool maximized;
     bool pinned;
+    bool always_on_top;
 
     bool operator==(const WindowFlags &) const = default;
 };
@@ -83,6 +84,7 @@ class WindowManager final {
     bool set_maximized(WindowId id, bool enabled);
     bool set_fullscreen(WindowId id, bool enabled);
     bool toggle_pin(WindowId id);
+    bool toggle_always_on_top(WindowId id);
     bool toggle_tiling(WindowId id);
     void apply_layout_config(const Config &config);
     bool allow_edge_drag() const noexcept { return allow_edge_drag_; }
@@ -130,6 +132,7 @@ class WindowManager final {
         bool maximized = false;
         bool fullscreen = false;
         bool pinned = false;
+        bool always_on_top = false;
     };
 
     struct FocusCycle {
@@ -158,6 +161,7 @@ class WindowManager final {
     bool focus_on_output(std::string_view id, bool restore_workspace_focus = false);
     bool relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared = nullptr);
     WindowId transient_root(WindowId id) const;
+    void raise_subtree(WindowId id);
     void remember_focus(WindowId id, WorkspaceId workspace);
     void promote_seat_focus() noexcept;
     void forget_focus(WindowId id);
@@ -166,10 +170,13 @@ class WindowManager final {
     void restore_focus();
     bool eligible(WindowId id, WorkspaceId workspace) const;
     bool is_visible(WindowId id) const;
+    bool is_pinned(WindowId id) const;
+    bool is_always_on_top(WindowId id) const;
     bool is_tiled(WindowId id, const Window &window) const;
     bool has_tile_ancestor(WindowId id) const;
     bool unclipped_move(WindowId id) const;
     std::optional<WindowId> local_focus(std::string_view output, WorkspaceId workspace) const;
+    std::optional<WindowId> fullscreen_ancestor(WindowId id) const;
     std::optional<WindowId> fullscreen_on(std::string_view output) const;
     WindowRect geometry(WindowId id, const Window &window) const;
     void place_floating(WindowId id, WindowRect area, std::int64_t x, std::int64_t y,

@@ -80,6 +80,7 @@ constexpr std::array methods{
     Method{"action.window_to_scratchpad", 0, window},
     Method{"action.window_toggle_tiling", 0, window},
     Method{"action.window_toggle_pin", 0, window},
+    Method{"action.window_toggle_always_on_top", 0, window},
     Method{"action.window_toggle_maximize", 0, window},
     Method{"action.window_toggle_fullscreen", 0, window},
     Method{"action.window_close", 0, window},

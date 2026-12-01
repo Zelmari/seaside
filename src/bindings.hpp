@@ -46,6 +46,7 @@ enum class ActionKind {
     toggle_scratchpad,
     move_to_scratchpad,
     toggle_window_pin,
+    toggle_window_always_on_top,
     toggle_window_maximize,
     toggle_window_fullscreen,
     close_window,

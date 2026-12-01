@@ -235,14 +235,22 @@ The default pointer is a 16-pixel black arrow with a white outline. Seaside
 passes that size to apps that read `XCURSOR_SIZE` unless the session already
 has a value. Apps can request their own pointer shapes. Tiled, floating, and maximized windows use
 `window.border_width`. A brighter border marks the focused window, and
-fullscreen windows are borderless. Focus navigation brings a selected tile
-in front of a maximized window that covers it and preserves that window's
-maximized state. To move or resize a floating
+fullscreen windows are borderless. Focusing a tile puts the workspace's
+tiles above ordinary floating windows and reveals the selected tile over a
+covering maximized window. Focusing a floating window raises it and its dialogs.
+To move or resize a floating
 window, drag its title bar or resize handles where the app provides them.
 Set `allow_edge_drag = true` in `[window]` to move floating windows partly
 past the edge and drop windows onto the other monitor's visible workspace.
 During a resize, Seaside can briefly scale the app's last drawn frame to keep
 the window aligned with the pointer while the app redraws.
+
+Use `seasidectl window toggle-always-on-top [ID]` or bind
+`toggle_window_always_on_top` to keep a window and its dialogs over other
+windows, including fullscreen and maximized apps. Supplying an ID leaves
+keyboard focus where it is. Pin the same window to show it on other numbered
+workspaces on its monitor. Always-on-top applies when its workspace is visible,
+including when the scratchpad is open.
 
 Set `titlebars = false` in the existing `[window]` table to hide app-drawn
 title bars in Foot and other Wayland apps that support decoration negotiation.
@@ -319,6 +327,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl workspace 2` | Show workspace 2 |
 | `seasidectl window to-workspace 2` | Move the focused window to workspace 2 and follow it |
 | `seasidectl window toggle-fullscreen` | Toggle fullscreen on the focused window |
+| `seasidectl window toggle-always-on-top [ID]` | Toggle always-on-top for the focused window or the specified window ID |
 | `seasidectl night-light status` | Show the requested night light and the display's applied state |
 | `seasidectl night-light on` | Enable night light and save the preference |
 | `seasidectl settings` | Read editable values and the settings revision |
@@ -358,7 +367,7 @@ the first accepted save after a `config.error`.
 
 `window.changed` reports a window’s new workspace and flags. Its data includes
 `window_id`, `workspace_id`, `mapped`, `floating`, `fullscreen`, `maximized`,
-and `pinned`. Mapping, unmapping, and destruction have their own events.
+`pinned`, and `always_on_top`. Mapping, unmapping, and destruction have their own events.
 
 ## Use applications and sharing
 

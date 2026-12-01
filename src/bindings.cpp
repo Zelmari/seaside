@@ -29,6 +29,7 @@ constexpr std::array actions{
     ActionName{"toggle_scratchpad", ActionKind::toggle_scratchpad},
     ActionName{"move_to_scratchpad", ActionKind::move_to_scratchpad},
     ActionName{"toggle_window_pin", ActionKind::toggle_window_pin},
+    ActionName{"toggle_window_always_on_top", ActionKind::toggle_window_always_on_top},
     ActionName{"toggle_window_maximize", ActionKind::toggle_window_maximize},
     ActionName{"toggle_window_fullscreen", ActionKind::toggle_window_fullscreen},
     ActionName{"close_window", ActionKind::close_window},

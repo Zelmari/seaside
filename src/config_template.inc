@@ -212,6 +212,7 @@ temperature_kelvin = 4500
 #   move_window DIR; swap_window DIR; resize_window DIR [DISTANCE]
 #   workspace ID; move_to_workspace ID; toggle_scratchpad; move_to_scratchpad
 #   toggle_window_pin; toggle_window_maximize; toggle_window_fullscreen
+#   toggle_window_always_on_top
 #   close_window; night_light on; night_light off; night_light toggle
 #   media_play_pause; media_previous; media_next
 #   exit; exec SHELL_COMMAND
