@@ -3,8 +3,8 @@
 #include "wl_array_span.hpp"
 #include "wlr_input_method_compat.hpp"
 
-#include <libinput.h>
 #include <algorithm>
+#include <libinput.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
@@ -69,7 +69,6 @@ struct TtyInputState {
     bool inverse_scroll;
     bool auto_center_on_lock;
     bool focus_cycle;
-    bool restore_fullscreen_lock;
     struct tty_device *gesture_device;
     uint32_t gesture_button;
     bool gesture_released;
@@ -78,6 +77,7 @@ struct TtyInputState {
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *constraints;
     struct wlr_pointer_constraint_v1 *constraint;
+    struct wlr_pointer_constraint_v1 *restore_fullscreen_lock;
     struct wl_protocol_logger *constraint_logger;
     struct {
         struct wl_client *client;
@@ -315,13 +315,11 @@ static bool find_lock_point(TtyInputState *input, struct wlr_pointer_constraint_
 static struct wlr_pointer_constraint_v1 *
 restore_pending_lock(TtyInputState *input, struct wlr_surface *focus, const TtyPointerTarget &hover,
                      struct wlr_pointer_constraint_v1 *candidate, uint64_t &window) {
-    auto *lock =
-        wlr_pointer_constraints_v1_constraint_for_surface(input->constraints, focus, input->seat);
+    auto *lock = input->restore_fullscreen_lock;
     seaside_pointer_content content;
-    if (!lock || lock->type != WLR_POINTER_CONSTRAINT_V1_LOCKED ||
-        !input->observer->pointer_content(focus, content) || !content.toplevel ||
-        !content.fullscreen) {
-        input->restore_fullscreen_lock = false;
+    if (lock->surface != focus || !input->observer->pointer_content(focus, content) ||
+        !content.toplevel || !content.fullscreen) {
+        input->restore_fullscreen_lock = nullptr;
         return candidate;
     }
     if (input->seat->pointer_state.button_count) {
@@ -433,9 +431,8 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
         wlr_pointer_constraint_v1_send_activated(candidate);
         if (pointer_locked(input)) {
             auto *state = static_cast<constraint_region_state *>(candidate->data);
-            state->last_lock =
-                seaside_cursor_point{seat->pointer_state.sx, seat->pointer_state.sy};
-            input->restore_fullscreen_lock = false;
+            state->last_lock = seaside_cursor_point{seat->pointer_state.sx, seat->pointer_state.sy};
+            input->restore_fullscreen_lock = nullptr;
             input->observer->pointer_locked(true);
         }
     }
@@ -451,6 +448,9 @@ static void handle_constraint_commit(struct wl_listener *listener, void *) noexc
 
 static void destroy_constraint_region_state(struct wl_listener *listener, void *) noexcept {
     struct constraint_region_state *state = wl_container_of(listener, state, destroy);
+    if (state->input->restore_fullscreen_lock == state->constraint) {
+        state->input->restore_fullscreen_lock = nullptr;
+    }
     state->constraint->data = nullptr;
     wl_list_remove(&state->commit.link);
     wl_list_remove(&state->destroy.link);
@@ -706,7 +706,7 @@ static void set_keyboard_focus(TtyInputState *input, wlr_surface *surface) noexc
         return;
     }
     seaside_text_input_restore_keyboard(input->text_input);
-    input->restore_fullscreen_lock = false;
+    input->restore_fullscreen_lock = nullptr;
     wl_list_remove(&input->focus_destroy.link);
     wl_list_init(&input->focus_destroy.link);
     input->focus = surface;
@@ -888,8 +888,10 @@ void TtyInput::set_focus_cycle(bool active, bool committed) noexcept {
                      : nullptr;
     seaside_pointer_content content;
     input->restore_fullscreen_lock = lock && lock->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
-                                     input->observer->pointer_content(focus, content) &&
-                                     content.toplevel && content.fullscreen;
+                                             input->observer->pointer_content(focus, content) &&
+                                             content.toplevel && content.fullscreen
+                                         ? lock
+                                         : nullptr;
     if (input->restore_fullscreen_lock) {
         refresh_pointer_focus(input);
     }

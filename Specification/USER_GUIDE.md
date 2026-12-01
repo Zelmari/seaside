@@ -134,6 +134,14 @@ can acquire its lock from another output. A windowed app requires the cursor
 to be over its content. This policy is off by default and reloads apply from
 the next lock acquisition.
 
+A fullscreen app releases its pointer lock when keyboard focus leaves it.
+When you return with Alt+Tab, Seaside waits for Alt release before
+reactivating an eligible lock request. With centring off, Seaside keeps the
+pointer where it is if possible, then tries the saved position and a visible
+point in the app's lock region. With centring on, it tries the centre first.
+An always-on-top window can cover part or all of the region. The request
+stays pending if the region is fully covered.
+
 Under `[render.blur]`, set `enabled = true`
 to blur the backdrop behind translucent windows. Blur is off by default.
 Use `strength` from `0.0` through `1.0` and `passes` from `1` through `4`.

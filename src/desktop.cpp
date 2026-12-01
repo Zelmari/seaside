@@ -874,9 +874,10 @@ void Desktop::modifiers_changed(std::uint8_t modifiers) noexcept {
 
 void Desktop::finish_focus_cycle(bool committed) noexcept try {
     const bool was_held = std::exchange(cycle_modifiers_, 0) != 0;
+    const bool selected = windows_.focus_cycle_active();
     windows_.finish_focus_cycle();
     if (input_ && was_held) {
-        input_->set_focus_cycle(false, committed);
+        input_->set_focus_cycle(false, committed && selected);
     }
 } catch (...) {
     failed_ = true;

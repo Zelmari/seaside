@@ -73,6 +73,7 @@ class WindowManager final {
     bool click(WindowId id);
     bool focus_direction(Direction direction);
     bool cycle_focus(bool held);
+    bool focus_cycle_active() const noexcept { return cycle_.has_value(); }
     void finish_focus_cycle();
     void record_seat_focus(std::optional<WindowId> id) noexcept;
 
