@@ -4,6 +4,7 @@
 #include <expected>
 #include <memory>
 #include <string_view>
+#include <sys/types.h>
 
 struct wl_event_loop;
 
@@ -23,6 +24,7 @@ class Satellite final {
 
     std::string_view display_name() const noexcept;
     std::string_view authority_path() const noexcept;
+    bool is_peer(pid_t pid) const noexcept;
 
     // Enable connection-driven activation once the graphical session is ready.
     bool enable() noexcept;

@@ -1,4 +1,5 @@
 #include "window_capture.hpp"
+#include "scene_bridge.hpp"
 #include "wlr_compat.hpp"
 #include "wlroots_bridge.hpp"
 
@@ -42,6 +43,7 @@ struct seaside_window_capture {
     struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1 *sources;
     struct wl_list painting;
     struct wl_listener request, new_session;
+    uint64_t capture_generation;
 };
 static_assert(std::is_standard_layout_v<seaside_window_capture>);
 
@@ -49,6 +51,10 @@ struct seaside_window_source {
     struct seaside_window_capture *owner;
     struct wlr_xdg_toplevel *toplevel;
     struct wlr_ext_foreign_toplevel_handle_v1 *handle;
+    struct seaside_window_capture_info info;
+    double density;
+    int buffer_scale;
+    enum wl_output_transform transform;
     struct wlr_ext_image_capture_source_v1 source;
     struct wlr_swapchain *swapchain;
     struct wlr_drm_syncobj_timeline *timeline;
@@ -247,14 +253,14 @@ static bool valid_geometry(const struct wlr_box *box) {
     return box->width > 0 && box->height > 0 && box->width <= 8192 && box->height <= 8192;
 }
 
-static bool update_constraints(struct seaside_window_source *target) {
+void seaside_window_capture_commit(struct seaside_window_source *target) {
+    if (!target)
+        return;
     const struct wlr_box *box = &target->toplevel->base->geometry;
-    if (!valid_geometry(box)) {
-        return false;
-    }
     struct wlr_surface *root = target->toplevel->base->surface;
-    if (root->current.width <= 0 || root->current.height <= 0) {
-        return false;
+    if (!valid_geometry(box) || root->current.width <= 0 || root->current.height <= 0) {
+        target->info.frame_id = 0;
+        return;
     }
     struct wlr_fbox pixels;
     wlr_surface_get_buffer_source_box(root, &pixels);
@@ -262,10 +268,46 @@ static bool update_constraints(struct seaside_window_source *target) {
                        root->current.buffer_height);
     // Window geometry is logical. Preserve its aspect ratio and the root
     // buffer's detail, including fractional viewport crops and rotated buffers.
-    double density = fmax(pixels.width / root->current.width, pixels.height / root->current.height);
-    density = fmin(fmax(1, density), 8192.0 / fmax(box->width, box->height));
+    const double source_density =
+        fmax(pixels.width / root->current.width, pixels.height / root->current.height);
+    const double density = fmin(fmax(1, source_density), 8192.0 / fmax(box->width, box->height));
     const int width = (int)lround(box->width * density);
     const int height = (int)lround(box->height * density);
+    const auto &previous = target->info;
+    if (previous.frame_id && previous.surface.x == box->x && previous.surface.y == box->y &&
+        previous.surface.width == box->width && previous.surface.height == box->height &&
+        previous.width == width && previous.height == height && target->density == source_density &&
+        target->buffer_scale == root->current.scale && target->transform == root->current.transform)
+        return;
+
+    constexpr uint64_t id_limit = 9007199254740991;
+    if (target->owner->capture_generation == id_limit) {
+        target->info.frame_id = 0;
+        return;
+    }
+    target->info = {target->handle->identifier,
+                    ++target->owner->capture_generation,
+                    {box->x, box->y, box->width, box->height},
+                    width,
+                    height};
+    target->density = source_density;
+    target->buffer_scale = root->current.scale;
+    target->transform = root->current.transform;
+}
+
+bool seaside_window_capture_get_info(const struct seaside_window_source *target,
+                                     struct seaside_window_capture_info *info) {
+    if (!target || !target->info.frame_id)
+        return false;
+    *info = target->info;
+    return true;
+}
+
+static bool update_constraints(struct seaside_window_source *target) {
+    seaside_window_capture_commit(target);
+    if (!target->info.frame_id)
+        return false;
+    const int width = target->info.width, height = target->info.height;
     if (target->swapchain && target->swapchain->width == width &&
         target->swapchain->height == height) {
         return true;
@@ -845,6 +887,7 @@ struct seaside_window_source *seaside_window_capture_map(struct seaside_window_c
     target->app_id.notify = app_id_changed;
     wl_signal_add(&toplevel->events.set_title, &target->title);
     wl_signal_add(&toplevel->events.set_app_id, &target->app_id);
+    seaside_window_capture_commit(target);
     return target;
 }
 

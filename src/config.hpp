@@ -18,6 +18,8 @@ inline constexpr std::string_view legacy_bindings_comment =
     "# This table is the complete active map: delete/comment an entry to disable it.";
 inline constexpr std::string_view bindings_comment =
     "# This table is the complete binding map. Delete or comment an entry to disable it.";
+inline constexpr std::string_view playback_bindings_comment =
+    "# Seaside playback shortcut migration is complete.";
 inline constexpr std::string_view legacy_move_binding_example =
     "# \"Super+Shift+Left\" = \"move_window left\"";
 enum class Layout { dwindle, scrolling };
@@ -97,6 +99,7 @@ struct Config {
     } power;
     struct Monitors {
         std::optional<OutputSelector> primary;
+        std::optional<std::vector<OutputSelector>> left_to_right;
         MonitorSettings defaults;
         std::vector<MonitorOverride> output;
         bool operator==(const Monitors &) const = default;
@@ -149,7 +152,8 @@ struct Config {
 Config default_config();
 std::string_view default_template() noexcept;
 std::expected<Config, Diagnostic> parse_config(std::string_view text,
-                                               std::string_view path = "config.toml");
+                                               std::string_view path = "config.toml",
+                                               bool *migrated_playback = nullptr);
 MonitorSettings effective_monitor_settings(const MonitorSettings &defaults,
                                            const MonitorOverride &override);
 

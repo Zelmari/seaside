@@ -64,6 +64,7 @@ enum seaside_scene_window_event_kind {
     SEASIDE_WINDOW_CREATED,
     SEASIDE_WINDOW_INITIAL_COMMIT,
     SEASIDE_WINDOW_MAPPED,
+    SEASIDE_WINDOW_POPUP_PRESENTING,
     SEASIDE_WINDOW_UNMAPPED,
     SEASIDE_WINDOW_DESTROYED,
     SEASIDE_WINDOW_COMMITTED,
@@ -92,9 +93,11 @@ struct seaside_scene_window_event {
     /* The XDG configure for a map/commit, or the input serial for a gesture. */
     uint32_t serial;
     uint32_t resize_edges;
+    struct wl_client *client;
 };
 
-/* CREATED returns the logical ID. Other events return zero. */
+/* CREATED returns the logical ID. For a scoped launch, MAPPED and
+ * POPUP_PRESENTING return that ID when background presentation is allowed. */
 typedef uint64_t (*seaside_scene_window_fn)(void *data,
                                             const struct seaside_scene_window_event *event);
 
@@ -209,6 +212,14 @@ bool seaside_scene_enable_window_capture(struct seaside_scene_bridge *scene,
                                          struct wlr_ext_image_copy_capture_manager_v1 *copy);
 bool seaside_scene_window_capture_client_ready(const struct seaside_scene_bridge *scene, pid_t pid,
                                                uid_t uid);
+struct seaside_window_capture_info {
+    const char *identifier;
+    uint64_t frame_id;
+    struct seaside_scene_rect surface;
+    int width, height;
+};
+bool seaside_scene_get_window_capture_info(const struct seaside_scene_bridge *scene, uint64_t id,
+                                           struct seaside_window_capture_info *info);
 void seaside_scene_capture_pointer(struct seaside_scene_bridge *scene, double x, double y);
 void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
                                 const struct seaside_scene_window_placement *placement);

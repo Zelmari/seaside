@@ -226,6 +226,24 @@ TEST_F(IpcFixture, RejectsBadEnvelopesArgumentsAndAbsentMethods) {
     EXPECT_EQ(calls, 0);
 }
 
+TEST_F(IpcFixture, ValidatesWorkspaceLaunchAndBackgroundMoveArguments) {
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    const auto invalid = {
+        request(1, "action.launch_workspace", {{"workspace_id", 2}, {"argv", IpcJson::array()}}),
+        request(2, "action.launch_workspace", {{"workspace_id", 2}, {"argv", {"", "-v"}}}),
+        request(3, "action.launch_workspace", {{"workspace_id", 2}, {"argv", {"foot", 1}}}),
+        request(4, "action.launch_workspace",
+                {{"workspace_id", 2}, {"argv", {std::string("foo\0bar", 7)}}}),
+        request(5, "action.window_move_background", {{"workspace_id", 2}}),
+    };
+    for (const auto &command : invalid) {
+        send_all(fd, command);
+        EXPECT_EQ(receive(fd)["error"]["code"], "invalid_args");
+    }
+    EXPECT_EQ(calls, 0);
+}
+
 TEST_F(IpcFixture, RejectsRawNulByteOrderMarkAndInvalidUtf8) {
     const int fd = connect_to();
     ASSERT_GE(fd, 0);
@@ -390,6 +408,44 @@ TEST_F(IpcFixture, SettingsUpdatesValidateTypesAndWaitForTheCommitEvent) {
     completion(IpcJson{{"accepted", true}, {"revision", 8}});
     EXPECT_EQ(receive(fd)["event"], "settings.changed");
     EXPECT_EQ(receive(fd)["result"]["revision"], 8);
+}
+
+TEST_F(IpcFixture, AutomationRequestsAreValidatedAndScopedToTheirConnectionLifetime) {
+    std::vector<int> owners;
+    std::vector<int> closed;
+    struct ResetAutomation {
+        IpcServer &server;
+        ~ResetAutomation() { server.on_automation({}, {}); }
+    } reset{*server};
+    server->on_automation(
+        [&](int peer, std::string_view method, const IpcJson &params) -> IpcResult {
+            owners.push_back(peer);
+            return IpcJson{{"method", method}, {"params", params}};
+        },
+        [&](int peer) { closed.push_back(peer); });
+    const int first = connect_to();
+    const int second = connect_to();
+    ASSERT_GE(first, 0);
+    ASSERT_GE(second, 0);
+    send_all(first, request(1, "automation.open", {{"window_id", 17}}) +
+                        request(2, "automation.click",
+                                {{"frame_id", 8}, {"x", 2.5}, {"y", 3}, {"button", 272}}) +
+                        request(3, "automation.key", {{"keycode", 30}, {"pressed", true}}));
+    EXPECT_EQ(receive(first)["result"]["method"], "automation.open");
+    EXPECT_EQ(receive(first)["result"]["params"]["button"], 272);
+    EXPECT_EQ(receive(first)["error"]["code"], "invalid_args");
+    send_all(second, request(1, "automation.status"));
+    EXPECT_EQ(receive(second)["result"]["method"], "automation.status");
+    ASSERT_EQ(owners.size(), 3U);
+    EXPECT_EQ(owners[0], owners[1]);
+    EXPECT_NE(owners[0], owners[2]);
+    close(first);
+    clients.erase(first);
+    for (unsigned i = 0; i < 10 && closed.empty(); ++i) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 1), 0);
+    }
+    ASSERT_EQ(closed.size(), 1U);
+    EXPECT_EQ(closed[0], owners[0]);
 }
 
 TEST_F(IpcFixture, DeferredPipelineStaysBoundedWithoutDisconnectingOrStarvingOtherPeers) {

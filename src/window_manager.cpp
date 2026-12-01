@@ -9,9 +9,22 @@
 namespace seaside {
 namespace {
 
-constexpr auto fullscreen_priority = std::uint64_t{1} << 63;
-constexpr auto maximized_focus_priority = std::uint64_t{1} << 62;
-constexpr auto floating_priority = std::uint64_t{1} << 61;
+enum class StackLayer : std::uint64_t {
+    inactive_fullscreen,
+    lowered_float,
+    normal,
+    raised_float,
+    focused,
+    fullscreen,
+    drag,
+    always_on_top,
+};
+
+std::uint64_t stack_order(StackLayer layer, std::uint64_t sequence) noexcept {
+    constexpr auto shift = 61;
+    return (static_cast<std::uint64_t>(layer) << shift) |
+           (sequence & ((std::uint64_t{1} << shift) - 1));
+}
 
 int coordinate(std::int64_t value) noexcept {
     return static_cast<int>(std::clamp<std::int64_t>(value, std::numeric_limits<int>::min(),
@@ -419,6 +432,28 @@ std::optional<std::string_view> WindowManager::workspace_output(WorkspaceId id) 
     return {};
 }
 
+bool WindowManager::workspace_visible(WorkspaceId id) const noexcept {
+    const auto output = workspace_output(id);
+    return output && state_.output(*output)->shown == id;
+}
+
+bool WindowManager::background_window(WindowId id) const {
+    const auto *window = state_.window(id);
+    if (!window || workspace_visible(window->home_workspace)) {
+        return false;
+    }
+    while (true) {
+        const auto &member = windows_.at(id);
+        if (member.pinned) {
+            return false;
+        }
+        if (!member.parent) {
+            return true;
+        }
+        id = *member.parent;
+    }
+}
+
 std::optional<std::string_view> WindowManager::window_output(WindowId id) const noexcept {
     const auto *window = state_.window(id);
     return window ? workspace_output(window->home_workspace) : std::nullopt;
@@ -472,8 +507,9 @@ bool WindowManager::toggle_scratchpad() {
     return focus_on_output(primary, true);
 }
 
-std::optional<WindowId> WindowManager::create_window(std::optional<WindowId> parent) {
-    auto home = focused_workspace().value_or(disconnected_workspace_);
+std::optional<WindowId> WindowManager::create_window(std::optional<WindowId> parent,
+                                                     std::optional<WorkspaceId> workspace) {
+    auto home = workspace.value_or(focused_workspace().value_or(disconnected_workspace_));
     if (parent) {
         const auto *parent_state = state_.window(*parent);
         if (!parent_state) {
@@ -538,7 +574,7 @@ bool WindowManager::map_window(WindowId id, WindowRect committed, bool ordinary_
         return false;
     }
     auto &window = windows_.at(id);
-    window.stacking = ++sequence_;
+    raise_subtree(id);
     // A buffer drawn for the initial tile does not establish a floating size.
     if (ordinary_buffer && !window.fullscreen && !window.maximized &&
         (!is_tiled(id, window) || window.ordinary.width == 0 || window.ordinary.height == 0)) {
@@ -565,7 +601,9 @@ bool WindowManager::unmap_window(WindowId id) {
     }
     cancel_move(id);
     const auto workspace = entry->home_workspace;
-    const auto preferred = focused_window_ == id ? layout_for(id).close_focus(id) : std::nullopt;
+    const auto preferred = focused_window_ == id && !is_always_on_top(id)
+                               ? layout_for(id).close_focus(id)
+                               : std::nullopt;
     if (!state_.unmap_window(id)) {
         return false;
     }
@@ -578,6 +616,7 @@ bool WindowManager::unmap_window(WindowId id) {
     window.maximized = false;
     window.fullscreen = false;
     window.pinned = false;
+    window.always_on_top = false;
     (void)state_.set_tiling_override(id, {});
     if (focused_window_ == id || (focused_window_ && !is_visible(*focused_window_))) {
         restore_after_removal(preferred, workspace);
@@ -592,7 +631,9 @@ bool WindowManager::destroy_window(WindowId id) {
     }
     cancel_move(id);
     const auto workspace = entry->home_workspace;
-    const auto preferred = focused_window_ == id ? layout_for(id).close_focus(id) : std::nullopt;
+    const auto preferred = focused_window_ == id && !is_always_on_top(id)
+                               ? layout_for(id).close_focus(id)
+                               : std::nullopt;
     const auto parent = windows_.at(id).parent;
     for (auto &[child, window] : windows_) {
         if (window.parent == id) {
@@ -630,8 +671,25 @@ WindowId WindowManager::transient_root(WindowId id) const {
     return id;
 }
 
-bool WindowManager::relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared) {
-    if (state_.window(id)->home_workspace != workspace) {
+void WindowManager::raise_subtree(WindowId id) {
+    std::vector<Window *> descendants;
+    const auto workspace = state_.window(id)->home_workspace;
+    for (const auto member : state_.workspace(workspace)->windows) {
+        if (is_descendant(member, id)) {
+            descendants.push_back(&windows_.at(member));
+        }
+    }
+    // Preserve sibling order while moving every dialog above its parent.
+    std::ranges::sort(descendants, {}, &Window::stacking);
+    windows_.at(id).stacking = ++sequence_;
+    for (auto *window : descendants) {
+        window->stacking = ++sequence_;
+    }
+}
+
+bool WindowManager::relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared,
+                                    bool preserve_drag) {
+    if (!preserve_drag && state_.window(id)->home_workspace != workspace) {
         cancel_active_move();
     }
     for (const auto &[member, window] : windows_) {
@@ -659,7 +717,7 @@ bool WindowManager::relocate_window(WindowId id, WorkspaceId workspace, Workspac
     return true;
 }
 
-bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent) {
+bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent, bool preserve_drag) {
     auto position = windows_.find(id);
     if (position == windows_.end() ||
         (parent && (!windows_.contains(*parent) || *parent == id || is_descendant(*parent, id)))) {
@@ -681,7 +739,7 @@ bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent) {
     if (parent) {
         const auto previous_parent = window.parent;
         window.parent = parent;
-        if (!relocate_window(id, state_.window(*parent)->home_workspace)) {
+        if (!relocate_window(id, state_.window(*parent)->home_workspace, nullptr, preserve_drag)) {
             window.parent = previous_parent;
             return false;
         }
@@ -691,12 +749,16 @@ bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent) {
         window.dialog_dy = 0;
     }
     window.parent = parent;
+    if (parent) {
+        raise_subtree(id);
+    }
     attach_tile(id);
-    if (focused_window_ &&
-        (!is_visible(*focused_window_) || window_output(*focused_window_) != focused_output_)) {
-        restore_focus();
-    } else if (focused_window_) {
-        reveal(*focused_window_);
+    if (!preserve_drag && focused_window_) {
+        if (!is_visible(*focused_window_) || window_output(*focused_window_) != focused_output_) {
+            restore_focus();
+        } else {
+            reveal(*focused_window_);
+        }
     }
     return true;
 }
@@ -805,7 +867,16 @@ std::optional<WindowId> WindowManager::local_focus(std::string_view output,
                                                    WorkspaceId workspace) const {
     const auto valid_focus = [&](WindowId id) {
         const auto *entry = state_.window(id);
-        return entry && entry->mapped && entry->home_workspace == workspace;
+        if (!entry || !entry->mapped) {
+            return false;
+        }
+        const bool on_workspace =
+            entry->home_workspace == workspace ||
+            (workspace != scratchpad_workspace && window_output(id) == output && is_pinned(id) &&
+             !windows_.at(id).fullscreen);
+        // An overlay can receive focus without replacing the presentation
+        // beneath it. Find the last locally focused normal window.
+        return on_workspace && (!is_always_on_top(id) || fullscreen_ancestor(id));
     };
     if (focused_output_ == output && focused_window_ && valid_focus(*focused_window_)) {
         return focused_window_;
@@ -813,6 +884,15 @@ std::optional<WindowId> WindowManager::local_focus(std::string_view output,
     const auto &history = workspaces_.at(workspace).focus_history;
     const auto previous = std::ranges::find_if(history, valid_focus);
     return previous == history.end() ? std::nullopt : std::optional{*previous};
+}
+
+std::optional<WindowId> WindowManager::fullscreen_ancestor(WindowId id) const {
+    for (auto current = std::optional{id}; current; current = windows_.at(*current).parent) {
+        if (windows_.at(*current).fullscreen && state_.window(*current)->mapped) {
+            return current;
+        }
+    }
+    return {};
 }
 
 std::optional<WindowId> WindowManager::fullscreen_on(std::string_view output) const {
@@ -824,14 +904,7 @@ std::optional<WindowId> WindowManager::fullscreen_on(std::string_view output) co
     // a fullscreen client. Keep the client's fullscreen configure and promote
     // its stack again when the user focuses it or one of its dialogs.
     if (const auto focused = local_focus(output, *shown)) {
-        for (auto current = focused; current;) {
-            const auto &window = windows_.at(*current);
-            if (window.fullscreen && state_.window(*current)->mapped) {
-                return current;
-            }
-            current = window.parent;
-        }
-        return {};
+        return fullscreen_ancestor(*focused);
     }
     std::optional<WindowId> result;
     std::uint64_t highest = 0;
@@ -843,6 +916,24 @@ std::optional<WindowId> WindowManager::fullscreen_on(std::string_view output) co
         }
     }
     return result;
+}
+
+bool WindowManager::is_pinned(WindowId id) const {
+    for (auto current = std::optional{id}; current; current = windows_.at(*current).parent) {
+        if (windows_.at(*current).pinned && state_.window(*current)->mapped) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WindowManager::is_always_on_top(WindowId id) const {
+    for (auto current = std::optional{id}; current; current = windows_.at(*current).parent) {
+        if (windows_.at(*current).always_on_top && state_.window(*current)->mapped) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool WindowManager::is_visible(WindowId id) const {
@@ -862,18 +953,14 @@ bool WindowManager::is_visible(WindowId id) const {
         }
     }
     const auto shown = state_.output(*output)->shown;
-    bool pinned = window.pinned;
-    for (auto ancestor = window.parent; ancestor && !pinned;) {
-        const auto &parent = windows_.at(*ancestor);
-        pinned = parent.pinned && state_.window(*ancestor)->mapped;
-        ancestor = parent.parent;
-    }
+    const bool pinned = is_pinned(id);
     if (shown == entry->home_workspace) {
-        const auto fullscreen = pinned ? fullscreen_on(*output) : std::nullopt;
+        const auto fullscreen =
+            pinned && !is_always_on_top(id) ? fullscreen_on(*output) : std::nullopt;
         return !fullscreen || id == fullscreen || is_descendant(id, *fullscreen);
     }
     return shown && shown != scratchpad_workspace && pinned && !window.fullscreen &&
-           !fullscreen_on(*output);
+           (is_always_on_top(id) || !fullscreen_on(*output));
 }
 
 bool WindowManager::is_tiled(WindowId id, const Window &window) const {
@@ -911,7 +998,8 @@ WindowFlags WindowManager::window_flags(WindowId id) const {
         return {};
     }
     const auto &window = found->second;
-    return {is_tiled(id, window), window.fullscreen, window.maximized, window.pinned};
+    return {is_tiled(id, window), window.fullscreen, window.maximized, window.pinned,
+            window.always_on_top};
 }
 
 WindowView WindowManager::view(WindowId id) const {
@@ -934,41 +1022,41 @@ WindowView WindowManager::view(WindowId id) const {
     } else if (!window.fullscreen) {
         border = tile_layout ? layout.border_width(id) : layout_settings_.border_width;
     }
-    auto stacking = moving ? tile_move_->stacking : window.stacking;
-    if (preview) {
-        stacking |= fullscreen_priority | floating_priority;
-    } else if (ordinary && !is_tiled(id, window)) {
-        stacking |= floating_priority;
-    }
+    const auto root = transient_root(id);
+    const auto &family = windows_.at(root);
+    const bool floating = !family.maximized && !is_tiled(root, family);
+    auto layer = floating ? StackLayer::raised_float : StackLayer::normal;
     if (const auto output = window_output(id)) {
         if (ordinary && !preview && window.edge_positioned && !tile_layout) {
             clip = outputs_.find(*output)->second.bounds;
         }
-        if (window.fullscreen || window.parent) {
-            if (const auto fullscreen = fullscreen_on(*output);
-                fullscreen && (*fullscreen == id || is_descendant(id, *fullscreen))) {
-                // Scene order matters even if a fullscreen client submits a
-                // smaller buffer than its requested output rectangle.
-                stacking |= fullscreen_priority;
-            } else if (window.fullscreen) {
-                stacking = 0;
+        if (const auto shown = state_.output(*output)->shown) {
+            if (const auto focused = local_focus(*output, *shown)) {
+                const auto focused_root = transient_root(*focused);
+                const auto &focused_family = windows_.at(focused_root);
+                if (focused_root == root) {
+                    // A focused tile family also clears a covering maximized window.
+                    layer = StackLayer::focused;
+                } else if (floating && !focused_family.maximized &&
+                           is_tiled(focused_root, focused_family)) {
+                    layer = StackLayer::lowered_float;
+                }
             }
         }
-        if (!window.fullscreen && (tile_layout || window.maximized) &&
-            state_.output(*output)->shown == workspace && local_focus(*output, workspace) == id) {
-            const auto &siblings = state_.workspace(workspace)->windows;
-            const bool covered = tile_layout && std::ranges::any_of(siblings, [&](WindowId other) {
-                                     const auto &occluder = windows_.at(other);
-                                     return occluder.maximized && !occluder.fullscreen &&
-                                            occluder.stacking > stacking &&
-                                            state_.window(other)->mapped;
-                                 });
-            // Reveal the focused tile over a covering maximized window
-            // without changing layout order or either window's saved state.
-            if (window.maximized || covered) {
-                stacking |= maximized_focus_priority;
-            }
+        if (const auto fullscreen = fullscreen_on(*output);
+            fullscreen && (*fullscreen == id || is_descendant(id, *fullscreen))) {
+            // Order the full presentation above ordinary windows even when
+            // the submitted buffer is smaller than the requested rectangle.
+            layer = StackLayer::fullscreen;
+        } else if (family.fullscreen) {
+            layer = StackLayer::inactive_fullscreen;
         }
+    }
+    if (preview) {
+        layer = StackLayer::drag;
+    }
+    if (is_always_on_top(id)) {
+        layer = StackLayer::always_on_top;
     }
     return WindowView{
         .geometry = geometry(id, window),
@@ -980,7 +1068,7 @@ WindowView WindowManager::view(WindowId id) const {
         .tile_layout = tile_layout,
         .clip = clip,
         .border_width = border,
-        .stacking = stacking,
+        .stacking = stack_order(layer, moving ? tile_move_->stacking : window.stacking),
         .unclipped_move = preview,
     };
 }
@@ -1022,8 +1110,14 @@ void WindowManager::set_focus(std::optional<WindowId> id, bool remember,
     if (id && remember && focused_workspace()) {
         remember_focus(*id, *focused_workspace());
     }
-    if (id && id != focused_window_ && !is_tiled(*id, windows_.at(*id))) {
-        windows_.at(*id).stacking = ++sequence_;
+    if (id && id != focused_window_) {
+        const auto root = transient_root(*id);
+        if (!is_tiled(root, windows_.at(root))) {
+            raise_subtree(root);
+        }
+        if (*id != root) {
+            raise_subtree(*id);
+        }
     }
     focused_window_ = id;
     if (!track_keyboard_focus_) {
@@ -1074,14 +1168,14 @@ bool WindowManager::click(WindowId id) {
     }
     const auto output = *window_output(id);
     const auto top = fullscreen_on(output);
-    if (top && *top != id && !is_descendant(id, *top)) {
+    if (top && *top != id && !is_descendant(id, *top) && !is_always_on_top(id)) {
         return false;
     }
     finish_focus_cycle();
     set_focused_output(output);
     auto &window = windows_.at(id);
     if (focused_window_ == id && !is_tiled(id, window)) {
-        window.stacking = ++sequence_;
+        raise_subtree(id);
     }
     set_focus(id);
     return true;
@@ -1231,6 +1325,25 @@ bool WindowManager::move_to_workspace(WindowId id, WorkspaceId destination) {
     return true;
 }
 
+bool WindowManager::move_background_window(WindowId id, WorkspaceId destination) {
+    const auto *entry = state_.window(id);
+    if (!entry || !entry->mapped || destination == scratchpad_workspace ||
+        !state_.workspace(destination) || workspace_visible(destination) ||
+        workspace_visible(entry->home_workspace)) {
+        return false;
+    }
+    const auto root = transient_root(id);
+    if (std::ranges::any_of(windows_, [&](const auto &record) {
+            return record.second.pinned &&
+                   (record.first == root || is_descendant(record.first, root));
+        })) {
+        return false;
+    }
+    // Both layouts are hidden and no member of the family can be pinned on
+    // another workspace. The physical seat's layout and drag remain intact.
+    return relocate_window(root, destination, nullptr, true);
+}
+
 bool WindowManager::move_to_scratchpad(WindowId id) {
     const auto *entry = state_.window(id);
     if (!entry || !entry->mapped || entry->home_workspace == scratchpad_workspace) {
@@ -1250,13 +1363,15 @@ bool WindowManager::move_to_scratchpad(WindowId id) {
     return true;
 }
 
-bool WindowManager::set_maximized(WindowId id, bool enabled) {
+bool WindowManager::set_maximized(WindowId id, bool enabled, bool preserve_cycle) {
     auto found = windows_.find(id);
     if (found == windows_.end()) {
         return false;
     }
     cancel_move(id);
-    finish_focus_cycle();
+    if (!preserve_cycle) {
+        finish_focus_cycle();
+    }
     found->second.maximized = enabled;
     if (!enabled && focused_window_ &&
         (*focused_window_ == id || is_descendant(*focused_window_, id))) {
@@ -1269,20 +1384,22 @@ bool WindowManager::set_maximized(WindowId id, bool enabled) {
     return true;
 }
 
-bool WindowManager::set_fullscreen(WindowId id, bool enabled) {
+bool WindowManager::set_fullscreen(WindowId id, bool enabled, bool preserve_cycle) {
     auto found = windows_.find(id);
     if (found == windows_.end()) {
         return false;
     }
     cancel_move(id);
-    finish_focus_cycle();
+    if (!preserve_cycle) {
+        finish_focus_cycle();
+    }
     auto &window = found->second;
     window.fullscreen = enabled;
     const auto *entry = state_.window(id);
     const auto output = window_output(id);
     if (enabled && entry->mapped && output &&
         state_.output(*output)->shown == entry->home_workspace) {
-        window.stacking = ++sequence_;
+        raise_subtree(id);
         if (focused_output_ == output) {
             set_focus(id);
         } else {
@@ -1327,6 +1444,15 @@ bool WindowManager::toggle_pin(WindowId id) {
     return true;
 }
 
+bool WindowManager::toggle_always_on_top(WindowId id) {
+    auto found = windows_.find(id);
+    if (found == windows_.end() || !state_.window(id)->mapped) {
+        return false;
+    }
+    found->second.always_on_top = !found->second.always_on_top;
+    return true;
+}
+
 bool WindowManager::toggle_tiling(WindowId id) {
     auto found = windows_.find(id);
     if (found == windows_.end() || !state_.window(id)->mapped || found->second.parent ||
@@ -1346,7 +1472,7 @@ bool WindowManager::toggle_tiling(WindowId id) {
         }
     } else {
         remove_tile(id);
-        found->second.stacking = ++sequence_;
+        raise_subtree(id);
     }
     return true;
 }

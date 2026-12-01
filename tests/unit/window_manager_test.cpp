@@ -57,6 +57,43 @@ TEST(WindowManager, SelectsAndFollowsAcrossOutputsWithoutTransferringDestination
     EXPECT_TRUE(manager.state().valid());
 }
 
+TEST(WindowManager, BackgroundMoveKeepsTheShownWorkspacesAndUnrelatedDrag) {
+    auto config = default_config();
+    config.window.allow_edge_drag = true;
+    WindowManager manager(config);
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_TRUE(manager.select_workspace(2));
+    const auto parent = open_window(manager);
+    const auto dialog = open_window(manager, parent);
+    EXPECT_FALSE(manager.move_background_window(parent, 8));
+    ASSERT_TRUE(manager.select_workspace(1));
+    const auto foreground = open_window(manager);
+    const auto other = open_window(manager);
+    ASSERT_TRUE(manager.begin_move(other));
+    ASSERT_TRUE(manager.view(other).unclipped_move);
+    EXPECT_FALSE(manager.move_background_window(dialog, 6));
+    EXPECT_FALSE(manager.move_background_window(dialog, scratchpad_workspace));
+    ASSERT_TRUE(manager.move_background_window(dialog, 8));
+    EXPECT_EQ(manager.state().window(parent)->home_workspace, 8U);
+    EXPECT_EQ(manager.state().window(dialog)->home_workspace, 8U);
+    EXPECT_EQ(manager.focused_window(), other);
+    EXPECT_EQ(manager.state().output("left")->shown, 1U);
+    EXPECT_EQ(manager.state().output("right")->shown, 6U);
+    EXPECT_TRUE(manager.view(other).unclipped_move);
+    manager.cancel_move(other);
+
+    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.toggle_pin(parent));
+    ASSERT_TRUE(manager.select_workspace(6));
+    ASSERT_TRUE(manager.select_workspace(1));
+    EXPECT_FALSE(manager.move_background_window(dialog, 3));
+    EXPECT_TRUE(manager.view(parent).visible);
+    EXPECT_EQ(manager.focused_window(), other);
+    EXPECT_TRUE(manager.view(foreground).visible);
+    EXPECT_TRUE(manager.state().valid());
+}
+
 TEST(WindowManager, KeepsTenWorkspacesAndAdmitsAtMostTwoOutputs) {
     WindowManager manager;
     ASSERT_EQ(manager.state().workspaces().size(), workspace_count);
@@ -297,6 +334,9 @@ TEST(WindowManager, CyclesSeatHistoryAcrossDisplayedWorkspacesWithoutChangingThe
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left, true));
     ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_TRUE(manager.select_workspace(2));
+    const auto background = open_window(manager);
+    ASSERT_TRUE(manager.select_workspace(1));
     const auto a = open_window(manager);
     const auto b = open_window(manager);
     ASSERT_TRUE(manager.focus_output("right"));
@@ -311,6 +351,7 @@ TEST(WindowManager, CyclesSeatHistoryAcrossDisplayedWorkspacesWithoutChangingThe
                                      {d, "right"},
                                      {c, "right"}}) {
         ASSERT_TRUE(manager.cycle_focus(true));
+        ASSERT_TRUE(manager.move_background_window(background, 8));
         EXPECT_EQ(manager.focused_window(), id);
         EXPECT_EQ(manager.focused_output(), output);
         EXPECT_EQ(manager.state().output("left")->shown, 1U);
@@ -442,7 +483,7 @@ TEST(WindowManager, DirectionalFocusWrapsInTheCurrentWorkspace) {
     EXPECT_EQ(manager.focused_output(), "left");
 }
 
-TEST(WindowManager, KeyboardCycleRaisesFloatsAndMappingTilesPreservesTheirStack) {
+TEST(WindowManager, KeyboardCycleRaisesTheSelectedFloatAndFocusLowersFloatsBelowTiles) {
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left, true));
     const auto a = open_window(manager);
@@ -450,8 +491,8 @@ TEST(WindowManager, KeyboardCycleRaisesFloatsAndMappingTilesPreservesTheirStack)
     const auto b = open_window(manager);
     ASSERT_TRUE(manager.toggle_pin(b));
     const auto c = open_window(manager);
-    EXPECT_GT(manager.view(a).stacking, manager.view(c).stacking);
-    EXPECT_GT(manager.view(b).stacking, manager.view(c).stacking);
+    EXPECT_LT(manager.view(a).stacking, manager.view(c).stacking);
+    EXPECT_LT(manager.view(b).stacking, manager.view(c).stacking);
     ASSERT_TRUE(manager.cycle_focus(true));
     EXPECT_EQ(manager.focused_window(), b);
     EXPECT_GT(manager.view(b).stacking, manager.view(a).stacking);
@@ -616,7 +657,7 @@ TEST(WindowManager, DialogsRemainRelativeAndBackgroundDialogsDoNotTakeFocus) {
     EXPECT_EQ(manager.view(dialog).geometry.x, dialog_geometry.x + 32);
     EXPECT_EQ(manager.view(dialog).geometry.y, dialog_geometry.y - 3);
     ASSERT_TRUE(manager.click(parent));
-    EXPECT_GT(manager.view(parent).stacking, manager.view(dialog).stacking);
+    EXPECT_GT(manager.view(dialog).stacking, manager.view(parent).stacking);
     EXPECT_FALSE(manager.set_parent(parent, dialog));
     ASSERT_TRUE(manager.move_to_workspace(parent, 7));
     EXPECT_EQ(manager.state().window(dialog)->home_workspace, 7U);
@@ -625,6 +666,75 @@ TEST(WindowManager, DialogsRemainRelativeAndBackgroundDialogsDoNotTakeFocus) {
     EXPECT_TRUE(manager.state().window(dialog));
     EXPECT_TRUE(manager.view(dialog).visible);
     EXPECT_TRUE(manager.state().valid());
+}
+
+TEST(WindowManager, FocusComputesStackingSeparatelyForEachOutput) {
+    for (const auto layout : {Layout::dwindle, Layout::scrolling}) {
+        SCOPED_TRACE(static_cast<int>(layout));
+        auto config = default_config();
+        config.window.layout = layout;
+        WindowManager manager(config);
+        ASSERT_TRUE(manager.add_output("left", left, left, true));
+        ASSERT_TRUE(manager.add_output("right", right, right));
+        const auto left_tile = open_window(manager);
+        const auto left_float = open_window(manager);
+        ASSERT_TRUE(manager.toggle_tiling(left_float));
+        const auto left_dialog = open_window(manager, left_float);
+        ASSERT_TRUE(manager.click(left_tile));
+        EXPECT_GT(manager.view(left_tile).stacking, manager.view(left_dialog).stacking);
+        EXPECT_GT(manager.view(left_dialog).stacking, manager.view(left_float).stacking);
+
+        ASSERT_TRUE(manager.focus_output("right"));
+        const auto right_tile = open_window(manager);
+        const auto right_float = open_window(manager);
+        ASSERT_TRUE(manager.toggle_tiling(right_float));
+        EXPECT_GT(manager.view(right_float).stacking, manager.view(right_tile).stacking);
+        EXPECT_GT(manager.view(left_tile).stacking, manager.view(left_dialog).stacking);
+
+        ASSERT_TRUE(manager.click(left_dialog));
+        EXPECT_GT(manager.view(left_float).stacking, manager.view(left_tile).stacking);
+        EXPECT_GT(manager.view(left_dialog).stacking, manager.view(left_float).stacking);
+        EXPECT_GT(manager.view(right_float).stacking, manager.view(right_tile).stacking);
+    }
+}
+
+TEST(WindowManager, AlwaysOnTopFollowsWorkspaceVisibilityAndCanCombineWithPinning) {
+    WindowManager manager(false);
+    ASSERT_TRUE(manager.add_output("left", left, usable));
+    const auto overlay = open_window(manager);
+    const auto dialog = open_window(manager, overlay);
+    ASSERT_TRUE(manager.toggle_always_on_top(overlay));
+    EXPECT_TRUE(manager.window_flags(overlay).always_on_top);
+    EXPECT_FALSE(manager.window_flags(overlay).pinned);
+    ASSERT_TRUE(manager.select_workspace(3));
+    EXPECT_FALSE(manager.view(overlay).visible);
+    EXPECT_FALSE(manager.view(dialog).visible);
+
+    ASSERT_TRUE(manager.toggle_pin(overlay));
+    const auto fullscreen = open_window(manager);
+    ASSERT_TRUE(manager.set_fullscreen(fullscreen, true));
+    EXPECT_EQ(manager.focused_window(), fullscreen);
+    EXPECT_TRUE(manager.view(overlay).visible);
+    EXPECT_TRUE(manager.view(dialog).visible);
+    EXPECT_GT(manager.view(overlay).stacking, manager.view(fullscreen).stacking);
+    EXPECT_GT(manager.view(dialog).stacking, manager.view(overlay).stacking);
+    ASSERT_TRUE(manager.click(dialog));
+    EXPECT_EQ(manager.focused_window(), dialog);
+    EXPECT_TRUE(manager.has_fullscreen("left"));
+
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    EXPECT_FALSE(manager.view(overlay).visible);
+    const auto scratch = open_window(manager);
+    ASSERT_TRUE(manager.toggle_always_on_top(scratch));
+    EXPECT_TRUE(manager.view(scratch).visible);
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    EXPECT_FALSE(manager.view(scratch).visible);
+    EXPECT_TRUE(manager.view(overlay).visible);
+    ASSERT_TRUE(manager.click(fullscreen));
+    ASSERT_TRUE(manager.toggle_always_on_top(overlay));
+    EXPECT_EQ(manager.focused_window(), fullscreen);
+    EXPECT_FALSE(manager.view(overlay).visible);
+    EXPECT_FALSE(manager.view(dialog).visible);
 }
 
 TEST(WindowManager, ZeroOutputsPreserveExistingAndNewClients) {

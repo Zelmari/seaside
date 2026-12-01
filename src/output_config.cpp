@@ -44,6 +44,86 @@ auto rank(const OutputConfig::Output &output) {
     return std::tuple{-output.max_refresh_millihz, -output.max_pixels,
                       std::string_view(output.connector)};
 }
+
+std::expected<void, Diagnostic> place_row(std::vector<Change> &changes,
+                                          const std::vector<OutputSelector> &selectors) {
+    constexpr auto field = "monitors.left_to_right";
+    std::vector<Change *> row;
+    row.reserve(changes.size());
+    for (const auto &selector : selectors) {
+        Change *matched = nullptr;
+        for (auto &change : changes) {
+            if (!matches(selector, change.output->identity, change.connector)) {
+                continue;
+            }
+            if (matched) {
+                return failure(field, "Ambiguous output selector");
+            }
+            matched = &change;
+        }
+        if (matched) {
+            if (std::ranges::find(row, matched) != row.end()) {
+                return failure(field, "Multiple selectors match the same active output");
+            }
+            row.push_back(matched);
+        }
+    }
+    for (auto &change : changes) {
+        if (std::ranges::find(row, &change) == row.end()) {
+            row.push_back(&change);
+        }
+    }
+
+    int x = 0;
+    for (auto *change : row) {
+        if (change->settings.position) {
+            return failure(field, "Output order conflicts with the position for " +
+                                      std::string(change->connector));
+        }
+        change->next.x = x;
+        if (!fits(*change)) {
+            return failure(field, "Automatic output arrangement is out of range");
+        }
+        x += change->width;
+    }
+    return {};
+}
+
+std::expected<void, Diagnostic> place_coordinates(std::vector<Change> &changes) {
+    std::vector<const Change *> placed;
+    for (auto &change : changes) {
+        if (const auto position = change.settings.position) {
+            change.next.x = position->x;
+            change.next.y = position->y;
+            if (!fits(change) || std::ranges::any_of(placed, [&](const Change *other) {
+                    return intersects(change, *other);
+                })) {
+                return failure("monitors.position", "Invalid or overlapping position for " +
+                                                        std::string(change.connector));
+            }
+            placed.push_back(&change);
+        }
+    }
+    int next_x = 0;
+    for (auto &change : changes) {
+        if (!change.settings.position) {
+            change.next.x = next_x;
+            for (std::size_t pass = 0; pass < placed.size(); ++pass) {
+                for (const auto *other : placed) {
+                    if (intersects(change, *other)) {
+                        change.next.x = other->next.x + other->width;
+                    }
+                }
+            }
+            if (!fits(change)) {
+                return failure("monitors.position", "Automatic output arrangement is out of range");
+            }
+            next_x = change.next.x + change.width;
+            placed.push_back(&change);
+        }
+    }
+    return {};
+}
 } // namespace
 
 void OutputConfig::observe(wlr_output *handle, std::string_view connector,
@@ -260,43 +340,17 @@ std::expected<void, Diagnostic> OutputConfig::apply(const Config &config, bool p
             preferred = previous->output;
         }
     }
-    const auto placement_order = [preferred](const Change &change) {
+    const auto auto_order = [preferred](const Change &change) {
         return std::tuple{change.output != preferred, rank(*change.output)};
     };
-    std::ranges::sort(changes, [&](const Change &a, const Change &b) {
-        return placement_order(a) < placement_order(b);
-    });
-    std::vector<const Change *> placed;
-    for (auto &change : changes) {
-        if (const auto position = change.settings.position) {
-            change.next.x = position->x;
-            change.next.y = position->y;
-            if (!fits(change) || std::ranges::any_of(placed, [&](const Change *other) {
-                    return intersects(change, *other);
-                })) {
-                return failure("monitors.position", "Invalid or overlapping position for " +
-                                                        std::string(change.connector));
-            }
-            placed.push_back(&change);
-        }
-    }
-    int next_x = 0;
-    for (auto &change : changes) {
-        if (!change.settings.position) {
-            change.next.x = next_x;
-            for (std::size_t pass = 0; pass < placed.size(); ++pass) {
-                for (const auto *other : placed) {
-                    if (intersects(change, *other)) {
-                        change.next.x = other->next.x + other->width;
-                    }
-                }
-            }
-            if (!fits(change)) {
-                return failure("monitors.position", "Automatic output arrangement is out of range");
-            }
-            next_x = change.next.x + change.width;
-            placed.push_back(&change);
-        }
+    std::ranges::sort(
+        changes, [&](const Change &a, const Change &b) { return auto_order(a) < auto_order(b); });
+    // Keep primary selection and commit order independent of the row order.
+    const auto placement = config.monitors.left_to_right
+                               ? place_row(changes, *config.monitors.left_to_right)
+                               : place_coordinates(changes);
+    if (!placement) {
+        return placement;
     }
 
     std::size_t applied = 0;

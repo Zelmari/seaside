@@ -143,6 +143,8 @@ struct IpcServer::Impl {
     Handler handler;
     std::function<void()> on_exit;
     DeferredHandler deferred;
+    PeerHandler automation;
+    PeerClosed peer_closed;
     std::string path;
     std::string name;
     std::string lock_name;
@@ -162,6 +164,10 @@ struct IpcServer::Impl {
 };
 
 IpcServer::Impl::~Impl() noexcept {
+    while (!peers.empty()) {
+        const auto peer = peers.begin()->second;
+        peer->disconnect();
+    }
     if (has_bound && same_entry(directory.get(), name, socket_identity)) {
         unlinkat(directory.get(), name.c_str(), 0);
     }
@@ -400,15 +406,20 @@ void IpcServer::Impl::Peer::request(std::string_view wire) {
         subscribed = !closed;
         return;
     }
-    if (server.deferred && (method == "trace.export" || method == "action.settings_update" ||
-                            method == "action.night_light_set")) {
+    if (server.deferred &&
+        (method == "trace.export" || method == "action.settings_update" ||
+         method == "action.night_light_set" || method == "action.launch_workspace")) {
         defer(*id, method, record.object["params"]);
         return;
     }
 
     IpcResult result = std::unexpected(IpcError{"internal_error", "IPC command did not complete"});
     try {
-        result = server.handler(method, record.object["params"]);
+        if (method.starts_with("automation.") && server.automation) {
+            result = server.automation(fd.get(), method, record.object["params"]);
+        } else {
+            result = server.handler(method, record.object["params"]);
+        }
     } catch (...) {
         std::fputs("seaside: IPC command failed unexpectedly\n", stderr);
     }
@@ -526,6 +537,13 @@ void IpcServer::Impl::Peer::disconnect() noexcept {
     if (!closed) {
         closed = true;
         source.reset();
+        if (server.peer_closed) {
+            try {
+                server.peer_closed(fd.get());
+            } catch (...) {
+                std::fputs("seaside: IPC peer cleanup failed unexpectedly\n", stderr);
+            }
+        }
         server.peers.erase(fd.get());
     }
 }
@@ -641,6 +659,11 @@ const std::string &IpcServer::path() const noexcept {
 
 void IpcServer::event(std::string_view name, IpcJson data) noexcept {
     impl_->publish(name, std::move(data));
+}
+
+void IpcServer::on_automation(PeerHandler handler, PeerClosed closed) {
+    impl_->automation = std::move(handler);
+    impl_->peer_closed = std::move(closed);
 }
 
 } // namespace seaside

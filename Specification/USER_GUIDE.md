@@ -134,6 +134,14 @@ can acquire its lock from another output. A windowed app requires the cursor
 to be over its content. This policy is off by default and reloads apply from
 the next lock acquisition.
 
+A fullscreen app releases its pointer lock when keyboard focus leaves it.
+When you return with Alt+Tab, Seaside waits for Alt release before
+reactivating an eligible lock request. With centring off, Seaside keeps the
+pointer where it is if possible, then tries the saved position and a visible
+point in the app's lock region. With centring on, it tries the centre first.
+An always-on-top window can cover part or all of the region. The request
+stays pending if the region is fully covered.
+
 Under `[render.blur]`, set `enabled = true`
 to blur the backdrop behind translucent windows. Blur is off by default.
 Use `strength` from `0.0` through `1.0` and `passes` from `1` through `4`.
@@ -199,6 +207,7 @@ until it observes a completed save.
 | Alt+Tab | Cycle through recently focused windows on the workspaces currently displayed on all outputs |
 | Super+left mouse drag | Move a window |
 | Super+right mouse drag | Resize from a side or corner, or move a shared tile boundary |
+| Media play/pause, previous, and next | Control one eligible MPRIS player. Seaside prefers a playing player, then the one with the latest playback activity. |
 | Media volume down/up and mute | Adjust the default playback device in five-point steps, cap at 100%, or toggle mute |
 | Super+Shift+E | Exit Seaside and return to the console |
 
@@ -214,6 +223,19 @@ uncomment and save.
 "Super+B" = "exec firefox"
 ```
 
+On keyboards that send media events through Fn or Fn Lock, the printed play
+and track controls use the same shortcuts. Plain function keys remain
+available to apps and custom bindings. Existing generated stock tables
+receive the playback entries once. To add the defaults to a custom table,
+copy these lines into its existing `[keybinds]` section. Change a key name
+to remap the action or remove its line to disable it.
+
+```toml
+"XF86AudioPlay" = "media_play_pause"
+"XF86AudioPrev" = "media_previous"
+"XF86AudioNext" = "media_next"
+```
+
 Run `seasidectl bindings` to see the shortcuts the running session is using.
 [Binding examples and action names](SEASIDE_CONFIG_EXAMPLE.toml)
 
@@ -221,14 +243,22 @@ The default pointer is a 16-pixel black arrow with a white outline. Seaside
 passes that size to apps that read `XCURSOR_SIZE` unless the session already
 has a value. Apps can request their own pointer shapes. Tiled, floating, and maximized windows use
 `window.border_width`. A brighter border marks the focused window, and
-fullscreen windows are borderless. Focus navigation brings a selected tile
-in front of a maximized window that covers it and preserves that window's
-maximized state. To move or resize a floating
+fullscreen windows are borderless. Focusing a tile puts the workspace's
+tiles above ordinary floating windows and reveals the selected tile over a
+covering maximized window. Focusing a floating window raises it and its dialogs.
+To move or resize a floating
 window, drag its title bar or resize handles where the app provides them.
 Set `allow_edge_drag = true` in `[window]` to move floating windows partly
 past the edge and drop windows onto the other monitor's visible workspace.
 During a resize, Seaside can briefly scale the app's last drawn frame to keep
 the window aligned with the pointer while the app redraws.
+
+Use `seasidectl window toggle-always-on-top [ID]` or bind
+`toggle_window_always_on_top` to keep a window and its dialogs over other
+windows, including fullscreen and maximized apps. Supplying an ID leaves
+keyboard focus where it is. Pin the same window to show it on other numbered
+workspaces on its monitor. Always-on-top applies when its workspace is visible,
+including when the scratchpad is open.
 
 Set `titlebars = false` in the existing `[window]` table to hide app-drawn
 title bars in Foot and other Wayland apps that support decoration negotiation.
@@ -264,6 +294,16 @@ for each display. Use that value in a `[[monitors.output]]` override to set
 mode, scale, rotation or position for one monitor. The example shows how to
 write an override. Seaside selects the closest advertised refresh at the
 requested resolution within 0.5 Hz. For example, 60 Hz can select 59.951 Hz.
+
+Set `left_to_right = ["connector:HDMI-A-1", "connector:DP-1"]` in
+`[monitors]` to put HDMI-A-1 on the left. The list affects placement while
+`primary` still controls workspace ownership and which monitor shows the
+scratchpad. Seaside skips absent displays and appends unlisted displays in
+its usual automatic order. Each selector must identify at most one active
+display, and each display can appear only once. Use `position = "auto"`
+for all active displays with `left_to_right`. Saving the file applies a valid
+new order without restarting the session.
+
 One monitor owns workspaces 1–10. With two monitors, the primary owns 1–5
 and the secondary owns 6–10. A third connected monitor stays disabled until
 a slot opens. The pointer crosses anywhere along a side-by-side edge at the
@@ -291,10 +331,14 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl outputs` | List displays, selectors, modes, power state, and capabilities |
 | `seasidectl workspaces` / `seasidectl windows` | Inspect workspace and window IDs and state |
 | `seasidectl window icon ID` | Read an app-supplied icon name or base64 PNG bitmap |
+| `seasidectl window screenshot ID --output FILE` | Save a mapped window as a PNG using its ID |
 | `seasidectl focus` | Inspect the focused output, workspace, and window |
 | `seasidectl workspace 2` | Show workspace 2 |
 | `seasidectl window to-workspace 2` | Move the focused window to workspace 2 and follow it |
+| `seasidectl window move-background 42 --workspace 2` | Move window 42 and its dialog family between hidden workspaces |
+| `seasidectl launch --workspace 2 -- foot` | Place a standalone Wayland app on hidden workspace 2 |
 | `seasidectl window toggle-fullscreen` | Toggle fullscreen on the focused window |
+| `seasidectl window toggle-always-on-top [ID]` | Toggle always-on-top for the focused window or the specified window ID |
 | `seasidectl night-light status` | Show the requested night light and the display's applied state |
 | `seasidectl night-light on` | Enable night light and save the preference |
 | `seasidectl settings` | Read editable values and the settings revision |
@@ -317,6 +361,65 @@ Each `query.windows` row includes the app-supplied `icon_name` and a
 the window's icon name and `png_base64`. Use the named icon from your theme
 when available and the PNG as a fallback.
 
+Use the ID from `seasidectl windows` to capture a specific window, including
+one on a hidden workspace. A dialog with its own ID can be captured
+individually. The command leaves focus, pointer, and clipboard alone. On
+success its JSON result includes `window_id`, `output`, the PNG dimensions
+`width` and `height`, and the captured rectangle in root-surface logical
+units as `surface_x`, `surface_y`, `surface_width`, and `surface_height`.
+To map the centre of pixel `(x, y)` to the root surface, use
+`surface_x + (x + 0.5) * surface_width / width` and
+`surface_y + (y + 0.5) * surface_height / height`. The `frame_id` changes
+when the capture geometry changes or the window remaps. If the window closes
+or the geometry changes during capture, the command reports failure and
+leaves the destination file alone.
+
+### Background input
+
+Open one persistent connection to the local JSONL socket at
+`$XDG_RUNTIME_DIR/seaside/$WAYLAND_DISPLAY.sock` to automate a hidden native
+Wayland window. The connection gets a private keyboard and pointer that only
+the selected app can bind. Select the window by ID and wait for its app to bind
+both devices. A client may only have one automation seat at a time.
+
+| IPC method | Parameters |
+|---|---|
+| `automation.open` | `window_id` |
+| `automation.status` | Empty object |
+| `automation.move` | `frame_id`, `x`, `y` |
+| `automation.click` | `frame_id`, `x`, `y`, `button` |
+| `automation.button` | `frame_id`, `x`, `y`, `button`, `pressed` |
+| `automation.scroll` | `frame_id`, `x`, `y`, `axis`, `steps` |
+| `automation.key` | `frame_id`, `keycode`, `pressed` |
+| `automation.cancel` | Empty object |
+
+Pass the frame geometry ID and convert PNG pixels to root-surface logical
+coordinates using the screenshot metadata above. Every input method accepts an
+optional `window_id` from the same dialog family. Capture the dialog itself
+when addressing it by ID. Mouse buttons and keycodes use Linux evdev numbers,
+such as `272` for the left mouse button and `30` for A. Scroll `axis` is
+`vertical` or `horizontal` and `steps` is a signed number of wheel steps.
+For example, send an atomic click using the frame ID returned by your capture.
+
+```json
+{"v":1,"id":3,"method":"automation.click","params":{"frame_id":27,"x":18.5,"y":42.5,"button":272}}
+```
+
+Input pauses when the family is visible or the physical keyboard or pointer
+focuses another window on the same Wayland connection. The seat
+releases held keys and buttons when paused, cancelled, disconnected, or
+when a target is lost. Poll `automation.status` through `awaiting_devices`
+to `ready`. A client that cannot bind both devices reports `unsupported_client`.
+XWayland targets also report `unsupported_client`. Capture again after a
+`stale_frame` error.
+
+Headless Wayland probes received clicks and keys in Qt 6.12.1 and Foot 1.28.0.
+The SDL 3.4.20 probe received keys and required
+`SDL_MOUSE_FOCUS_CLICKTHROUGH=1` for a click immediately after keyboard entry.
+The GTK 3.24.52 and 4.24.2 probes left the additional seat unbound after mapping
+and returned `unsupported_client`.
+[SDL Wayland input handling](https://github.com/libsdl-org/SDL/blob/release-3.4.20/src/video/wayland/SDL_waylandevents.c#L926-L934)
+
 Shells such as Quickshell and Conch can use `query.settings`,
 `action.settings_update`, and the `settings.changed` event over the same local
 socket. Send `setting` and `value` with each update, and include `revision`
@@ -332,9 +435,27 @@ Its `setting` is `power.profile` or `applications.default_browser`. Its
 `config.recovered` marks
 the first accepted save after a `config.error`.
 
+`launch --workspace` executes a standalone Wayland command with a dedicated
+connection and a private runtime directory. Use a command that opens a new
+native Wayland instance. Session D-Bus activation, X11, layer-shell, and
+privileged clipboard control are unavailable to that client. Ordinary
+clipboard requests require a serial from the app’s seat. Apps with their own
+instance-reuse mechanism need their app-specific isolated-instance options.
+Launch `foot` directly for a fresh terminal. `footclient` requires an existing
+server and can try a shared socket, so Seaside rejects it for scoped launches.
+The command returns the first mapped `window_id`. If the app closes its
+connection or maps no window within eight seconds, the command returns
+`unsupported_launch`. Use trusted commands, which retain their usual access
+to files and services under your account.
+
+Both workspace commands check visibility on every display. `move-background`
+requires two hidden workspaces and an unpinned family. New windows, dialogs,
+and remaps from a scoped launch require a hidden workspace at map time. You
+can show an existing mapped window yourself by selecting its workspace.
+
 `window.changed` reports a window’s new workspace and flags. Its data includes
 `window_id`, `workspace_id`, `mapped`, `floating`, `fullscreen`, `maximized`,
-and `pinned`. Mapping, unmapping, and destruction have their own events.
+`pinned`, and `always_on_top`. Mapping, unmapping, and destruction have their own events.
 
 ## Use applications and sharing
 

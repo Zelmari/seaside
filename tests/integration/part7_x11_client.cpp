@@ -161,8 +161,8 @@ static void grab_pointer(xcb_connection_t *connection, xcb_window_t window, bool
         auto *geometry =
             xcb_get_geometry_reply(connection, xcb_get_geometry(connection, window), nullptr);
         if (geometry) {
-            const int16_t x = geometry->width / 2;
-            const int16_t y = geometry->height / 2;
+            const auto x = static_cast<int16_t>(geometry->width / 2);
+            const auto y = static_cast<int16_t>(geometry->height / 2);
             const bool warped =
                 succeeded(connection,
                           xcb_warp_pointer_checked(connection, XCB_NONE, window, 0, 0, 0, 0, x, y));

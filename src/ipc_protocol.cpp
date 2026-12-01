@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <linux/input-event-codes.h>
 #include <ostream>
 #include <set>
 #include <streambuf>
@@ -52,7 +54,18 @@ enum Parameter : unsigned {
     window = 1 << 2,
     delta = 1 << 4,
     enabled = 1 << 5,
+    argv = 1 << 14,
+    frame = 1 << 6,
+    x = 1 << 7,
+    y = 1 << 8,
+    button = 1 << 9,
+    pressed = 1 << 10,
+    keycode = 1 << 11,
+    axis = 1 << 12,
+    steps = 1 << 13,
 };
+
+constexpr auto frame_point = frame | x | y;
 
 struct Method {
     std::string_view name;
@@ -67,6 +80,7 @@ constexpr std::array methods{
     Method{"query.workspaces"},
     Method{"query.windows"},
     Method{"query.window_icon", window},
+    Method{"query.window_capture", window},
     Method{"query.focus"},
     Method{"query.config"},
     Method{"query.diagnostics"},
@@ -76,10 +90,13 @@ constexpr std::array methods{
     Method{"action.cycle_focus_mru"},
     Method{"action.workspace_select", workspace},
     Method{"action.window_to_workspace", workspace, window},
+    Method{"action.window_move_background", workspace | window},
+    Method{"action.launch_workspace", workspace | argv},
     Method{"action.scratchpad_toggle"},
     Method{"action.window_to_scratchpad", 0, window},
     Method{"action.window_toggle_tiling", 0, window},
     Method{"action.window_toggle_pin", 0, window},
+    Method{"action.window_toggle_always_on_top", 0, window},
     Method{"action.window_toggle_maximize", 0, window},
     Method{"action.window_toggle_fullscreen", 0, window},
     Method{"action.window_close", 0, window},
@@ -89,6 +106,14 @@ constexpr std::array methods{
     Method{"action.night_light_set", enabled},
     Method{"action.settings_update"},
     Method{"action.exit"},
+    Method{"automation.open", window},
+    Method{"automation.status"},
+    Method{"automation.move", frame_point, window},
+    Method{"automation.click", frame_point | button, window},
+    Method{"automation.button", frame_point | button | pressed, window},
+    Method{"automation.scroll", frame_point | axis | steps, window},
+    Method{"automation.key", frame | keycode | pressed, window},
+    Method{"automation.cancel"},
     Method{"trace.start"},
     Method{"trace.stop"},
     Method{"trace.export"},
@@ -107,6 +132,15 @@ constexpr std::array fields{
     Field{"window_id", window, "Expected window_id in 1..9007199254740991"},
     Field{"delta", delta, "Expected delta in 1..2147483647 logical pixels"},
     Field{"enabled", enabled, "Expected enabled to be a boolean"},
+    Field{"argv", argv, "Expected a command and argument strings without NUL bytes"},
+    Field{"frame_id", frame, "Expected a positive capture frame ID"},
+    Field{"x", x, "Expected a finite logical x coordinate"},
+    Field{"y", y, "Expected a finite logical y coordinate"},
+    Field{"button", button, "Expected a Linux mouse button code (272 through 279)"},
+    Field{"pressed", pressed, "Expected pressed to be a boolean"},
+    Field{"keycode", keycode, "Expected a Linux evdev keycode"},
+    Field{"axis", axis, "Expected vertical or horizontal axis"},
+    Field{"steps", steps, "Expected 1 to 30 scroll steps in either direction"},
 };
 
 bool integer_in_range(const IpcJson &value, std::uint64_t min, std::uint64_t max) {
@@ -128,7 +162,32 @@ bool valid_field(Parameter field, const IpcJson &value) {
     case window:
         return integer_in_range(value, 1, id_limit);
     case enabled:
+    case pressed:
         return value.is_boolean();
+    case argv:
+        return value.is_array() && !value.empty() && value.front().is_string() &&
+               !value.front().get_ref<const std::string &>().empty() &&
+               std::ranges::all_of(value, [](const IpcJson &part) {
+                   return part.is_string() &&
+                          part.get_ref<const std::string &>().find('\0') == std::string::npos;
+               });
+    case frame:
+        return integer_in_range(value, 1, id_limit);
+    case x:
+    case y:
+        return value.is_number() && std::isfinite(value.get<double>()) &&
+               std::abs(value.get<double>()) < logical_limit;
+    case button:
+        return integer_in_range(value, BTN_MOUSE, BTN_TASK);
+    case keycode:
+        return integer_in_range(value, 1, KEY_MAX);
+    case axis:
+        return value == "vertical" || value == "horizontal";
+    case steps:
+        return value.is_number_unsigned()
+                   ? integer_in_range(value, 1, 30)
+                   : value.is_number_integer() && value.get<std::int64_t>() >= -30 &&
+                         value.get<std::int64_t>() <= -1;
     }
     return false;
 }

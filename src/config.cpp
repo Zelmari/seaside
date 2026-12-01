@@ -53,16 +53,38 @@ bool retired_workspace_binding(std::string_view text, Chord chord) {
            id <= std::numeric_limits<std::int32_t>::max();
 }
 
-void upgrade_stock_bindings(std::string_view text, BindingMap &bindings) {
+bool upgrade_stock_bindings(std::string_view text, BindingMap &bindings) {
     const bool upgrade_directions = text.contains(legacy_move_binding_example);
     const bool upgrade_scratchpad =
         text.contains(legacy_bindings_comment) && !text.contains(bindings_comment);
-    if ((!upgrade_directions && !upgrade_scratchpad) || bindings.empty()) {
-        return;
-    }
+    const bool upgrade_playback = !text.contains(playback_bindings_comment) &&
+                                  (upgrade_scratchpad || text.contains(bindings_comment));
+    if ((!upgrade_directions && !upgrade_scratchpad && !upgrade_playback) || bindings.empty())
+        return false;
 
-    auto stock = default_bindings();
+    auto stock = legacy_default_bindings();
     const auto scratchpad = parse_chord("Super+grave").value();
+    auto legacy_stock = stock;
+    if (upgrade_scratchpad)
+        legacy_stock.erase(scratchpad);
+    if (upgrade_directions) {
+        for (const auto *key : {"Left", "Right", "Up", "Down"})
+            legacy_stock.erase(parse_chord(std::string("Super+Shift+") + key).value());
+    }
+    bool migrate_playback = upgrade_playback && legacy_stock == bindings;
+    if (upgrade_playback && upgrade_scratchpad && !migrate_playback) {
+        // Before screenshot shortcuts, both chords were absent from the template.
+        legacy_stock.erase(parse_chord("Super+S").value());
+        legacy_stock.erase(parse_chord("Super+Shift+S").value());
+        migrate_playback = legacy_stock == bindings;
+    }
+    // Earlier migrations can still match stock maps that already contain
+    // explicit playback defaults.
+    for (const auto &[chord, action] : playback_bindings()) {
+        if (const auto found = bindings.find(chord);
+            found != bindings.end() && found->second == action)
+            stock.emplace(chord, action);
+    }
     BindingMap added;
     added.insert(stock.extract(scratchpad));
     if (upgrade_directions) {
@@ -91,6 +113,9 @@ void upgrade_stock_bindings(std::string_view text, BindingMap &bindings) {
     if (upgrade_scratchpad && stock == bindings) {
         bindings.merge(added);
     }
+    if (migrate_playback)
+        bindings.insert(playback_bindings().begin(), playback_bindings().end());
+    return migrate_playback;
 }
 
 // toml++ bounds nested values, but not arbitrarily long dotted table paths.
@@ -408,7 +433,8 @@ class Validator {
 
 void parse_monitors(Validator &v, const toml::table &table, Config::Monitors &target) {
     v.keys(table,
-           {"primary", "resolution", "refresh_rate", "scale", "rotation", "position", "output"},
+           {"primary", "left_to_right", "resolution", "refresh_rate", "scale", "rotation",
+            "position", "output"},
            "monitors");
     if (auto primary = v.string(table.get("primary"), "monitors.primary")) {
         if (*primary != "auto") {
@@ -417,6 +443,31 @@ void parse_monitors(Validator &v, const toml::table &table, Config::Monitors &ta
                 target.primary = std::move(*parsed);
             else
                 v.fail(table.get("primary"), "monitors.primary", parsed.error().message);
+        }
+    }
+    if (const auto *node = table.get("left_to_right")) {
+        constexpr auto field = "monitors.left_to_right";
+        const auto *array = node->as_array();
+        if (!array) {
+            v.fail(node, field, "Expected an array of output selectors");
+            return;
+        }
+        std::set<std::string> seen;
+        auto &order = target.left_to_right.emplace();
+        for (const auto &item : *array) {
+            auto value = v.string(&item, field);
+            if (!value)
+                return;
+            auto selector = parse_output_selector(*value);
+            if (!selector) {
+                v.fail(&item, field, selector.error().message);
+                return;
+            }
+            if (!seen.insert(std::move(*value)).second) {
+                v.fail(&item, field, "Duplicate output selector");
+                return;
+            }
+            order.push_back(std::move(*selector));
         }
     }
     target.defaults.resolution = v.resolution(table.get("resolution"), "monitors.resolution");
@@ -485,7 +536,10 @@ std::string_view default_template() noexcept {
     return text;
 }
 
-std::expected<Config, Diagnostic> parse_config(std::string_view text, std::string_view path) {
+std::expected<Config, Diagnostic> parse_config(std::string_view text, std::string_view path,
+                                               bool *migrated_playback) {
+    if (migrated_playback)
+        *migrated_playback = false;
     if (text.size() > max_config_bytes || !safe_table_depth(text)) {
         return std::unexpected(Diagnostic{bounded(path, 4096), 0, 0, "",
                                           "Configuration exceeds size or nesting limit"});
@@ -697,7 +751,11 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
             if (retired && !v.failure)
                 std::fputs("seaside: ignored retired workspace bindings in the configuration\n",
                            stderr);
-            upgrade_stock_bindings(text, config.keybinds);
+            if (!v.failure) {
+                const bool migrated = upgrade_stock_bindings(text, config.keybinds);
+                if (migrated_playback)
+                    *migrated_playback = migrated;
+            }
         }
         if (v.failure)
             return std::unexpected(std::move(*v.failure));

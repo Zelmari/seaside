@@ -346,6 +346,19 @@ bool Scene::window_capture_client_ready(pid_t pid, uid_t uid) const noexcept {
     return seaside_scene_window_capture_client_ready(bridge_.get(), pid, uid);
 }
 
+std::optional<seaside_window_capture_info>
+Scene::window_capture_info(std::uint64_t id) const noexcept {
+    seaside_window_capture_info info{};
+    if (!seaside_scene_get_window_capture_info(bridge_.get(), id, &info))
+        return {};
+    return info;
+}
+
+std::optional<std::uint64_t> Scene::window_capture_frame_id(std::uint64_t id) const noexcept {
+    const auto info = window_capture_info(id);
+    return info ? std::optional{info->frame_id} : std::nullopt;
+}
+
 void Scene::capture_pointer(double x, double y) noexcept {
     seaside_scene_capture_pointer(bridge_.get(), x, y);
 }

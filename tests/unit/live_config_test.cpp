@@ -216,6 +216,53 @@ TEST_F(LiveConfigTest, KeepsMigratedScratchpadBindingRemovalAndReassignmentAcros
     EXPECT_EQ(load_startup_config(store, paths).config.keybinds, transaction().active().keybinds);
 }
 
+std::string stock_before_playback() {
+    std::string text = "[keybinds]\n";
+    text += bindings_comment;
+    text += '\n';
+    for (const auto &[key, action] : legacy_default_bindings())
+        text += '"' + format_chord(key) + "\" = \"" + format_action(action) + "\"\n";
+    return text;
+}
+
+TEST_F(LiveConfigTest, SavesPlaybackMigrationAndHonorsRemovalOfAllPlaybackBindings) {
+    const auto old = stock_before_playback();
+    ASSERT_TRUE(store.publish(paths.user, old, PublishMode::create_user_file));
+    ASSERT_NO_FATAL_FAILURE(start());
+    EXPECT_EQ(transaction().active().keybinds, default_bindings());
+    EXPECT_NE(user_config().find(playback_bindings_comment), std::string::npos);
+
+    for (const auto &[chord, action] : playback_bindings()) {
+        const auto result = update({Setting::keybinds, {}, chord});
+        ASSERT_TRUE(result) << result.error().message;
+        EXPECT_TRUE(*result);
+    }
+    EXPECT_EQ(transaction().active().keybinds, legacy_default_bindings());
+    EXPECT_EQ(load_startup_config(store, paths).config.keybinds, legacy_default_bindings());
+}
+
+TEST_F(LiveConfigTest, MigratesPlaybackOnReloadAndLeavesCustomTablesAlone) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto old = stock_before_playback();
+    auto custom = old;
+    const std::string original = "\"Super+Q\" = \"close_window\"";
+    ASSERT_NE(custom.find(original), std::string::npos);
+    custom.replace(custom.find(original), original.size(), "\"Super+Q\" = \"exit\"");
+    replace(custom);
+    ASSERT_TRUE(pump_until([&] {
+        return transaction().active().keybinds.size() == legacy_default_bindings().size();
+    }));
+    EXPECT_EQ(user_config(), custom);
+
+    replace(old);
+    ASSERT_TRUE(pump_until([&] {
+        return transaction().active().keybinds == default_bindings() &&
+               transaction().recovery_persisted();
+    }));
+    EXPECT_NE(user_config().find(playback_bindings_comment), std::string::npos);
+    EXPECT_EQ(snapshot(), user_config());
+}
+
 TEST_F(LiveConfigTest, QueuedTogglesUseTheSettingAcceptedByThePreviousEdit) {
     ASSERT_NO_FATAL_FAILURE(start());
     std::vector<std::pair<LiveConfig::EditResult, bool>> replies;

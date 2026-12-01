@@ -4,7 +4,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv) try {
     if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--browser-query")
         return seaside::report_browser_information(argc == 3 ? argv[2] : nullptr);
     if (argc != 3)
@@ -32,4 +32,7 @@ int main(int argc, char **argv) {
                                     {"effective", std::move(effective)}}
                   << std::endl;
     }
+} catch (const std::exception &error) {
+    std::cerr << "browser preferences fixture: " << error.what() << '\n';
+    return 1;
 }

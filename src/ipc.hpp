@@ -32,6 +32,9 @@ class IpcServer final {
     // event-loop thread when the deferred result is available.
     using DeferredHandler = std::function<std::optional<IpcResult>(
         std::string_view method, const IpcJson &params, Completion)>;
+    using PeerHandler =
+        std::function<IpcResult(int peer, std::string_view method, const IpcJson &params)>;
+    using PeerClosed = std::function<void(int peer)>;
 
     // The exit callback requests event-loop termination after the acknowledgement
     // has been written or its deadline expires.
@@ -44,6 +47,8 @@ class IpcServer final {
 
     const std::string &path() const noexcept;
     void event(std::string_view name, IpcJson data) noexcept;
+    // Automation keeps state for the lifetime of one control connection.
+    void on_automation(PeerHandler handler, PeerClosed closed);
 
   private:
     struct Impl;

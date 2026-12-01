@@ -58,6 +58,8 @@ class Scene final {
     bool enable_window_capture(wlr_allocator *allocator, wlr_renderer *renderer,
                                wlr_ext_image_copy_capture_manager_v1 *copy) noexcept;
     bool window_capture_client_ready(pid_t pid, uid_t uid) const noexcept;
+    std::optional<seaside_window_capture_info> window_capture_info(std::uint64_t id) const noexcept;
+    std::optional<std::uint64_t> window_capture_frame_id(std::uint64_t id) const noexcept;
     void capture_pointer(double x, double y) noexcept;
     void place_window(std::uint64_t id, const seaside_scene_window_placement &placement) noexcept;
     std::uint32_t configure_tiled_window(std::uint64_t id, seaside_scene_rect geometry) noexcept;

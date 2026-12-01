@@ -243,7 +243,7 @@ core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
-   'src/window_capture.cpp', 'src/render_assets.cpp'],
+   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp'],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib],
   link_with: work_foundation,
@@ -260,11 +260,12 @@ test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeou
 
 capture_test = executable(
   'seaside-output-capture-test',
-  ['tests/integration/output_capture.cpp', 'tests/integration/capture_fence_fixture.cpp', capture_source_client, capture_copy_client, capture_copy_code,
+  ['tests/integration/output_capture.cpp', 'tests/integration/capture_fence_fixture.cpp',
+   'src/window_screenshot.cpp', capture_source_client, capture_copy_client, capture_copy_code,
    xdg_output_client, xdg_output_code, xdg_shell_client_header, xdg_shell_private_code,
    foreign_toplevel_client, legacy_capture_client, display_protocols['tearing-control-v1'], display_protocols['viewporter']],
   include_directories: include_directories('src'),
-  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, threads],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads],
   link_args: ['-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
               '-Wl,--wrap=wlr_linux_drm_syncobj_v1_state_add_release_point',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_create', '-Wl,--wrap=wlr_drm_syncobj_timeline_unref',
@@ -280,6 +281,11 @@ test('part3-output-capture', capture_test, suite: ['integration', 'part3'], time
 test('part7-selected-capture', capture_test, args: ['part7'], suite: ['integration', 'part7'],
   timeout: 25, env: {'SEASIDE_TEST_PART': '7', 'SEASIDE_REQUIREMENTS': '7.2,11,12.2b'},
 )
+grim = find_program('grim', required: false)
+if grim.found()
+  test('part13-window-png', capture_test, args: ['part13'], suite: ['integration', 'part13'],
+    timeout: 25)
+endif
 
 tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon, glib,
                     cpp.find_library('m')]
@@ -437,7 +443,7 @@ bridge_paths = configure_file(output: 'bridge_paths.hpp', configuration: bridge_
 
 session_foundation = static_library(
   'seaside-session-foundation',
-  ['src/session_activation.cpp', 'src/session_bus.cpp', 'src/session_pipewire.cpp',
+  ['src/media_playback.cpp', 'src/session_activation.cpp', 'src/session_bus.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
    'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
   include_directories: include_directories('src'),
@@ -532,8 +538,14 @@ ipc_foundation = static_library(
   dependencies: [nlohmann_json, wayland_server],
   link_with: config_foundation, install: false,
 )
+automation_foundation = static_library(
+  'seaside-automation-foundation', 'src/automation.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, xkbcommon, nlohmann_json],
+  install: false,
+)
 seasidectl = executable(
-  'seasidectl', ['src/seasidectl.cpp', build_info],
+  'seasidectl', ['src/seasidectl.cpp', 'src/window_screenshot.cpp', build_info],
   include_directories: include_directories('src'),
   dependencies: nlohmann_json, link_with: ipc_foundation, install: true,
 )
@@ -605,7 +617,8 @@ seaside = executable(
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm, systemd, pipewire, xkbcommon, xau, threads, nlohmann_json, gio_unix],
   link_with: [core, tty_foundation, config_foundation, capture_foundation, session_foundation,
-              desktop_foundation, ipc_foundation, idle_foundation, trace_foundation],
+              desktop_foundation, ipc_foundation, idle_foundation, trace_foundation,
+              automation_foundation],
   link_depends: bridge_binary,
   install: true,
 )
@@ -718,18 +731,30 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
 
 part4_fixture = executable(
   'seaside-part4-fixture',
-  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp',
+  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'src/window_screenshot.cpp',
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
-  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, xkbcommon, threads, gtest],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
   link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
-  link_with: [desktop_foundation, core, tty_foundation, config_foundation], install: false,
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
+              automation_foundation, ipc_foundation], install: false,
 )
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
 )
+test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
+  suite: ['integration', 'part13'], timeout: 20,
+)
+test('part13-background-automation', part4_fixture, args: ['background-automation'],
+  suite: ['integration', 'part13'], timeout: 30, env: {'SEASIDE_TEST_PART': '13'},
+)
+if grim.found()
+  test('part13-background-acceptance', part4_fixture, args: ['background-acceptance'],
+    suite: ['integration', 'part13'], timeout: 30, env: {'SEASIDE_TEST_PART': '13'},
+  )
+endif
 test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
   suite: ['integration', 'part4'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '4,8.1,12.2b'},
@@ -754,6 +779,14 @@ test('part12-fullscreen-confinement', part4_fixture, args: ['fullscreen-confinem
 test('part12-fullscreen-lock', part4_fixture, args: ['fullscreen-lock'],
   suite: ['integration', 'part12'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '12', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
+)
+test('part13-fullscreen-lock-cycle', part4_fixture, args: ['fullscreen-lock-cycle'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.4'},
+)
+test('part13-window-stacking', part4_fixture, args: ['window-stacking'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,6.1,6.2,7.2'},
 )
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},

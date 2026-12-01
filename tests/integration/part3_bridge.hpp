@@ -30,6 +30,7 @@ struct part3_output *part3_output_create(struct wl_display *display, struct wlr_
                                          struct wlr_allocator *allocator,
                                          struct wlr_renderer *renderer);
 struct wlr_output *part3_output_handle(struct part3_output *output);
+void part3_output_allow_scanout(struct part3_output *output);
 bool part3_output_set_scale(struct part3_output *output, float scale);
 bool part3_output_set_transform(struct part3_output *output, int transform);
 struct part3_input *part3_input_create(struct wlr_backend *backend);

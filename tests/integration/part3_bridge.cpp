@@ -145,6 +145,13 @@ struct wlr_output *part3_output_handle(struct part3_output *output) {
     return output ? output->output : nullptr;
 }
 
+void part3_output_allow_scanout(struct part3_output *output) {
+    if (output->render_locked) {
+        wlr_output_lock_attach_render(output->output, false);
+        output->render_locked = false;
+    }
+}
+
 bool part3_output_set_scale(struct part3_output *output, float scale) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);

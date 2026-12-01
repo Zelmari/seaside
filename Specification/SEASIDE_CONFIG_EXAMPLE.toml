@@ -57,6 +57,10 @@ default_input = "auto"
 # or a selector: "identity:<as-reported>" / "connector:<output-name>".
 # Use `seasidectl outputs` to discover valid monitor selectors.
 primary = "auto"
+# Optional left-to-right order, independent of the primary display.
+# Absent selectors are skipped. Unlisted displays follow in auto order.
+# Use automatic positions on every active display when setting this list.
+# left_to_right = ["connector:HDMI-A-1", "connector:DP-1"]
 # Mode: "auto" = preferred/native resolution + highest Hz at that res.
 # Resolution override: "WIDTHxHEIGHT", e.g. "2560x1440".
 # Refresh rate override: unquoted positive Hz number, e.g. 180 or 59.94.
@@ -145,6 +149,7 @@ temperature_kelvin = 4500
 # Drag gestures: Super+MouseLeftDrag and Super+MouseRightDrag.
 # All default bindings can be removed or remapped.
 # This table is the complete binding map. Delete or comment an entry to disable it.
+# Seaside playback shortcut migration is complete.
 # An empty [keybinds] table disables all bindings; omitting the table uses defaults.
 "Super+Space" = "exec wofi --show drun"
 "Super+S" = "exec seaside-screenshot region"
@@ -193,6 +198,9 @@ temperature_kelvin = 4500
 "Super+Return" = "exec foot"  # Default terminal; installed through Seaside package dependencies.
 # Standard media events, including those produced by Fn on supported keyboards.
 # Fn/Fn-Lock and physical key positions are keyboard-specific; Fn is not a modifier here.
+"XF86AudioPlay" = "media_play_pause"
+"XF86AudioPrev" = "media_previous"
+"XF86AudioNext" = "media_next"
 # External wpctl controls the current default playback device; 5% steps, max 100%.
 "XF86AudioLowerVolume" = "exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"
 "XF86AudioRaiseVolume" = "exec wpctl set-volume --limit 1 @DEFAULT_AUDIO_SINK@ 5%+"
@@ -204,7 +212,9 @@ temperature_kelvin = 4500
 #   move_window DIR; swap_window DIR; resize_window DIR [DISTANCE]
 #   workspace ID; move_to_workspace ID; toggle_scratchpad; move_to_scratchpad
 #   toggle_window_pin; toggle_window_maximize; toggle_window_fullscreen
+#   toggle_window_always_on_top
 #   close_window; night_light on; night_light off; night_light toggle
+#   media_play_pause; media_previous; media_next
 #   exit; exec SHELL_COMMAND
 # DIR = left/right/up/down; ID = integer from 1 through 10.
 # DISTANCE = optional positive logical pixels, default 32.

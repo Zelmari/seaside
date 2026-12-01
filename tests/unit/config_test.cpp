@@ -30,6 +30,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_TRUE(value.window.titlebars);
     EXPECT_FALSE(value.window.allow_edge_drag);
     EXPECT_FALSE(value.monitors.primary);
+    EXPECT_FALSE(value.monitors.left_to_right);
     EXPECT_FALSE(value.monitors.defaults.resolution);
     EXPECT_FALSE(value.monitors.defaults.refresh_rate);
     EXPECT_FALSE(value.monitors.defaults.position);
@@ -49,7 +50,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.render.fullscreen_aspect, seaside::FullscreenAspect::preserve);
     EXPECT_FALSE(value.night_light.enabled);
     EXPECT_EQ(value.night_light.temperature_kelvin, 4500);
-    EXPECT_EQ(value.keybinds.size(), 45U);
+    EXPECT_EQ(value.keybinds.size(), 48U);
 }
 
 TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefaults) {
@@ -475,6 +476,28 @@ TEST_F(ConfigTest, MonitorOverridesDistinguishInheritanceFromExplicitAuto) {
     EXPECT_EQ(automatic.scale, 2);
     EXPECT_EQ(automatic.rotation, 180);
     EXPECT_TRUE(seaside::validate_monitor_matches(*result, {}));
+}
+
+TEST_F(ConfigTest, MonitorOrderRequiresUniqueSelectors) {
+    const auto parsed =
+        seaside::parse_config("[monitors]\nleft_to_right=['identity:panel-id','connector:DP-1']");
+    ASSERT_TRUE(parsed);
+    ASSERT_TRUE(parsed->monitors.left_to_right);
+    EXPECT_EQ(*parsed->monitors.left_to_right,
+              (std::vector<seaside::OutputSelector>{{seaside::SelectorKind::identity, "panel-id"},
+                                                    {seaside::SelectorKind::connector, "DP-1"}}));
+    const auto empty = seaside::parse_config("[monitors]\nleft_to_right=[]");
+    ASSERT_TRUE(empty);
+    ASSERT_TRUE(empty->monitors.left_to_right);
+    EXPECT_TRUE(empty->monitors.left_to_right->empty());
+    for (const auto *value : {"'connector:DP-1'", "['auto']", "['connector:']", "[1]",
+                              "['connector:DP-1','connector:DP-1']"}) {
+        SCOPED_TRACE(value);
+        const auto rejected =
+            seaside::parse_config(std::string("[monitors]\nleft_to_right=") + value);
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error().field, "monitors.left_to_right");
+    }
 }
 
 TEST_F(ConfigTest, ConnectedIdentityAmbiguityAndAliasedDuplicatesAreRejected) {

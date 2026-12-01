@@ -482,6 +482,10 @@ std::string_view Satellite::authority_path() const noexcept {
     return impl_->authority.path;
 }
 
+bool Satellite::is_peer(pid_t pid) const noexcept {
+    return pid > 0 && impl_->child == pid;
+}
+
 bool Satellite::enable() noexcept {
     if (!impl_->set_watch(true)) {
         return false;

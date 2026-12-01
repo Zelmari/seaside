@@ -109,10 +109,38 @@ struct observation : seaside::TtyInputObserver {
 
 struct KeyboardObservation : observation {
     unsigned keyboard_activity = 0;
+    unsigned playback_shortcuts = 0;
+    unsigned previous_shortcuts = 0;
+    unsigned next_shortcuts = 0;
+    unsigned volume_shortcuts = 0;
+    uint32_t next_keysym = XKB_KEY_XF86AudioNext;
 
     void input_activity(bool pointer) noexcept override {
         check(!pointer, "unexpected pointer activity in the keyboard fixture");
         ++keyboard_activity;
+    }
+
+    bool shortcut_pressed(uint8_t modifiers, uint32_t keysym) noexcept override {
+        if (modifiers == 0) {
+            if (keysym == next_keysym) {
+                ++next_shortcuts;
+                return true;
+            }
+            switch (keysym) {
+            case XKB_KEY_XF86AudioPlay:
+                ++playback_shortcuts;
+                return true;
+            case XKB_KEY_XF86AudioPrev:
+                ++previous_shortcuts;
+                return true;
+            case XKB_KEY_XF86AudioLowerVolume:
+            case XKB_KEY_XF86AudioRaiseVolume:
+            case XKB_KEY_XF86AudioMute:
+                ++volume_shortcuts;
+                return true;
+            }
+        }
+        return observation::shortcut_pressed(modifiers, keysym);
     }
 };
 
@@ -628,6 +656,34 @@ static void exercise_wayland_keyboard(void) {
           "the compositor consumed an unbound Shift+digit release");
     key(&second, KEY_LEFTSHIFT, WL_KEYBOARD_KEY_STATE_RELEASED);
     round_trip(server, client);
+
+    const auto press = [&](uint32_t code) {
+        key(&second, code, WL_KEYBOARD_KEY_STATE_PRESSED);
+        key(&second, code, WL_KEYBOARD_KEY_STATE_RELEASED);
+    };
+    const unsigned before_media = keyboard_client.key_events;
+    press(KEY_PLAYPAUSE);
+    press(KEY_PREVIOUSSONG);
+    press(KEY_NEXTSONG);
+    press(KEY_VOLUMEDOWN);
+    press(KEY_VOLUMEUP);
+    press(KEY_MUTE);
+    round_trip(server, client);
+    check(observation.playback_shortcuts == 1 && observation.previous_shortcuts == 1 &&
+              observation.next_shortcuts == 1 && observation.volume_shortcuts == 3 &&
+              keyboard_client.key_events == before_media,
+          "evdev media keys did not dispatch their XF86 shortcuts or leaked to the client");
+    press(KEY_F8);
+    round_trip(server, client);
+    check(keyboard_client.key_events == before_media + 2 && keyboard_client.key == KEY_F8,
+          "an unbound function key did not reach the client");
+    observation.next_keysym = XKB_KEY_F8;
+    press(KEY_F8);
+    press(KEY_NEXTSONG);
+    round_trip(server, client);
+    check(observation.next_shortcuts == 2 && keyboard_client.key_events == before_media + 4 &&
+              keyboard_client.key == KEY_NEXTSONG,
+          "remapped media chord did not dispatch or the unbound media key was consumed");
 
     struct wl_keyboard *bound_keyboard = keyboard_client.keyboard;
     const unsigned before_resume = keyboard_client.key_events;

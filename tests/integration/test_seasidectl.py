@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 
 def exchange(binary, listener, env, args, response, event=None):
@@ -30,6 +32,64 @@ def exchange(binary, listener, env, args, response, event=None):
                 cli.kill()
 
 
+def png(width, height):
+    def chunk(tag, body):
+        return (struct.pack(">I", len(body)) + tag + body +
+                struct.pack(">I", zlib.crc32(tag + body)))
+
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(b"".join(b"\0" + b"\xf0\0\0" * width
+                                                 for _ in range(height)))) +
+            chunk(b"IEND", b""))
+
+
+def screenshot_exchange(binary, listener, env, success, runtime):
+    output = Path(runtime, "window screenshot.png")
+    image = png(3, 2)
+    helper = Path(runtime, "grim")
+    helper.write_text(
+        f"#!{sys.executable}\nimport os, sys\n"
+        "assert sys.argv[1:] == ['-s', '1', '-t', 'png', '-T', 'capture-target', '-']\n"
+        "assert 'WAYLAND_SOCKET' not in os.environ\n"
+        f"assert os.environ['WAYLAND_DISPLAY'] == {str(Path(runtime, 'right-display'))!r}\n"
+        f"sys.stdout.buffer.write({image!r})\n"
+    )
+    helper.chmod(0o700)
+    env = dict(env, PATH=runtime + os.pathsep + os.environ["PATH"], WAYLAND_SOCKET="999")
+    result = {"window_id": 7, "frame_id": 31, "width": 3, "height": 2,
+              "surface_x": -1, "surface_y": 0, "surface_width": 2, "surface_height": 1,
+              "display": str(Path(runtime, "right-display")), "identifier": "capture-target"}
+    args = [binary, "window", "screenshot", "7", "--output", str(output)]
+
+    for stale in (False, True):
+        prior = b"previous contents"
+        output.write_bytes(prior)
+        with subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as cli:
+            with listener.accept()[0] as peer, peer.makefile("rb") as requests:
+                peer.settimeout(2)
+                for request_id in (1, 2):
+                    assert json.loads(requests.readline(65536)) == {
+                        "v": 1, "id": request_id, "method": "query.window_capture",
+                        "params": {"window_id": 7},
+                    }
+                    frame = dict(result, frame_id=32) if stale and request_id == 2 else result
+                    peer.sendall(json.dumps(dict(success, id=request_id, result=frame)).encode() +
+                                 b"\n")
+            stdout, stderr = cli.communicate(timeout=5)
+        if stale:
+            assert cli.returncode != 0 and not stdout and b"geometry changed" in stderr, stderr
+            assert output.read_bytes() == prior
+        else:
+            assert cli.returncode == 0 and not stderr, stderr
+            expected = dict(result, output=str(output))
+            del expected["display"], expected["identifier"]
+            assert json.loads(stdout) == dict(success, result=expected)
+            assert output.read_bytes() == image
+        assert not list(Path(runtime).glob(".seaside-screenshot.*"))
+
+
 def main():
     binary = sys.argv[1]
     commands = [
@@ -41,9 +101,14 @@ def main():
         (["focus"], "query.focus", {}),
         (["focus", "left"], "action.focus", {"direction": "left"}),
         (["workspace", "3"], "action.workspace_select", {"workspace_id": 3}),
+        (["launch", "--workspace", "2", "--", "foot", "--title", "Two words", ""],
+         "action.launch_workspace", {"workspace_id": 2, "argv": ["foot", "--title", "Two words", ""]}),
         (["scratchpad", "toggle"], "action.scratchpad_toggle", {}),
         (["window", "toggle-tiling"], "action.window_toggle_tiling", {}),
         (["window", "toggle-pin"], "action.window_toggle_pin", {}),
+        (["window", "toggle-always-on-top"], "action.window_toggle_always_on_top", {}),
+        (["window", "toggle-always-on-top", "42"], "action.window_toggle_always_on_top",
+         {"window_id": 42}),
         (["window", "toggle-maximize"], "action.window_toggle_maximize", {}),
         (["window", "toggle-fullscreen"], "action.window_toggle_fullscreen", {}),
         (["window", "close"], "action.window_close", {}),
@@ -53,6 +118,8 @@ def main():
          {"direction": "right", "delta": 32}),
         (["window", "resize", "right"], "action.window_resize", {"direction": "right"}),
         (["window", "to-workspace", "3"], "action.window_to_workspace", {"workspace_id": 3}),
+        (["window", "move-background", "42", "--workspace", "3"],
+         "action.window_move_background", {"workspace_id": 3, "window_id": 42}),
         (["window", "to-scratchpad"], "action.window_to_scratchpad", {}),
         (["night-light", "status"], "query.night_light", {}),
         (["night-light", "on"], "action.night_light_set", {"enabled": True}),
@@ -94,6 +161,8 @@ def main():
                 request, status, stderr = exchange(binary, listener, env, args, success)
                 assert request == {"v": 1, "id": 1, "method": method, "params": params}, request
                 assert status == 0 and not stderr, (args, status, stderr)
+
+            screenshot_exchange(binary, listener, env, success, runtime)
 
             del env["SEASIDE_SOCKET"]
             env["WAYLAND_DISPLAY"] = "wayland-cli"

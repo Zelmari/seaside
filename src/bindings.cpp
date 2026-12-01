@@ -6,6 +6,7 @@
 #include <charconv>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 #include <xkbcommon/xkbcommon.h>
 
@@ -28,10 +29,14 @@ constexpr std::array actions{
     ActionName{"toggle_scratchpad", ActionKind::toggle_scratchpad},
     ActionName{"move_to_scratchpad", ActionKind::move_to_scratchpad},
     ActionName{"toggle_window_pin", ActionKind::toggle_window_pin},
+    ActionName{"toggle_window_always_on_top", ActionKind::toggle_window_always_on_top},
     ActionName{"toggle_window_maximize", ActionKind::toggle_window_maximize},
     ActionName{"toggle_window_fullscreen", ActionKind::toggle_window_fullscreen},
     ActionName{"close_window", ActionKind::close_window},
     ActionName{"night_light", ActionKind::night_light},
+    ActionName{"media_play_pause", ActionKind::media_play_pause},
+    ActionName{"media_previous", ActionKind::media_previous},
+    ActionName{"media_next", ActionKind::media_next},
     ActionName{"exit", ActionKind::exit},
     ActionName{"exec", ActionKind::exec},
 };
@@ -274,7 +279,21 @@ std::string format_action(const Action &action) {
     return result;
 }
 
-BindingMap default_bindings() {
+namespace {
+
+BindingMap make_bindings(std::span<const std::pair<const char *, const char *>> definitions) {
+    BindingMap result;
+    for (const auto &[key, action] : definitions) {
+        auto chord = parse_chord(key);
+        auto parsed = parse_action(action, *chord);
+        result.emplace(*chord, std::move(*parsed));
+    }
+    return result;
+}
+
+} // namespace
+
+BindingMap legacy_default_bindings() {
     const std::array definitions{
         std::pair{"Super+Space", "exec wofi --show drun"},
         std::pair{"Super+S", "exec seaside-screenshot region"},
@@ -323,13 +342,23 @@ BindingMap default_bindings() {
                   "exec wpctl set-volume --limit 1 @DEFAULT_AUDIO_SINK@ 5%+"},
         std::pair{"XF86AudioMute", "exec wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
     };
-    BindingMap result;
-    for (const auto &[key, action] : definitions) {
-        auto chord = parse_chord(key);
-        auto parsed = parse_action(action, *chord);
-        result.emplace(*chord, std::move(*parsed));
-    }
-    return result;
+    return make_bindings(definitions);
+}
+
+const BindingMap &playback_bindings() {
+    constexpr std::array definitions{
+        std::pair{"XF86AudioPlay", "media_play_pause"},
+        std::pair{"XF86AudioPrev", "media_previous"},
+        std::pair{"XF86AudioNext", "media_next"},
+    };
+    static const auto bindings = make_bindings(definitions);
+    return bindings;
+}
+
+BindingMap default_bindings() {
+    auto bindings = legacy_default_bindings();
+    bindings.insert(playback_bindings().begin(), playback_bindings().end());
+    return bindings;
 }
 
 } // namespace seaside

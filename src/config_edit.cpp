@@ -94,6 +94,10 @@ class TextEdit {
         insert_line(text_.size(), std::move(value));
     }
 
+    void append_comment(std::string_view comment) {
+        insert_line(text_.size(), std::string(comment));
+    }
+
     void insert(const toml::table &table, std::string_view group, std::string key,
                 std::string value) {
         const auto position = table.source().end;
@@ -230,6 +234,9 @@ std::expected<BindingMap, SettingError> rewrite_binding(TextEdit &patch, const t
     patch.replace_comment(root, legacy_move_binding_example,
                           "# Example: \"Super+Shift+Left\" = \"move_window left\"");
     patch.replace_comment(root, legacy_bindings_comment, bindings_comment);
+    if (std::ranges::any_of(playback_bindings(),
+                            [&](const auto &binding) { return implicit.contains(binding.first); }))
+        patch.append_comment(playback_bindings_comment);
     implicit.erase(*edit.chord);
     if (table->is_inline() && !implicit.empty()) {
         auto updated = *table;
