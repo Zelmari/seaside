@@ -6,8 +6,10 @@
 #include "pointer-constraints-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
 #include "server.hpp"
+#include "storage_fd.hpp"
 #include "test_directory.hpp"
 #include "tty_input.hpp"
+#include "window_screenshot.hpp"
 #include "wlr_layer_shell_client_compat.hpp"
 #include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
@@ -17,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -25,20 +28,25 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <linux/input-event-codes.h>
 #include <memory>
+#include <png.h>
 #include <poll.h>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 #include <wayland-client.h>
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 extern "C" {
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_seat.h>
 }
 
 extern "C" wl_event_source *__real_wl_event_loop_add_timer(wl_event_loop *loop,
@@ -207,6 +215,8 @@ struct Client {
     unsigned seat_globals = 0;
     unsigned seat_index = 1;
     unsigned pointer_motions = 0;
+    double pointer_x = 0, pointer_y = 0;
+    std::function<void()> on_button_release;
     std::uint32_t button_serial = 0;
     wl_surface *surface = nullptr;
     xdg_surface *xdg = nullptr;
@@ -327,22 +337,32 @@ const wl_keyboard_listener keyboard_listener{.keymap = keyboard_keymap,
                                              .modifiers = keyboard_modifiers,
                                              .repeat_info = keyboard_repeat};
 
-void pointer_enter(void *data, wl_pointer *, std::uint32_t, wl_surface *surface, wl_fixed_t,
-                   wl_fixed_t) {
-    static_cast<Client *>(data)->pointer_surface = surface;
+void pointer_enter(void *data, wl_pointer *, std::uint32_t, wl_surface *surface, wl_fixed_t x,
+                   wl_fixed_t y) {
+    auto &client = *static_cast<Client *>(data);
+    client.pointer_surface = surface;
+    client.pointer_x = wl_fixed_to_double(x);
+    client.pointer_y = wl_fixed_to_double(y);
 }
 void pointer_leave(void *data, wl_pointer *, std::uint32_t, wl_surface *) {
     static_cast<Client *>(data)->pointer_surface = nullptr;
 }
-void pointer_motion(void *data, wl_pointer *, std::uint32_t, wl_fixed_t, wl_fixed_t) {
-    ++static_cast<Client *>(data)->pointer_motions;
+void pointer_motion(void *data, wl_pointer *, std::uint32_t, wl_fixed_t x, wl_fixed_t y) {
+    auto &client = *static_cast<Client *>(data);
+    ++client.pointer_motions;
+    client.pointer_x = wl_fixed_to_double(x);
+    client.pointer_y = wl_fixed_to_double(y);
 }
 void pointer_button(void *data, wl_pointer *, std::uint32_t serial, std::uint32_t, std::uint32_t,
                     std::uint32_t state) {
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         static_cast<Client *>(data)->button_serial = serial;
     } else {
-        ++static_cast<Client *>(data)->button_releases;
+        auto &client = *static_cast<Client *>(data);
+        ++client.button_releases;
+        if (client.on_button_release) {
+            client.on_button_release();
+        }
     }
 }
 void pointer_axis(void *data, wl_pointer *, std::uint32_t, std::uint32_t, wl_fixed_t) {
@@ -629,6 +649,10 @@ class Connection {
                       rgb);
     }
 
+    bool queue_paint(Client &client, int width, int height, std::uint32_t rgb) {
+        return queue_buffer(client, client.surface, nullptr, 0, width, height, rgb);
+    }
+
     bool attach_configured(Client &client, std::uint32_t rgb = 0) {
         return attach(client, client.configured.width, client.configured.height, true, rgb);
     }
@@ -681,6 +705,11 @@ class Connection {
 
     bool attach(Client &client, wl_surface *surface, xdg_surface *xdg, std::uint32_t serial,
                 int width, int height, std::uint32_t rgb = 0) {
+        return queue_buffer(client, surface, xdg, serial, width, height, rgb) && roundtrip(client);
+    }
+
+    bool queue_buffer(Client &client, wl_surface *surface, xdg_surface *xdg, std::uint32_t serial,
+                      int width, int height, std::uint32_t rgb) {
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
             return false;
         }
@@ -716,7 +745,7 @@ class Connection {
         wl_surface_damage_buffer(surface, 0, 0, width, height);
         wl_surface_commit(surface);
         wl_buffer_destroy(buffer);
-        return roundtrip(client);
+        return true;
     }
 
     wl_display *server_;
@@ -3053,6 +3082,205 @@ bool run_window_stacking(const Fixture &fixture) {
     return true;
 }
 
+std::optional<seaside::Resolution> read_solid_png(const std::filesystem::path &file,
+                                                  std::uint32_t rgb) {
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    const std::unique_ptr<png_image, decltype(&png_image_free)> cleanup(&image, png_image_free);
+    if (!png_image_begin_read_from_file(&image, file.c_str())) {
+        return {};
+    }
+    image.format = PNG_FORMAT_RGB;
+    std::vector<std::uint8_t> pixels(PNG_IMAGE_SIZE(image));
+    if (!png_image_finish_read(&image, nullptr, pixels.data(), 0, nullptr)) {
+        return {};
+    }
+    for (std::size_t i = 0; i < pixels.size(); i += 3) {
+        const auto color =
+            (std::uint32_t{pixels[i]} << 16) | (std::uint32_t{pixels[i + 1]} << 8) | pixels[i + 2];
+        if (color != rgb) {
+            return {};
+        }
+    }
+    return seaside::Resolution{static_cast<int>(image.width), static_cast<int>(image.height)};
+}
+
+bool run_background_acceptance(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right);
+    auto *left_output = part3_output_handle(left.get());
+    auto *right_output = part3_output_handle(right.get());
+    REQUIRE(desktop.add_output(left_output, "left", output_bounds));
+    REQUIRE(desktop.add_output(right_output, "right", {160, 0, 160, 90}));
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                   capture->copy_manager()));
+    REQUIRE(capture->add_output(left_output, 0, 0) && capture->add_output(right_output, 160, 0));
+    const seaside::test::Directory temporary;
+    const auto socket = temporary.path() / "wayland";
+    REQUIRE(wl_display_add_socket(fixture.display, socket.c_str()) == 0);
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+
+    Connection connection(fixture.display);
+    Client foreground;
+    REQUIRE(connection.connect(foreground) && connection.open(foreground));
+    REQUIRE(connection.attach(foreground, 56, 44, true, red));
+    const auto foreground_id = desktop.keyboard_window();
+    REQUIRE(foreground_id);
+    const auto &windows = desktop.windows();
+    const auto foreground_bounds = windows.view(*foreground_id).geometry;
+    seat.click(foreground_bounds.x + 5, foreground_bounds.y + 5);
+    REQUIRE(connection.roundtrip(foreground) && foreground.pointer_surface == foreground.surface);
+    const auto physical_serial = foreground.button_serial;
+    const auto physical_position = std::pair{seat.x, seat.y};
+
+    struct Selection {
+        wlr_data_source source{};
+        bool destroyed = false;
+        Selection() {
+            static const wlr_data_source_impl impl{
+                .send =
+                    [](wlr_data_source *, const char *, std::int32_t fd) {
+                        constexpr char text[] = "foreground selection";
+                        (void)write(fd, text, sizeof(text) - 1);
+                        close(fd);
+                    },
+                .accept = nullptr,
+                .destroy =
+                    [](wlr_data_source *source) {
+                        reinterpret_cast<Selection *>(source)->destroyed = true;
+                    },
+                .dnd_drop = nullptr,
+                .dnd_finish = nullptr,
+                .dnd_action = nullptr,
+            };
+            wlr_data_source_init(&source, &impl);
+        }
+        ~Selection() {
+            if (!destroyed) {
+                wlr_data_source_destroy(&source);
+            }
+        }
+    } selection;
+    auto *mime = static_cast<char **>(wl_array_add(&selection.source.mime_types, sizeof(char *)));
+    REQUIRE(mime);
+    *mime = strdup("text/plain");
+    REQUIRE(*mime);
+    auto *physical = seat.input->seat();
+    wlr_seat_set_selection(physical, &selection.source, wl_display_next_serial(fixture.display));
+    const auto scope_intact = [&] {
+        return desktop.keyboard_window() == foreground_id &&
+               desktop.focused_output_handle() == left_output &&
+               windows.state().output("left")->shown == 1 &&
+               windows.state().output("right")->shown == 6 && !windows.workspace_visible(8) &&
+               physical->selection_source == &selection.source &&
+               std::pair{seat.x, seat.y} == physical_position;
+    };
+    bool scope_changed = false;
+    seaside::Automation automation(fixture.display, desktop, scene);
+    desktop.on_projection([&] {
+        scope_changed |= !scope_intact();
+        automation.projection_changed();
+    });
+    struct ResetProjection {
+        seaside::Desktop &desktop;
+        ~ResetProjection() { desktop.on_projection({}); }
+    } reset{desktop};
+
+    auto launched = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
+    Client app;
+    REQUIRE(connection.connect_background(app, 8, [launched](auto answer) { *launched = answer; }));
+    REQUIRE(connection.open(app));
+    REQUIRE(!launched->has_value() && windows.state().workspace(8)->windows.size() == 1);
+    REQUIRE(connection.attach(app, 52, 36, true, green));
+    REQUIRE(launched->has_value() && launched->value());
+    const auto id = *launched->value();
+    REQUIRE(windows.state().window(id)->home_workspace == 8 && !windows.view(id).visible);
+
+    const auto info = scene.window_capture_info(id);
+    REQUIRE(info && info->width == 52 && info->height == 36);
+    const auto save_frame = [&](const std::filesystem::path &filename, std::uint32_t rgb,
+                                std::uint32_t physical_key) -> std::optional<seaside::Resolution> {
+        std::atomic<bool> done = false;
+        bool saved = false;
+        const auto foreground_keys = foreground.keys;
+        std::jthread screenshot([&] {
+            const auto captured = seaside::save_window_screenshot(
+                socket.string(), info->identifier, info->width, info->height, filename.string(),
+                [] { return std::expected<void, std::string>{}; });
+            saved = captured.has_value();
+            if (!captured) {
+                std::fprintf(stderr, "%s\n", captured.error().c_str());
+            }
+            done = true;
+        });
+        seat.key(physical_key);
+        const bool received = connection.wait(
+            foreground, [&] { return done && foreground.keys == foreground_keys + 1; });
+        screenshot.join();
+        if (!received || !saved || scene.window_capture_frame_id(id) != info->frame_id) {
+            return {};
+        }
+        return read_solid_png(filename, rgb);
+    };
+    const auto before = save_frame(temporary.path() / "before.png", green, KEY_A);
+    REQUIRE(before && before->width == info->width && before->height == info->height);
+
+    using seaside::IpcJson;
+    REQUIRE(automation.request(42, "automation.open", {{"window_id", id}}));
+    Client automated;
+    automated.seat_index = 2;
+    REQUIRE(connection.connect_sibling(automated, app));
+    REQUIRE(connection.wait(automated, [&] {
+        const auto status = automation.request(42, "automation.status", IpcJson::object());
+        return status && status->at("state") == "ready";
+    }));
+    REQUIRE(automated.seat_globals == 2 && foreground.seat_globals == 1);
+    const auto click_x =
+        info->surface.x + info->surface.width * (before->width / 2) / before->width;
+    const auto click_y =
+        info->surface.y + info->surface.height * (before->height / 2) / before->height;
+    bool changed = false;
+    automated.on_button_release = [&] {
+        if (automated.pointer_surface == app.surface && automated.pointer_x == click_x &&
+            automated.pointer_y == click_y) {
+            changed = connection.queue_paint(app, before->width, before->height, blue);
+        }
+    };
+    REQUIRE(automation.request(
+        42, "automation.click",
+        {{"frame_id", info->frame_id}, {"x", click_x}, {"y", click_y}, {"button", BTN_LEFT}}));
+    REQUIRE(connection.roundtrip(automated) && changed && automated.button_releases == 1);
+    REQUIRE(connection.roundtrip(app));
+    const auto after = save_frame(temporary.path() / "after.png", blue, KEY_B);
+    REQUIRE(after == before && foreground.keys == 2 && automated.keys == 0 && app.keys == 0);
+    REQUIRE(foreground.button_serial == physical_serial && scope_intact() && !scope_changed);
+    seat.key(KEY_F8);
+    REQUIRE(windows.view(*foreground_id).fullscreen && seat.shortcuts == 1 && scope_intact());
+    seat.key(KEY_F8);
+    REQUIRE(!windows.view(*foreground_id).fullscreen && scope_intact() && !scope_changed);
+    REQUIRE(automation.request(42, "automation.cancel", IpcJson::object()));
+    REQUIRE(!selection.destroyed && physical->selection_source == &selection.source);
+    int clipboard_pipe[2];
+    REQUIRE(pipe2(clipboard_pipe, O_CLOEXEC) == 0);
+    const seaside::StorageFd reader(clipboard_pipe[0]);
+    wlr_data_source_send(physical->selection_source, "text/plain", clipboard_pipe[1]);
+    constexpr std::string_view expected_selection = "foreground selection";
+    std::array<char, expected_selection.size()> contents{};
+    REQUIRE(read(reader.get(), contents.data(), contents.size()) ==
+            static_cast<ssize_t>(contents.size()));
+    REQUIRE(std::ranges::equal(contents, expected_selection));
+    desktop.on_projection({});
+    desktop.remove_output(right_output);
+    desktop.remove_output(left_output);
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
 bool run_background_automation(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -3900,6 +4128,10 @@ int main(int argc, char **argv) {
                    : EXIT_FAILURE;
     }
     const std::string_view scenario = argv[1];
+    if (argc == 2 && scenario == "background-acceptance") {
+        config.window.tiling = false;
+        return run_fixture(config, run_background_acceptance) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (argc == 2 && scenario == "background-automation") {
         config.window.tiling = false;
         return run_fixture(config, run_background_automation) ? EXIT_SUCCESS : EXIT_FAILURE;

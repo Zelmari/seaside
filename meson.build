@@ -281,7 +281,8 @@ test('part3-output-capture', capture_test, suite: ['integration', 'part3'], time
 test('part7-selected-capture', capture_test, args: ['part7'], suite: ['integration', 'part7'],
   timeout: 25, env: {'SEASIDE_TEST_PART': '7', 'SEASIDE_REQUIREMENTS': '7.2,11,12.2b'},
 )
-if find_program('grim', required: false).found()
+grim = find_program('grim', required: false)
+if grim.found()
   test('part13-window-png', capture_test, args: ['part13'], suite: ['integration', 'part13'],
     timeout: 25)
 endif
@@ -730,12 +731,12 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
 
 part4_fixture = executable(
   'seaside-part4-fixture',
-  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp',
+  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'src/window_screenshot.cpp',
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
-  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, xkbcommon, threads, gtest, nlohmann_json],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
   link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation], install: false,
@@ -749,6 +750,11 @@ test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
 test('part13-background-automation', part4_fixture, args: ['background-automation'],
   suite: ['integration', 'part13'], timeout: 30, env: {'SEASIDE_TEST_PART': '13'},
 )
+if grim.found()
+  test('part13-background-acceptance', part4_fixture, args: ['background-acceptance'],
+    suite: ['integration', 'part13'], timeout: 30, env: {'SEASIDE_TEST_PART': '13'},
+  )
+endif
 test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
   suite: ['integration', 'part4'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '4,8.1,12.2b'},
