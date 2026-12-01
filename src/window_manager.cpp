@@ -432,6 +432,28 @@ std::optional<std::string_view> WindowManager::workspace_output(WorkspaceId id) 
     return {};
 }
 
+bool WindowManager::workspace_visible(WorkspaceId id) const noexcept {
+    const auto output = workspace_output(id);
+    return output && state_.output(*output)->shown == id;
+}
+
+bool WindowManager::background_window(WindowId id) const {
+    const auto *window = state_.window(id);
+    if (!window || workspace_visible(window->home_workspace)) {
+        return false;
+    }
+    while (true) {
+        const auto &member = windows_.at(id);
+        if (member.pinned) {
+            return false;
+        }
+        if (!member.parent) {
+            return true;
+        }
+        id = *member.parent;
+    }
+}
+
 std::optional<std::string_view> WindowManager::window_output(WindowId id) const noexcept {
     const auto *window = state_.window(id);
     return window ? workspace_output(window->home_workspace) : std::nullopt;
@@ -485,8 +507,9 @@ bool WindowManager::toggle_scratchpad() {
     return focus_on_output(primary, true);
 }
 
-std::optional<WindowId> WindowManager::create_window(std::optional<WindowId> parent) {
-    auto home = focused_workspace().value_or(disconnected_workspace_);
+std::optional<WindowId> WindowManager::create_window(std::optional<WindowId> parent,
+                                                     std::optional<WorkspaceId> workspace) {
+    auto home = workspace.value_or(focused_workspace().value_or(disconnected_workspace_));
     if (parent) {
         const auto *parent_state = state_.window(*parent);
         if (!parent_state) {
@@ -664,8 +687,9 @@ void WindowManager::raise_subtree(WindowId id) {
     }
 }
 
-bool WindowManager::relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared) {
-    if (state_.window(id)->home_workspace != workspace) {
+bool WindowManager::relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared,
+                                    bool preserve_drag) {
+    if (!preserve_drag && state_.window(id)->home_workspace != workspace) {
         cancel_active_move();
     }
     for (const auto &[member, window] : windows_) {
@@ -693,7 +717,7 @@ bool WindowManager::relocate_window(WindowId id, WorkspaceId workspace, Workspac
     return true;
 }
 
-bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent) {
+bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent, bool preserve_drag) {
     auto position = windows_.find(id);
     if (position == windows_.end() ||
         (parent && (!windows_.contains(*parent) || *parent == id || is_descendant(*parent, id)))) {
@@ -715,7 +739,7 @@ bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent) {
     if (parent) {
         const auto previous_parent = window.parent;
         window.parent = parent;
-        if (!relocate_window(id, state_.window(*parent)->home_workspace)) {
+        if (!relocate_window(id, state_.window(*parent)->home_workspace, nullptr, preserve_drag)) {
             window.parent = previous_parent;
             return false;
         }
@@ -729,11 +753,12 @@ bool WindowManager::set_parent(WindowId id, std::optional<WindowId> parent) {
         raise_subtree(id);
     }
     attach_tile(id);
-    if (focused_window_ &&
-        (!is_visible(*focused_window_) || window_output(*focused_window_) != focused_output_)) {
-        restore_focus();
-    } else if (focused_window_) {
-        reveal(*focused_window_);
+    if (!preserve_drag && focused_window_) {
+        if (!is_visible(*focused_window_) || window_output(*focused_window_) != focused_output_) {
+            restore_focus();
+        } else {
+            reveal(*focused_window_);
+        }
     }
     return true;
 }
@@ -1300,6 +1325,25 @@ bool WindowManager::move_to_workspace(WindowId id, WorkspaceId destination) {
     return true;
 }
 
+bool WindowManager::move_background_window(WindowId id, WorkspaceId destination) {
+    const auto *entry = state_.window(id);
+    if (!entry || !entry->mapped || destination == scratchpad_workspace ||
+        !state_.workspace(destination) || workspace_visible(destination) ||
+        workspace_visible(entry->home_workspace)) {
+        return false;
+    }
+    const auto root = transient_root(id);
+    if (std::ranges::any_of(windows_, [&](const auto &record) {
+            return record.second.pinned &&
+                   (record.first == root || is_descendant(record.first, root));
+        })) {
+        return false;
+    }
+    // Both layouts are hidden and no member of the family can be pinned on
+    // another workspace. The physical seat's layout and drag remain intact.
+    return relocate_window(root, destination, nullptr, true);
+}
+
 bool WindowManager::move_to_scratchpad(WindowId id) {
     const auto *entry = state_.window(id);
     if (!entry || !entry->mapped || entry->home_workspace == scratchpad_workspace) {
@@ -1319,13 +1363,15 @@ bool WindowManager::move_to_scratchpad(WindowId id) {
     return true;
 }
 
-bool WindowManager::set_maximized(WindowId id, bool enabled) {
+bool WindowManager::set_maximized(WindowId id, bool enabled, bool preserve_cycle) {
     auto found = windows_.find(id);
     if (found == windows_.end()) {
         return false;
     }
     cancel_move(id);
-    finish_focus_cycle();
+    if (!preserve_cycle) {
+        finish_focus_cycle();
+    }
     found->second.maximized = enabled;
     if (!enabled && focused_window_ &&
         (*focused_window_ == id || is_descendant(*focused_window_, id))) {
@@ -1338,13 +1384,15 @@ bool WindowManager::set_maximized(WindowId id, bool enabled) {
     return true;
 }
 
-bool WindowManager::set_fullscreen(WindowId id, bool enabled) {
+bool WindowManager::set_fullscreen(WindowId id, bool enabled, bool preserve_cycle) {
     auto found = windows_.find(id);
     if (found == windows_.end()) {
         return false;
     }
     cancel_move(id);
-    finish_focus_cycle();
+    if (!preserve_cycle) {
+        finish_focus_cycle();
+    }
     auto &window = found->second;
     window.fullscreen = enabled;
     const auto *entry = state_.window(id);

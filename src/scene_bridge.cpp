@@ -6,6 +6,7 @@
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
 #include "wlr_scene_compat.hpp"
+#include "workspace_launch.hpp"
 
 #include <drm_fourcc.h>
 #include <glib.h>
@@ -162,6 +163,7 @@ struct scene_popup {
     struct wl_listener reposition;
     struct wl_listener destroy;
     struct wl_listener tree_destroy;
+    bool awaiting_background_map;
 };
 static_assert(std::is_standard_layout_v<scene_popup>);
 
@@ -776,6 +778,7 @@ static uint64_t emit_window(struct scene_view *view, enum seaside_scene_window_e
                       ? view->toplevel->base->current.configure_serial
                       : 0,
         .resize_edges = 0,
+        .client = wl_resource_get_client(view->toplevel->resource),
     };
     return scene->window(scene->window_data, &event);
 }
@@ -888,8 +891,15 @@ static void view_map(struct wl_listener *listener, void *data) noexcept {
         view->owner->snapshot.mapped_toplevels++;
         view->owner->snapshot.map_events++;
     }
+    auto *client = wl_resource_get_client(view->toplevel->resource);
+    const bool scoped = seaside::workspace_client(client).has_value();
     if (view->id) {
-        emit_window(view, SEASIDE_WINDOW_MAPPED, false, ordinary_buffer(view));
+        const auto allowed = emit_window(view, SEASIDE_WINDOW_MAPPED, false, ordinary_buffer(view));
+        if (scoped && !allowed) {
+            return;
+        }
+    } else if (scoped) {
+        return;
     } else {
         wlr_scene_node_set_enabled(&view->tree->node, true);
         consider_focus(view);
@@ -899,6 +909,9 @@ static void view_map(struct wl_listener *listener, void *data) noexcept {
                                                    view->id ? view_presented(view)
                                                             : !wl_list_empty(&view->owner->outputs),
                                                    capture_window_cursor, view);
+    }
+    if (scoped) {
+        seaside::finish_workspace_launch(client, view->id);
     }
 }
 
@@ -1189,6 +1202,7 @@ static void view_request_gesture(struct scene_view *view, enum seaside_scene_win
             .seat_client = seat,
             .serial = serial,
             .resize_edges = edges,
+            .client = wl_resource_get_client(view->toplevel->resource),
         };
         view->owner->window(view->owner->window_data, &event);
     }
@@ -1375,6 +1389,16 @@ static void clip_view_popups(struct scene_view *view) {
 static void popup_commit(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct scene_popup *popup = wl_container_of(listener, popup, commit);
+    if (popup->awaiting_background_map) {
+        if (!emit_window(popup->view, SEASIDE_WINDOW_POPUP_PRESENTING, false, false)) {
+            wlr_xdg_popup_destroy(popup->popup);
+            return;
+        }
+        if (wlr_surface_has_buffer(popup->popup->base->surface)) {
+            popup->awaiting_background_map = false;
+            wlr_scene_node_set_enabled(&popup->tree->node, true);
+        }
+    }
     if (popup->popup->base->initial_commit) {
         unconstrain_popup(popup);
         wlr_xdg_surface_schedule_configure(popup->popup->base);
@@ -1470,6 +1494,11 @@ static void new_popup(struct wl_listener *listener, void *data) noexcept {
     }
     popup->view = view;
     popup->popup = xdg;
+    popup->awaiting_background_map =
+        seaside::workspace_client(wl_resource_get_client(xdg->resource)).has_value();
+    if (popup->awaiting_background_map) {
+        wlr_scene_node_set_enabled(&popup->tree->node, false);
+    }
     seaside_popup_focus_init(&popup->focus, xdg);
     popup->commit.notify = popup_commit;
     popup->reposition.notify = popup_reposition;

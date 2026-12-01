@@ -57,6 +57,43 @@ TEST(WindowManager, SelectsAndFollowsAcrossOutputsWithoutTransferringDestination
     EXPECT_TRUE(manager.state().valid());
 }
 
+TEST(WindowManager, BackgroundMoveKeepsTheShownWorkspacesAndUnrelatedDrag) {
+    auto config = default_config();
+    config.window.allow_edge_drag = true;
+    WindowManager manager(config);
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_TRUE(manager.select_workspace(2));
+    const auto parent = open_window(manager);
+    const auto dialog = open_window(manager, parent);
+    EXPECT_FALSE(manager.move_background_window(parent, 8));
+    ASSERT_TRUE(manager.select_workspace(1));
+    const auto foreground = open_window(manager);
+    const auto other = open_window(manager);
+    ASSERT_TRUE(manager.begin_move(other));
+    ASSERT_TRUE(manager.view(other).unclipped_move);
+    EXPECT_FALSE(manager.move_background_window(dialog, 6));
+    EXPECT_FALSE(manager.move_background_window(dialog, scratchpad_workspace));
+    ASSERT_TRUE(manager.move_background_window(dialog, 8));
+    EXPECT_EQ(manager.state().window(parent)->home_workspace, 8U);
+    EXPECT_EQ(manager.state().window(dialog)->home_workspace, 8U);
+    EXPECT_EQ(manager.focused_window(), other);
+    EXPECT_EQ(manager.state().output("left")->shown, 1U);
+    EXPECT_EQ(manager.state().output("right")->shown, 6U);
+    EXPECT_TRUE(manager.view(other).unclipped_move);
+    manager.cancel_move(other);
+
+    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.toggle_pin(parent));
+    ASSERT_TRUE(manager.select_workspace(6));
+    ASSERT_TRUE(manager.select_workspace(1));
+    EXPECT_FALSE(manager.move_background_window(dialog, 3));
+    EXPECT_TRUE(manager.view(parent).visible);
+    EXPECT_EQ(manager.focused_window(), other);
+    EXPECT_TRUE(manager.view(foreground).visible);
+    EXPECT_TRUE(manager.state().valid());
+}
+
 TEST(WindowManager, KeepsTenWorkspacesAndAdmitsAtMostTwoOutputs) {
     WindowManager manager;
     ASSERT_EQ(manager.state().workspaces().size(), workspace_count);
@@ -297,6 +334,9 @@ TEST(WindowManager, CyclesSeatHistoryAcrossDisplayedWorkspacesWithoutChangingThe
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left, true));
     ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_TRUE(manager.select_workspace(2));
+    const auto background = open_window(manager);
+    ASSERT_TRUE(manager.select_workspace(1));
     const auto a = open_window(manager);
     const auto b = open_window(manager);
     ASSERT_TRUE(manager.focus_output("right"));
@@ -311,6 +351,7 @@ TEST(WindowManager, CyclesSeatHistoryAcrossDisplayedWorkspacesWithoutChangingThe
                                      {d, "right"},
                                      {c, "right"}}) {
         ASSERT_TRUE(manager.cycle_focus(true));
+        ASSERT_TRUE(manager.move_background_window(background, 8));
         EXPECT_EQ(manager.focused_window(), id);
         EXPECT_EQ(manager.focused_output(), output);
         EXPECT_EQ(manager.state().output("left")->shown, 1U);

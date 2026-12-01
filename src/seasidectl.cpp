@@ -29,12 +29,14 @@ constexpr std::string_view usage =
     "Usage: seasidectl status|bindings|outputs|workspaces|windows|exit|events\n"
     "       seasidectl focus [left|right|up|down]\n"
     "       seasidectl workspace ID\n"
+    "       seasidectl launch --workspace ID -- COMMAND [ARG ...]\n"
     "       seasidectl scratchpad toggle\n"
     "       seasidectl window toggle-tiling|toggle-pin|toggle-maximize|toggle-fullscreen|close\n"
     "       seasidectl window toggle-always-on-top [ID]\n"
     "       seasidectl window move|swap DIR\n"
     "       seasidectl window resize DIR [DELTA]\n"
     "       seasidectl window to-workspace ID | to-scratchpad\n"
+    "       seasidectl window move-background WINDOW_ID --workspace ID\n"
     "       seasidectl window icon ID\n"
     "       seasidectl window screenshot ID --output FILE\n"
     "       seasidectl night-light status|on|off|toggle\n"
@@ -93,6 +95,11 @@ std::optional<Command> window_command(Args args) {
     }
     if (args.size() == 2 && operation == "to-workspace") {
         return Command{"action.window_to_workspace", IpcJson{{"workspace_id", integer(args[1])}}};
+    }
+    if (args.size() == 4 && operation == "move-background" &&
+        std::string_view(args[2]) == "--workspace") {
+        return Command{"action.window_move_background",
+                       {{"window_id", integer(args[1])}, {"workspace_id", integer(args[3])}}};
     }
     if (args.size() == 2 && operation == "icon") {
         return Command{"query.window_icon", IpcJson{{"window_id", integer(args[1])}}};
@@ -159,6 +166,15 @@ std::optional<Command> command(Args args) {
             }
         }
         return {};
+    }
+    if (group == "launch" && args.size() >= 5 && std::string_view(args[1]) == "--workspace" &&
+        std::string_view(args[3]) == "--") {
+        auto argv = IpcJson::array();
+        for (const auto *argument : args.subspan(4)) {
+            argv.push_back(argument);
+        }
+        return Command{"action.launch_workspace",
+                       {{"workspace_id", integer(args[2])}, {"argv", std::move(argv)}}};
     }
     if (group == "window") {
         return window_command(args.subspan(1));
@@ -438,7 +454,8 @@ int run(Args args) {
     if (const auto written = client.send_all(*request, deadline); !written) {
         return error(written.error());
     }
-    const auto wire = client.receive(deadline);
+    const auto wire = client.receive(
+        method == "action.launch_workspace" ? Clock::now() + std::chrono::seconds(10) : deadline);
     if (!wire) {
         return error(wire.error());
     }

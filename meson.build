@@ -243,7 +243,7 @@ core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
-   'src/window_capture.cpp', 'src/render_assets.cpp'],
+   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp'],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib],
   link_with: work_foundation,
@@ -725,10 +725,13 @@ part4_fixture = executable(
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, xkbcommon, threads, gtest],
   link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
-  link_with: [desktop_foundation, core, tty_foundation, config_foundation], install: false,
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation], install: false,
 )
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
+)
+test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
+  suite: ['integration', 'part13'], timeout: 20,
 )
 test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
   suite: ['integration', 'part4'], timeout: 20,

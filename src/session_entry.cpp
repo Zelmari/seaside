@@ -14,11 +14,13 @@
 #include "session_preferences.hpp"
 #include "session_services.hpp"
 #include "session_systemd.hpp"
+#include "storage_fd.hpp"
 #include "trace.hpp"
 #include "tty_drm.hpp"
 #include "tty_input.hpp"
 #include "wlroots_bridge.hpp"
 #include "work_queue.hpp"
+#include "workspace_launch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -122,6 +124,7 @@ class Commands {
                 values_.emplace_back(value);
             }
         }
+        inherited_environment_size_ = values_.size();
         values_.push_back("WAYLAND_DISPLAY=" + std::string(socket));
         values_.push_back("SEASIDE_SOCKET=" + control_socket);
         if (satellite) {
@@ -139,9 +142,6 @@ class Commands {
     }
 
     std::expected<pid_t, int> launch(const std::string &command, seaside::ColorScheme scheme) {
-        // Reserve the reaper slot before a child can start. Launching the
-        // default terminal with exec keeps its lifetime tied to that slot.
-        children_.push_back(0);
         const char *line = command.c_str();
         if (command == "foot") {
             line = "exec foot";
@@ -152,6 +152,62 @@ class Commands {
         }
         char *const argv[]{const_cast<char *>("sh"), const_cast<char *>("-c"),
                            const_cast<char *>(line), nullptr};
+        return spawn("/bin/sh", argv, environment_.data());
+    }
+
+    std::expected<pid_t, int> launch_workspace(const IpcJson &command, int wayland_fd,
+                                               std::string_view runtime) {
+        std::vector<char *> argv;
+        for (const auto &part : command) {
+            argv.push_back(const_cast<char *>(part.get_ref<const std::string &>().c_str()));
+        }
+        argv.push_back(nullptr);
+        std::vector<char *> env;
+        for (std::size_t i = 0; i < inherited_environment_size_; ++i) {
+            const std::string_view variable(values_[i]);
+            if (!variable.starts_with("XDG_RUNTIME_DIR=") &&
+                !variable.starts_with("XDG_ACTIVATION_TOKEN=") &&
+                !variable.starts_with("DESKTOP_STARTUP_ID=") &&
+                !variable.starts_with("GTK_USE_PORTAL=") &&
+                !variable.starts_with("PIPEWIRE_REMOTE=") &&
+                !variable.starts_with("PULSE_SERVER=")) {
+                env.push_back(values_[i].data());
+            }
+        }
+        auto private_runtime = "XDG_RUNTIME_DIR=" + std::string(runtime);
+        std::string socket = "WAYLAND_SOCKET=3";
+        std::string display = "WAYLAND_DISPLAY=seaside-workspace";
+        std::string type = "XDG_SESSION_TYPE=wayland";
+        std::string bus = "DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null";
+        std::string portal = "GTK_USE_PORTAL=0";
+        for (auto *value : {&private_runtime, &socket, &display, &type, &bus, &portal}) {
+            env.push_back(value->data());
+        }
+        env.push_back(nullptr);
+        return spawn(argv.front(), argv.data(), env.data(), wayland_fd);
+    }
+
+    void reap() noexcept {
+        for (auto child = children_.begin(); child != children_.end();) {
+            int status = 0;
+            const auto reaped = waitpid(*child, &status, WNOHANG);
+            if (reaped == *child || (reaped < 0 && errno == ECHILD)) {
+                if (reaped == *child && (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
+                    std::fprintf(stderr, "seaside: command pid=%d wait-status=%d\n", reaped,
+                                 status);
+                }
+                child = children_.erase(child);
+            } else {
+                ++child;
+            }
+        }
+    }
+
+  private:
+    std::expected<pid_t, int> spawn(const char *program, char *const *argv, char *const *env,
+                                    int wayland_fd = -1) {
+        // Reserve the reaper slot before a child can start.
+        children_.push_back(0);
         posix_spawn_file_actions_t actions;
         posix_spawnattr_t attr;
         const int attr_status = posix_spawnattr_init(&attr);
@@ -172,18 +228,19 @@ class Commands {
                 error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF |
                                                             POSIX_SPAWN_SETSIGMASK);
             }
+            if (!error && wayland_fd >= 0) {
+                error = posix_spawn_file_actions_adddup2(&actions, wayland_fd, 3);
+            }
             if (!error) {
                 error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
                                                          O_RDONLY | O_NOCTTY, 0);
             }
             if (!error) {
-                // The client receives the Wayland socket name, not the
-                // compositor's DRM, input, or service descriptors.
-                error = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+                // Close DRM, input and service descriptors in either launch mode.
+                error = posix_spawn_file_actions_addclosefrom_np(&actions, wayland_fd >= 0 ? 4 : 3);
             }
             if (!error) {
-                error = posix_spawn(&children_.back(), "/bin/sh", &actions, &attr, argv,
-                                    environment_.data());
+                error = posix_spawnp(&children_.back(), program, &actions, &attr, argv, env);
             }
         }
         if (!action_status) {
@@ -199,24 +256,8 @@ class Commands {
         return children_.back();
     }
 
-    void reap() noexcept {
-        for (auto child = children_.begin(); child != children_.end();) {
-            int status = 0;
-            const auto reaped = waitpid(*child, &status, WNOHANG);
-            if (reaped == *child || (reaped < 0 && errno == ECHILD)) {
-                if (reaped == *child && (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
-                    std::fprintf(stderr, "seaside: command pid=%d wait-status=%d\n", reaped,
-                                 status);
-                }
-                child = children_.erase(child);
-            } else {
-                ++child;
-            }
-        }
-    }
-
-  private:
     std::vector<std::string> values_;
+    std::size_t inherited_environment_size_ = 0;
     std::vector<char *> environment_;
     std::vector<pid_t> children_;
 };
@@ -380,6 +421,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 }
                 if (method == "trace.export")
                     return trace_->export_completed(std::move(done));
+                if (method == "action.launch_workspace") {
+                    return launch_workspace(params, std::move(done));
+                }
+
                 auto edit = method == "action.night_light_set"
                                 ? seaside::SettingEdit{seaside::Setting::night_light_enabled,
                                                        params.at("enabled").get<bool>()}
@@ -780,6 +825,11 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             scene_.set_frame_observer(nullptr, nullptr);
             return trace_->stop();
         }
+        if (method == "action.window_move_background") {
+            return seaside::desktop_action_result(desktop_.move_background_window(
+                params.at("window_id").get<seaside::WindowId>(),
+                params.at("workspace_id").get<seaside::WorkspaceId>()));
+        }
         const auto decoded = seaside::decode_ipc_action(method, params);
         return seaside::desktop_action_result(act(decoded.action, 0, decoded.window));
     }
@@ -1026,6 +1076,52 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         stopping_ = true;
         outcome_.failure_stage = stage;
         server_.terminate();
+    }
+
+    std::optional<IpcResult> launch_workspace(const IpcJson &params,
+                                              seaside::IpcServer::Completion done) {
+        const auto workspace = params.at("workspace_id").get<seaside::WorkspaceId>();
+        const auto error = [](const char *code, std::string message) -> std::optional<IpcResult> {
+            return std::unexpected(IpcError{code, std::move(message)});
+        };
+        if (desktop_.windows().workspace_visible(workspace)) {
+            return error("workspace_visible", "The requested workspace is already visible");
+        }
+        auto runtime = std::filesystem::path(ipc_->path()).parent_path().string();
+        auto connection =
+            seaside::connect_workspace_client(server_.display(), workspace, std::move(runtime));
+        if (!connection) {
+            return error("launch_failed", std::strerror(connection.error()));
+        }
+        const seaside::StorageFd child_end(connection->child_fd);
+        std::unique_ptr<wl_client, decltype(&wl_client_destroy)> client(connection->client,
+                                                                        wl_client_destroy);
+        auto pid =
+            commands_->launch_workspace(params.at("argv"), child_end.get(), connection->runtime);
+        if (!pid) {
+            return error("launch_failed", std::strerror(pid.error()));
+        }
+        const auto complete = [done = std::move(done), workspace,
+                               pid = *pid](seaside::WorkspaceLaunchResult result) {
+            if (result) {
+                done(IpcJson{{"accepted", true},
+                             {"workspace_id", workspace},
+                             {"pid", pid},
+                             {"window_id", *result}});
+            } else if (result.error() == seaside::WorkspaceLaunchError::workspace_visible) {
+                done(std::unexpected(IpcError{
+                    "workspace_visible", "The workspace became visible before the app mapped"}));
+            } else {
+                done(std::unexpected(
+                    IpcError{"unsupported_launch",
+                             "The app did not map a window on its isolated Wayland connection"}));
+            }
+        };
+        if (!seaside::await_workspace_window(client.get(), complete)) {
+            return error("launch_failed", "Could not monitor the new Wayland connection");
+        }
+        (void)client.release();
+        return std::nullopt;
     }
 
     void launch(const std::string &command) noexcept {

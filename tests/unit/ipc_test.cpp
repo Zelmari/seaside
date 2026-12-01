@@ -226,6 +226,24 @@ TEST_F(IpcFixture, RejectsBadEnvelopesArgumentsAndAbsentMethods) {
     EXPECT_EQ(calls, 0);
 }
 
+TEST_F(IpcFixture, ValidatesWorkspaceLaunchAndBackgroundMoveArguments) {
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    const auto invalid = {
+        request(1, "action.launch_workspace", {{"workspace_id", 2}, {"argv", IpcJson::array()}}),
+        request(2, "action.launch_workspace", {{"workspace_id", 2}, {"argv", {"", "-v"}}}),
+        request(3, "action.launch_workspace", {{"workspace_id", 2}, {"argv", {"foot", 1}}}),
+        request(4, "action.launch_workspace",
+                {{"workspace_id", 2}, {"argv", {std::string("foo\0bar", 7)}}}),
+        request(5, "action.window_move_background", {{"workspace_id", 2}}),
+    };
+    for (const auto &command : invalid) {
+        send_all(fd, command);
+        EXPECT_EQ(receive(fd)["error"]["code"], "invalid_args");
+    }
+    EXPECT_EQ(calls, 0);
+}
+
 TEST_F(IpcFixture, RejectsRawNulByteOrderMarkAndInvalidUtf8) {
     const int fd = connect_to();
     ASSERT_GE(fd, 0);

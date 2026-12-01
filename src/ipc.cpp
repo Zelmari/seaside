@@ -406,8 +406,9 @@ void IpcServer::Impl::Peer::request(std::string_view wire) {
         subscribed = !closed;
         return;
     }
-    if (server.deferred && (method == "trace.export" || method == "action.settings_update" ||
-                            method == "action.night_light_set")) {
+    if (server.deferred &&
+        (method == "trace.export" || method == "action.settings_update" ||
+         method == "action.night_light_set" || method == "action.launch_workspace")) {
         defer(*id, method, record.object["params"]);
         return;
     }

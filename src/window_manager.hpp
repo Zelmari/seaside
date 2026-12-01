@@ -54,15 +54,18 @@ class WindowManager final {
     std::optional<WorkspaceId> focused_workspace() const noexcept;
     std::optional<std::string_view> workspace_output(WorkspaceId id) const noexcept;
     std::optional<std::string_view> workspace_owner(WorkspaceId id) const noexcept;
+    bool workspace_visible(WorkspaceId id) const noexcept;
+    bool background_window(WindowId id) const;
     std::optional<std::string_view> window_output(WindowId id) const noexcept;
 
-    std::optional<WindowId> create_window(std::optional<WindowId> parent = {});
+    std::optional<WindowId> create_window(std::optional<WindowId> parent = {},
+                                          std::optional<WorkspaceId> workspace = {});
     bool initialize_window(WindowId id);
     std::optional<WindowRect> initial_tile_geometry(WindowId id) const;
     bool map_window(WindowId id, WindowRect committed, bool ordinary_buffer = true);
     bool unmap_window(WindowId id);
     bool destroy_window(WindowId id);
-    bool set_parent(WindowId id, std::optional<WindowId> parent);
+    bool set_parent(WindowId id, std::optional<WindowId> parent, bool preserve_drag = false);
     bool commit_geometry(WindowId id, WindowRect committed);
     bool set_size_limits(WindowId id, int min_width, int min_height, int max_width, int max_height);
     WindowView view(WindowId id) const;
@@ -79,11 +82,12 @@ class WindowManager final {
 
     bool select_workspace(WorkspaceId id);
     bool move_to_workspace(WindowId id, WorkspaceId destination);
+    bool move_background_window(WindowId id, WorkspaceId destination);
     bool toggle_scratchpad();
     bool move_to_scratchpad(WindowId id);
 
-    bool set_maximized(WindowId id, bool enabled);
-    bool set_fullscreen(WindowId id, bool enabled);
+    bool set_maximized(WindowId id, bool enabled, bool preserve_cycle = false);
+    bool set_fullscreen(WindowId id, bool enabled, bool preserve_cycle = false);
     bool toggle_pin(WindowId id);
     bool toggle_always_on_top(WindowId id);
     bool toggle_tiling(WindowId id);
@@ -160,7 +164,8 @@ class WindowManager final {
     bool reconcile_workspaces(WorkspaceId previous_workspace, bool scratchpad_focused);
     bool set_focused_output(std::string_view id);
     bool focus_on_output(std::string_view id, bool restore_workspace_focus = false);
-    bool relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared = nullptr);
+    bool relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared = nullptr,
+                         bool preserve_drag = false);
     WindowId transient_root(WindowId id) const;
     void raise_subtree(WindowId id);
     void remember_focus(WindowId id, WorkspaceId workspace);

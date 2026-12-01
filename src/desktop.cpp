@@ -1,5 +1,6 @@
 #include "desktop.hpp"
 #include "tty_input.hpp"
+#include "workspace_launch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -502,9 +503,18 @@ std::uint64_t Desktop::on_window(void *self, const seaside_scene_window_event *e
 
 std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
     const auto parent = event.parent ? std::optional{event.parent} : std::nullopt;
+    const auto launch = workspace_client(event.client);
+    const auto *entry = windows_.state().window(event.id);
+    const bool hidden = launch && windows_.background_window(event.id);
+    const bool quiet = launch && (hidden || !entry || !entry->mapped);
+    const auto publish_background = [this] {
+        if (projected_) {
+            projected_();
+        }
+    };
     switch (event.kind) {
     case SEASIDE_WINDOW_CREATED: {
-        const auto id = windows_.create_window(parent);
+        const auto id = windows_.create_window(parent, launch);
         if (!id) {
             return 0;
         }
@@ -518,13 +528,24 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         windows_.initialize_window(event.id);
         if (const auto geometry = windows_.initial_tile_geometry(event.id)) {
             scene_.configure_tiled_window(event.id, to_scene(*geometry));
-        } else if (opening_.empty()) {
+        } else if (!launch && opening_.empty()) {
             project();
         }
         return 0;
     case SEASIDE_WINDOW_MAPPED: {
+        if (launch && !hidden) {
+            finish_workspace_launch(event.client,
+                                    std::unexpected(WorkspaceLaunchError::workspace_visible));
+            wl_client_post_implementation_error(event.client, "Background workspace is visible");
+            return 0;
+        }
         update_size_limits(event.id);
-        windows_.map_window(event.id, from_scene(event.geometry), event.ordinary_commit);
+        const bool mapped =
+            windows_.map_window(event.id, from_scene(event.geometry), event.ordinary_commit);
+        if (hidden) {
+            publish_background();
+            return mapped ? event.id : 0;
+        }
         const auto view = windows_.view(event.id);
         if (view.visible && view.tile_layout && valid_size(view.geometry) &&
             stage_opening(windows_.state().window(event.id)->home_workspace)) {
@@ -532,6 +553,8 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         }
         break;
     }
+    case SEASIDE_WINDOW_POPUP_PRESENTING:
+        return hidden ? event.id : 0;
     case SEASIDE_WINDOW_UNMAPPED:
     case SEASIDE_WINDOW_DESTROYED: {
         const auto *window = windows_.state().window(event.id);
@@ -548,6 +571,10 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             windows_.destroy_window(event.id);
         } else {
             windows_.unmap_window(event.id);
+        }
+        if (quiet) {
+            publish_background();
+            return 0;
         }
         if (!opening_.empty() && stage_opening(workspace)) {
             if (keyboard_window_ == event.id) {
@@ -567,6 +594,12 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
     }
     case SEASIDE_WINDOW_COMMITTED: {
         const bool limits_changed = update_size_limits(event.id);
+        if (quiet) {
+            if (event.ordinary_commit) {
+                windows_.commit_geometry(event.id, from_scene(event.geometry));
+            }
+            return 0;
+        }
         const auto current = windows_.view(event.id);
         if (!opening_.empty() && !limits_changed) {
             project_if_opening_ready();
@@ -598,20 +631,23 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         break;
     }
     case SEASIDE_WINDOW_PARENT_CHANGED:
+        if (quiet && parent && !windows_.background_window(*parent)) {
+            return 0;
+        }
         if (drag_ && drag_->window == event.id) {
             discard_drag();
         }
-        windows_.set_parent(event.id, parent);
+        windows_.set_parent(event.id, parent, quiet);
         break;
     case SEASIDE_WINDOW_MAXIMIZE_REQUESTED:
         if (drag_ && drag_->window == event.id) {
             discard_drag();
         }
-        windows_.set_maximized(event.id, event.enabled);
+        windows_.set_maximized(event.id, event.enabled, quiet);
         break;
     case SEASIDE_WINDOW_ATTENTION_REQUESTED:
         if (const auto *window = windows_.state().window(event.id);
-            attention_ && window && window->mapped && keyboard_window_ != event.id) {
+            !launch && attention_ && window && window->mapped && keyboard_window_ != event.id) {
             attention_(event.id, window->home_workspace);
         }
         return 0;
@@ -619,7 +655,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         if (drag_ && drag_->window == event.id) {
             discard_drag();
         }
-        windows_.set_fullscreen(event.id, event.enabled);
+        windows_.set_fullscreen(event.id, event.enabled, quiet);
         break;
     case SEASIDE_WINDOW_MOVE_REQUESTED:
     case SEASIDE_WINDOW_RESIZE_REQUESTED:
@@ -628,7 +664,11 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         }
         break;
     }
-    project(event.kind == SEASIDE_WINDOW_RESIZE_REQUESTED ? event.id : 0);
+    if (quiet) {
+        publish_background();
+    } else {
+        project(event.kind == SEASIDE_WINDOW_RESIZE_REQUESTED ? event.id : 0);
+    }
     return 0;
 }
 
@@ -860,6 +900,25 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         scene_.select_layer(nullptr);
     }
     project(resized, !had_drag && !focus_changed);
+    return changed;
+} catch (...) {
+    failed_ = true;
+    return std::unexpected(DesktopActionError::invalid_state);
+}
+
+std::expected<bool, DesktopActionError>
+Desktop::move_background_window(WindowId id, WorkspaceId workspace) noexcept try {
+    const auto *window = windows_.state().window(id);
+    if (!window) {
+        return std::unexpected(DesktopActionError::not_found);
+    }
+    const bool changed = window->home_workspace != workspace;
+    if (!windows_.move_background_window(id, workspace)) {
+        return std::unexpected(DesktopActionError::invalid_state);
+    }
+    if (changed && projected_) {
+        projected_();
+    }
     return changed;
 } catch (...) {
     failed_ = true;

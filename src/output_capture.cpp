@@ -2,9 +2,11 @@
 
 #include "legacy_capture.hpp"
 #include "wlr_compat.hpp"
+#include "workspace_launch.hpp"
 
 #include "ext-image-capture-source-v1-server-protocol.h"
 
+#include <algorithm>
 #include <new>
 #include <string.h>
 #include <type_traits>
@@ -547,6 +549,30 @@ static bool session_global_visible(const struct wl_client *client, const struct 
                                    void *data) noexcept {
     (void)data;
     const char *interface = wl_global_get_interface(global)->name;
+    if (workspace_client(client)) {
+        constexpr std::string_view ordinary_app_globals[]{
+            "wl_compositor",
+            "wl_subcompositor",
+            "wl_shm",
+            "wl_output",
+            "wl_seat",
+            "wp_presentation",
+            "wp_viewporter",
+            "wp_fractional_scale_manager_v1",
+            "wp_cursor_shape_manager_v1",
+            "wp_single_pixel_buffer_manager_v1",
+            "xdg_wm_base",
+            "xdg_toplevel_icon_manager_v1",
+            "zxdg_decoration_manager_v1",
+            "zxdg_output_manager_v1",
+            "zwp_linux_dmabuf_v1",
+            "zwp_relative_pointer_manager_v1",
+            "zwp_pointer_constraints_v1",
+            "zwp_text_input_manager_v3",
+        };
+        return std::ranges::find(ordinary_app_globals, std::string_view(interface)) !=
+               std::end(ordinary_app_globals);
+    }
     if (strcmp(interface, "ext_image_copy_capture_manager_v1") != 0 &&
         strcmp(interface, "ext_output_image_capture_source_manager_v1") != 0 &&
         strcmp(interface, "ext_foreign_toplevel_image_capture_source_manager_v1") != 0 &&

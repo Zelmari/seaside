@@ -1,5 +1,6 @@
 #include "desktop.hpp"
 #include "live_config.hpp"
+#include "output_capture.hpp"
 #include "part3_bridge.hpp"
 #include "pointer-constraints-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
@@ -8,6 +9,7 @@
 #include "tty_input.hpp"
 #include "wlr_layer_shell_client_compat.hpp"
 #include "wlroots_bridge.hpp"
+#include "workspace_launch.hpp"
 #include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -510,6 +512,18 @@ class Connection {
         return bind_globals(client);
     }
 
+    bool connect_background(Client &client, seaside::WorkspaceId workspace,
+                            seaside::WorkspaceLaunchCompletion complete) {
+        const auto scoped = seaside::connect_workspace_client(server_, workspace);
+        if (!scoped) {
+            return false;
+        }
+        client.display = wl_display_connect_to_fd(scoped->child_fd);
+        return client.display &&
+               seaside::await_workspace_window(scoped->client, std::move(complete)) &&
+               bind_globals(client);
+    }
+
     bool connect_sibling(Client &client, const Client &owner) {
         client.display = owner.display;
         client.owns_display = false;
@@ -739,6 +753,90 @@ template <typename Scenario> bool run_fixture(const seaside::Config &config, Sce
     REQUIRE((*server)->start(backend, renderer));
     seaside::Desktop desktop(**scene, config);
     return scenario({display, **scene, desktop, backend, (*server)->allocator(), renderer});
+}
+
+bool run_workspace_launch(const Fixture &fixture) {
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right);
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture);
+    auto &desktop = fixture.desktop;
+    REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
+    const auto &windows = desktop.windows();
+    REQUIRE(windows.workspace_visible(1) && windows.workspace_visible(6));
+    REQUIRE(!windows.workspace_visible(2) && !windows.workspace_visible(8));
+
+    Connection connection(fixture.display);
+    Client foreground;
+    REQUIRE(connection.connect(foreground) && foreground.layers && foreground.activation);
+    REQUIRE(connection.open(foreground));
+    REQUIRE(connection.attach(foreground, ordinary_width, ordinary_height, true, red));
+    const auto foreground_id = desktop.keyboard_window();
+    REQUIRE(foreground_id);
+
+    auto result = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
+    Client app;
+    REQUIRE(connection.connect_background(app, 2, [result](auto reply) { *result = reply; }));
+    REQUIRE(!app.layers && !app.activation && !app.data_devices);
+    REQUIRE(connection.open(app));
+    REQUIRE(!*result && desktop.keyboard_window() == foreground_id);
+    REQUIRE(windows.state().workspace(2)->windows.size() == 1);
+    const auto window = *windows.state().workspace(2)->windows.begin();
+    REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
+    REQUIRE(*result && result->value() && *result->value() == window);
+    REQUIRE(!windows.view(window).visible && desktop.keyboard_window() == foreground_id);
+
+    Client dialog;
+    REQUIRE(connection.connect_sibling(dialog, app) && connection.open(dialog));
+    const auto child = *windows.state().workspace(2)->windows.rbegin();
+    REQUIRE(child != window);
+    xdg_toplevel_set_parent(dialog.toplevel, app.toplevel);
+    REQUIRE(connection.attach(dialog, ordinary_width, ordinary_height, true, blue));
+    REQUIRE(windows.is_descendant(child, window));
+    REQUIRE(windows.state().window(child)->home_workspace == 2);
+    REQUIRE(!windows.view(child).visible && desktop.keyboard_window() == foreground_id);
+    const auto denied = desktop.move_background_window(child, 6);
+    REQUIRE(!denied && denied.error() == seaside::DesktopActionError::invalid_state);
+    REQUIRE(desktop.move_background_window(child, 8).value_or(false));
+    REQUIRE(windows.state().window(window)->home_workspace == 8);
+    REQUIRE(windows.state().window(child)->home_workspace == 8);
+    REQUIRE(desktop.keyboard_window() == foreground_id);
+
+    Popup hidden_popup;
+    REQUIRE(connection.open_popup(app, hidden_popup));
+    REQUIRE(desktop.keyboard_window() == foreground_id);
+    REQUIRE(desktop.action(action(ActionKind::workspace, 8)));
+    REQUIRE(windows.view(window).visible && windows.view(child).visible);
+    Popup visible_popup;
+    REQUIRE(!connection.open_popup(app, visible_popup) && visible_popup.dismissed);
+    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(desktop.keyboard_window() == foreground_id);
+
+    wl_surface_attach(app.surface, nullptr, 0, 0);
+    wl_surface_commit(app.surface);
+    REQUIRE(connection.roundtrip(app));
+    const auto earlier_configure = app.configures;
+    wl_surface_commit(app.surface);
+    REQUIRE(connection.wait(app, [&] { return app.configures > earlier_configure; }));
+    REQUIRE(connection.attach(app, ordinary_width, ordinary_height));
+    REQUIRE(windows.state().window(window)->home_workspace == 8);
+    REQUIRE(!windows.view(window).visible && desktop.keyboard_window() == foreground_id);
+
+    auto late_result = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
+    Client late;
+    REQUIRE(connection.connect_background(late, 3,
+                                          [late_result](auto reply) { *late_result = reply; }));
+    REQUIRE(connection.open(late));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 3)));
+    REQUIRE(!connection.attach(late, ordinary_width, ordinary_height));
+    REQUIRE(*late_result && !late_result->value());
+    REQUIRE(late_result->value().error() == seaside::WorkspaceLaunchError::workspace_visible);
+    REQUIRE(windows.focused_workspace() == 3 && !desktop.keyboard_window());
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
 }
 
 bool run_titlebars(const Fixture &fixture) {
@@ -3620,6 +3718,10 @@ int main(int argc, char **argv) {
                    [&](const Fixture &fixture) { return run_wayland_input(fixture, argv[2]); })
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "workspace-launch") {
+        config.window.tiling = false;
+        return run_fixture(config, run_workspace_launch) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "titlebars") {
         return run_fixture(config, run_titlebars) ? EXIT_SUCCESS : EXIT_FAILURE;

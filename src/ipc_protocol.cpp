@@ -52,6 +52,7 @@ enum Parameter : unsigned {
     window = 1 << 2,
     delta = 1 << 4,
     enabled = 1 << 5,
+    argv = 1 << 6,
 };
 
 struct Method {
@@ -77,6 +78,8 @@ constexpr std::array methods{
     Method{"action.cycle_focus_mru"},
     Method{"action.workspace_select", workspace},
     Method{"action.window_to_workspace", workspace, window},
+    Method{"action.window_move_background", workspace | window},
+    Method{"action.launch_workspace", workspace | argv},
     Method{"action.scratchpad_toggle"},
     Method{"action.window_to_scratchpad", 0, window},
     Method{"action.window_toggle_tiling", 0, window},
@@ -109,6 +112,7 @@ constexpr std::array fields{
     Field{"window_id", window, "Expected window_id in 1..9007199254740991"},
     Field{"delta", delta, "Expected delta in 1..2147483647 logical pixels"},
     Field{"enabled", enabled, "Expected enabled to be a boolean"},
+    Field{"argv", argv, "Expected a command and argument strings without NUL bytes"},
 };
 
 bool integer_in_range(const IpcJson &value, std::uint64_t min, std::uint64_t max) {
@@ -131,6 +135,13 @@ bool valid_field(Parameter field, const IpcJson &value) {
         return integer_in_range(value, 1, id_limit);
     case enabled:
         return value.is_boolean();
+    case argv:
+        return value.is_array() && !value.empty() && value.front().is_string() &&
+               !value.front().get_ref<const std::string &>().empty() &&
+               std::ranges::all_of(value, [](const IpcJson &part) {
+                   return part.is_string() &&
+                          part.get_ref<const std::string &>().find('\0') == std::string::npos;
+               });
     }
     return false;
 }

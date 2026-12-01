@@ -335,6 +335,8 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl focus` | Inspect the focused output, workspace, and window |
 | `seasidectl workspace 2` | Show workspace 2 |
 | `seasidectl window to-workspace 2` | Move the focused window to workspace 2 and follow it |
+| `seasidectl window move-background 42 --workspace 2` | Move window 42 and its dialog family between hidden workspaces |
+| `seasidectl launch --workspace 2 -- foot` | Place a standalone Wayland app on hidden workspace 2 |
 | `seasidectl window toggle-fullscreen` | Toggle fullscreen on the focused window |
 | `seasidectl window toggle-always-on-top [ID]` | Toggle always-on-top for the focused window or the specified window ID |
 | `seasidectl night-light status` | Show the requested night light and the display's applied state |
@@ -386,6 +388,21 @@ Its `setting` is `power.profile` or `applications.default_browser`. Its
 `status` has the same fields as the corresponding object in `query.settings`.
 `config.recovered` marks
 the first accepted save after a `config.error`.
+
+`launch --workspace` executes a standalone Wayland command with a dedicated
+connection and a private runtime directory. Use a command that opens a new
+native Wayland instance. Session D-Bus activation, X11, layer-shell, and
+clipboard protocols are unavailable to that client. Apps with their own
+instance-reuse mechanism need their app-specific isolated-instance options.
+The command returns the first mapped `window_id`. If the app closes its
+connection or maps no window within eight seconds, the command returns
+`unsupported_launch`. Use trusted commands, which retain their usual access
+to files and services under your account.
+
+Both workspace commands check visibility on every display. `move-background`
+requires two hidden workspaces and an unpinned family. New windows, dialogs,
+and remaps from a scoped launch require a hidden workspace at map time. You
+can show an existing mapped window yourself by selecting its workspace.
 
 `window.changed` reports a window’s new workspace and flags. Its data includes
 `window_id`, `workspace_id`, `mapped`, `floating`, `fullscreen`, `maximized`,
