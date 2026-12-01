@@ -458,8 +458,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             std::fprintf(stderr, "seaside: could not reserve an X11 display: %s\n",
                          std::strerror(satellite.error()));
         }
-        automation_.emplace(server_.display(), desktop_, scene_,
-                            [this](pid_t pid) { return satellite_ && satellite_->is_peer(pid); });
+        automation_.emplace(
+            server_.display(), desktop_, scene_,
+            [this](pid_t pid) { return satellite_ && satellite_->is_peer(pid); },
+            input_ ? input_->seat() : nullptr);
         ipc_->on_automation(
             [this](int owner, std::string_view method, const IpcJson &params) -> IpcResult {
                 if (!ready_ || stopping_ || ipc_exiting_ || !automation_) {

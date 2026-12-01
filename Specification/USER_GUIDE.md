@@ -405,7 +405,8 @@ For example, send an atomic click using the frame ID returned by your capture.
 {"v":1,"id":3,"method":"automation.click","params":{"frame_id":27,"x":18.5,"y":42.5,"button":272}}
 ```
 
-Input pauses when the family is visible or has physical focus. The seat
+Input pauses when the family is visible or the physical keyboard or pointer
+focuses another window on the same Wayland connection. The seat
 releases held keys and buttons when paused, cancelled, disconnected, or
 when a target is lost. Poll `automation.status` through `awaiting_devices`
 to `ready`. A client that cannot bind both devices reports `unsupported_client`.

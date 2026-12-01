@@ -3298,7 +3298,7 @@ bool run_background_automation(const Fixture &fixture) {
     REQUIRE(seat.start());
 
     Connection connection(fixture.display);
-    Client background, foreground, automated, dialog;
+    Client background, foreground, automated, dialog, sibling;
     automated.seat_index = 2;
     seat.click(165, 30);
     REQUIRE(connection.connect(background) && connection.open(background));
@@ -3312,7 +3312,7 @@ bool run_background_automation(const Fixture &fixture) {
     REQUIRE(foreground_id && foreground_id != background_id);
     const auto foreground_geometry = desktop.windows().view(*foreground_id).geometry;
 
-    seaside::Automation automation(fixture.display, desktop, scene);
+    seaside::Automation automation(fixture.display, desktop, scene, {}, seat.input->seat());
     desktop.on_projection([&] { automation.projection_changed(); });
     struct ResetProjection {
         seaside::Desktop &desktop;
@@ -3383,6 +3383,29 @@ bool run_background_automation(const Fixture &fixture) {
     seat.click(foreground_geometry.x + 5, foreground_geometry.y + 5);
     REQUIRE(status("ready"));
 
+    // Unrelated toplevels on a Wayland connection can share toolkit focus.
+    REQUIRE(connection.connect_sibling(sibling, background) && connection.open(sibling));
+    REQUIRE(connection.attach(sibling, 30, 24, true, blue));
+    const auto sibling_id = desktop.keyboard_window();
+    REQUIRE(sibling_id && sibling_id != foreground_id && status("paused"));
+    REQUIRE(!desktop.windows().view(background_id).visible);
+    for (unsigned i = 0; i < 4; ++i) {
+        REQUIRE(desktop.dispatch(directional_action(ActionKind::move_window, Direction::left))
+                    .value_or(false));
+    }
+    const auto sibling_geometry = desktop.windows().view(*sibling_id).geometry;
+    seat.click(foreground_geometry.x + 5, foreground_geometry.y + 5);
+    REQUIRE(desktop.keyboard_window() == foreground_id && status("ready"));
+    REQUIRE(request("automation.key", shift));
+    seat.x = sibling_geometry.x + 5;
+    seat.y = sibling_geometry.y + 5;
+    seat.input->refresh_pointer();
+    REQUIRE(desktop.keyboard_window() == foreground_id && status("paused"));
+    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 2);
+    sibling.destroy_window();
+    REQUIRE(connection.roundtrip(sibling) && desktop.keyboard_window() == foreground_id &&
+            status("ready"));
+
     REQUIRE(connection.connect_sibling(dialog, background) && connection.open(dialog));
     xdg_toplevel_set_parent(dialog.toplevel, background.toplevel);
     REQUIRE(connection.attach(dialog, 21, 16, true, green));
@@ -3409,7 +3432,7 @@ bool run_background_automation(const Fixture &fixture) {
     // regular client still receives actual keyboard input.
     REQUIRE(request("automation.key", shift));
     automation.disconnect(42);
-    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 2);
+    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 3);
     REQUIRE(failed(request("automation.status"), "not_found"));
     REQUIRE(request("automation.open", open));
     background.destroy_window();

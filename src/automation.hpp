@@ -6,9 +6,11 @@
 
 #include <map>
 #include <sys/types.h>
+#include <wayland-server-core.h>
 
 struct wl_client;
 struct wl_display;
+struct wlr_seat;
 struct wlr_surface;
 
 namespace seaside {
@@ -22,7 +24,8 @@ class Automation final {
   public:
     using IsXwayland = std::function<bool(pid_t)>;
 
-    Automation(wl_display *display, Desktop &desktop, Scene &scene, IsXwayland is_xwayland = {});
+    Automation(wl_display *display, Desktop &desktop, Scene &scene, IsXwayland is_xwayland = {},
+               wlr_seat *physical_seat = nullptr);
     ~Automation() noexcept;
     Automation(const Automation &) = delete;
     Automation &operator=(const Automation &) = delete;
@@ -33,16 +36,25 @@ class Automation final {
 
   private:
     struct Connection;
+    struct SeatListener {
+        wl_listener listener;
+        Automation *owner;
+    };
 
     IpcResult open(int owner, WindowId id);
-    bool in_use(WindowId family) const;
+    bool in_use(WindowId family, const wl_client *client) const;
     wlr_surface *target(const Connection &connection, WindowId id) const noexcept;
     void recheck(Connection &connection) const noexcept;
+    void unwatch_physical_seat() noexcept;
+    static void on_physical_focus(wl_listener *listener, void *) noexcept;
+    static void on_physical_seat_destroy(wl_listener *listener, void *) noexcept;
 
     wl_display *display_;
     Desktop &desktop_;
     Scene &scene_;
+    wlr_seat *physical_seat_;
     IsXwayland is_xwayland_;
+    SeatListener physical_pointer_, physical_keyboard_, physical_destroy_;
     std::map<int, std::unique_ptr<Connection>> connections_;
 };
 

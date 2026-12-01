@@ -234,12 +234,53 @@ struct Automation::Connection {
     std::optional<WindowId> pointer_window;
 };
 
-Automation::Automation(wl_display *display, Desktop &desktop, Scene &scene, IsXwayland is_xwayland)
-    : display_(display), desktop_(desktop), scene_(scene), is_xwayland_(std::move(is_xwayland)) {}
+Automation::Automation(wl_display *display, Desktop &desktop, Scene &scene, IsXwayland is_xwayland,
+                       wlr_seat *physical_seat)
+    : display_(display), desktop_(desktop), scene_(scene), physical_seat_(physical_seat),
+      is_xwayland_(std::move(is_xwayland)), physical_pointer_{{{}, on_physical_focus}, this},
+      physical_keyboard_{{{}, on_physical_focus}, this},
+      physical_destroy_{{{}, on_physical_seat_destroy}, this} {
+    if (physical_seat_) {
+        wl_signal_add(&physical_seat_->pointer_state.events.focus_change,
+                      &physical_pointer_.listener);
+        wl_signal_add(&physical_seat_->keyboard_state.events.focus_change,
+                      &physical_keyboard_.listener);
+        wl_signal_add(&physical_seat_->events.destroy, &physical_destroy_.listener);
+    }
+}
 
-Automation::~Automation() noexcept = default;
+Automation::~Automation() noexcept {
+    unwatch_physical_seat();
+}
 
-bool Automation::in_use(WindowId family) const {
+void Automation::unwatch_physical_seat() noexcept {
+    if (physical_seat_) {
+        wl_list_remove(&physical_pointer_.listener.link);
+        wl_list_remove(&physical_keyboard_.listener.link);
+        wl_list_remove(&physical_destroy_.listener.link);
+        physical_seat_ = nullptr;
+    }
+}
+
+void Automation::on_physical_focus(wl_listener *listener, void *) noexcept {
+    SeatListener *watch = wl_container_of(listener, watch, listener);
+    watch->owner->projection_changed();
+}
+
+void Automation::on_physical_seat_destroy(wl_listener *listener, void *) noexcept {
+    SeatListener *watch = wl_container_of(listener, watch, listener);
+    watch->owner->unwatch_physical_seat();
+}
+
+bool Automation::in_use(WindowId family, const wl_client *client) const {
+    // A toolkit can share input focus across seats on a single connection.
+    if (physical_seat_) {
+        const auto *keyboard = physical_seat_->keyboard_state.focused_client;
+        const auto *pointer = physical_seat_->pointer_state.focused_client;
+        if ((keyboard && keyboard->client == client) || (pointer && pointer->client == client)) {
+            return true;
+        }
+    }
     const auto &windows = desktop_.windows();
     const auto &state = windows.state();
     const auto workspace = state.window(family)->home_workspace;
@@ -276,7 +317,7 @@ void Automation::recheck(Connection &connection) const noexcept {
         connection.retire();
         return;
     }
-    if (in_use(connection.family)) {
+    if (in_use(connection.family, connection.client)) {
         connection.state = Availability::paused;
         connection.release();
         return;
@@ -316,9 +357,9 @@ IpcResult Automation::open(int owner, WindowId id) {
         return error("unsupported_client", "Automation requires a native Wayland toplevel");
     }
     const auto family = desktop_.windows().transient_root(id);
-    if (in_use(family)) {
+    if (in_use(family, client)) {
         return error("paused",
-                     "Automation requires a hidden workspace and an unused window family");
+                     "Automation requires a hidden family and an unfocused Wayland client");
     }
     for (const auto &[peer, connection] : connections_) {
         if (connection->seat && connection->client == client) {
