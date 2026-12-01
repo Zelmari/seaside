@@ -37,13 +37,22 @@ Alt+Tab and individual XWayland games still need real-session qualification.
 
 ## Arch guest
 
-An initial Part 13 build started on TTY 1 with Pixman and virtual DRM outputs
-of 1280×800 and 800×600. The newer 1.1.0-1 package was built with the Arch
-recipe, transferred with a verified SHA-256 checksum, and installed via
-`pacman -U`. `pacman -Qk seaside` reported all 33 files present.
+The Arch guest ran the installed Seaside 1.1.0-1 revision `dea6490` on TTY 1
+with Pixman and kernel 7.3.6. The VMSVGA outputs were 1280×800 and 800×600.
+The package came from the Arch recipe, passed checksum verification on
+transfer, and had all 33 files present according to `pacman -Qk seaside`.
 
-Enabling the second virtual monitor opened a VirtualBox window on the active
-host workspace. Interactive VM qualification is waiting for window placement.
-The initial Pixman session remains active on TTY 1. The installed package is
-newer than that session. Logs and the staged packages are in
-`test-artifacts/part13-vm/` in the integration worktree.
+| Live check | Result |
+|---|---|
+| Output order | Hot reload placed the primary on the right, 480 logical pixels after the 90° rotated secondary at scale 1.25. Workspace and scratchpad ownership stayed with their outputs. A duplicate selector retained the last good layout. |
+| Pointer and drag | VirtualBox relative mouse events crossed the reordered displays in both directions. Super+drag moved a tile from the right output to workspace 6 on the left. |
+| Alt+Tab | With centering disabled, Alt release restored the off-centre surface point at approximately (190, 210). With centering enabled it restored (400, 300). The lock stayed released while Alt was held, and subsequent relative input reached the game fixture. |
+| Fullscreen overlay | A real always-on-top window rendered over fullscreen content, received a button event, and released the game's pointer lock when it took focus. Toggling the flag by ID preserved focus. The second display kept its own window. |
+| Background commands | The installed CLI launched Foot on hidden workspace 8, moved it to hidden workspace 7, and saved PNGs before and after a private-seat click and typing. A physical guest keystroke reached the foreground app, and automation rejected a stale frame and paused when the target workspace became visible. |
+
+The normal Super+Enter shortcut also opened Foot. The two VirtualBox monitor
+windows stayed on host workspace 4 during the checks. The guest session stays
+open on TTY 1 with the original display order restored and idle display
+power-off disabled in the test profile. No new Seaside coredumps were found.
+Connector hotplug coverage is headless. Guest traces, PNGs, and staged packages
+are in `test-artifacts/part13-vm/` in the integration worktree.
