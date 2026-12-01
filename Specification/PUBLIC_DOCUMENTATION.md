@@ -20,7 +20,9 @@ virtual display and render trials. The [Part 9 handoff](Parts/Part-09/HANDOFF.md
 records portal recovery, layer-shell, virtual sleep and wake, and diagnostic
 checks. The [Part 10 handoff](Parts/Part-10/HANDOFF.md) records the package
 candidate, build provenance, installed guest checks, and remaining release
-qualification.
+qualification. The [Part 13 handoff](Parts/Part-13/HANDOFF.md) records live
+two-display ordering, fullscreen pointer lock, and background workspace
+automation checks.
 
 The installed session provides compositing, layouts, local control, Wayland
 layer-shell support, and integrations for external clients. An optional panel

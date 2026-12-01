@@ -7,7 +7,8 @@ tiling layout. Scrolling columns are also available. You can add your own
 Wayland panel or keep the default empty desktop.
 
 Stable releases are available for Arch Linux. An Arch VirtualBox guest has
-verified TTY startup, window management, virtual display power, and real portal
+verified TTY startup, two-display window management, fullscreen pointer-lock
+recovery, hidden-workspace automation, virtual display power, and portal
 capture.
 Native AMD display, gaming, and application compatibility checks are still
 open. [Verification and support status](Specification/PUBLIC_DOCUMENTATION.md)
