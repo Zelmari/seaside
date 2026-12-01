@@ -100,7 +100,8 @@ bool matches_png(int fd, std::uint32_t width, std::uint32_t height) {
     const auto size = lseek(fd, 0, SEEK_END);
     if (size < static_cast<off_t>(header.size() + iend.size()) ||
         pread(fd, header.data(), header.size(), 0) != static_cast<ssize_t>(header.size()) ||
-        pread(fd, end.data(), end.size(), size - iend.size()) != static_cast<ssize_t>(end.size()) ||
+        pread(fd, end.data(), end.size(), size - static_cast<off_t>(iend.size())) !=
+            static_cast<ssize_t>(end.size()) ||
         !std::ranges::equal(signature, std::span(header).first(signature.size())) || end != iend)
         return false;
     const auto dimension = [&](std::size_t start) {
