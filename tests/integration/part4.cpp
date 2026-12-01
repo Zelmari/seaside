@@ -2824,6 +2824,121 @@ bool run_fullscreen_lock(const Fixture &fixture) {
     return true;
 }
 
+bool run_fullscreen_lock_cycle(const Fixture &fixture, bool centered) {
+    auto &desktop = fixture.desktop;
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right);
+    REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    seat.input->set_auto_center_on_lock(centered);
+    Connection connection(fixture.display);
+    Client passive, game;
+    REQUIRE(map_pointer_clients(fixture, connection, passive, game, 160, 90));
+    const auto game_window = desktop.keyboard_window();
+    const auto alt = [&](bool down) { seat.key_state(KEY_LEFTALT, down); };
+
+    LockEvents events{game};
+    const zwp_locked_pointer_v1_listener listener{
+        .locked = [](void *data, zwp_locked_pointer_v1 *) {
+            auto &trace = *static_cast<LockEvents *>(data);
+            ++trace.entered;
+            trace.entered_after_pointer = trace.client.pointer_surface == trace.client.surface;
+        },
+        .unlocked = [](void *data,
+                       zwp_locked_pointer_v1 *) { ++static_cast<LockEvents *>(data)->exited; },
+    };
+    const std::unique_ptr<wl_region, decltype(&wl_region_destroy)> region(
+        wl_compositor_create_region(game.compositor), wl_region_destroy);
+    wl_region_add(region.get(), 10, 10, 135, 70);
+    const auto request_lock = [&](std::uint32_t lifetime) {
+        std::unique_ptr<zwp_locked_pointer_v1, decltype(&zwp_locked_pointer_v1_destroy)> lock(
+            zwp_pointer_constraints_v1_lock_pointer(game.constraints, game.surface, game.pointer,
+                                                    region.get(), lifetime),
+            zwp_locked_pointer_v1_destroy);
+        zwp_locked_pointer_v1_add_listener(lock.get(), &listener, &events);
+        return lock;
+    };
+    const auto persistent = ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT;
+    const auto one_shot = ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT;
+    seat.x = 205;
+    seat.y = 40;
+    seat.input->refresh_pointer();
+    auto lock = request_lock(persistent);
+    REQUIRE(connection.wait(game, [&] { return events.entered == 1; }));
+    const double locked_x = centered ? 240 : 205;
+    const double locked_y = centered ? 45 : 40;
+    REQUIRE(seat.locked && seat.x == locked_x && seat.y == locked_y);
+    const auto original_placements = seat.placements;
+
+    alt(true);
+    seat.key(KEY_TAB);
+    REQUIRE(desktop.keyboard_window() != game_window && !seat.locked);
+    REQUIRE(connection.wait(game, [&] { return events.exited == 1; }));
+    part3_input_relative(seat.devices.get(), 50 - seat.x, 50 - seat.y, -100, 5);
+    REQUIRE(connection.wait(passive, [&] { return passive.pointer_surface == passive.surface; }));
+    seat.key(KEY_TAB);
+    REQUIRE(desktop.keyboard_window() == game_window);
+    REQUIRE(connection.roundtrip(game) && !seat.locked && events.entered == 1 &&
+            seat.x == 50 && seat.y == 50 && seat.placements == original_placements);
+    alt(false);
+    REQUIRE(connection.wait(game, [&] { return events.entered == 2; }));
+    REQUIRE(seat.locked && events.entered_after_pointer && seat.x == locked_x &&
+            seat.y == locked_y && seat.placements == original_placements + 1);
+
+    RelativeEvents relative;
+    const std::unique_ptr<zwp_relative_pointer_v1, decltype(&zwp_relative_pointer_v1_destroy)>
+        stream(zwp_relative_pointer_manager_v1_get_relative_pointer(game.relative_manager,
+                                                                    game.pointer),
+               zwp_relative_pointer_v1_destroy);
+    const zwp_relative_pointer_v1_listener relative_listener{
+        .relative_motion = [](void *data, zwp_relative_pointer_v1 *, std::uint32_t, std::uint32_t,
+                              wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t raw_x, wl_fixed_t raw_y) {
+            auto &trace = *static_cast<RelativeEvents *>(data);
+            trace = {trace.count + 1, wl_fixed_to_double(dx), wl_fixed_to_double(dy),
+                     wl_fixed_to_double(raw_x), wl_fixed_to_double(raw_y)};
+        }};
+    zwp_relative_pointer_v1_add_listener(stream.get(), &relative_listener, &relative);
+    REQUIRE(connection.roundtrip(game) && connection.roundtrip(passive));
+    const auto passive_motions = passive.pointer_motions;
+    const auto passive_buttons = passive.button_serial;
+    part3_input_relative(seat.devices.get(), -200, 2, -160, 2);
+    part3_input_button(seat.devices.get(), BTN_LEFT, true);
+    part3_input_button(seat.devices.get(), BTN_LEFT, false);
+    REQUIRE(connection.roundtrip(game) && connection.roundtrip(passive));
+    REQUIRE(relative.count == 1 && relative.raw_x == -160 && seat.x == locked_x &&
+            passive.pointer_surface == nullptr && passive.pointer_motions == passive_motions &&
+            passive.button_serial == passive_buttons);
+
+    alt(true);
+    seat.key(KEY_TAB);
+    REQUIRE(connection.wait(game, [&] { return events.exited == 2; }));
+    lock.reset();
+    seat.key(KEY_TAB);
+    REQUIRE(desktop.keyboard_window() == game_window);
+    lock = request_lock(one_shot);
+    REQUIRE(connection.roundtrip(game) && !seat.locked && events.entered == 2);
+    alt(false);
+    REQUIRE(connection.wait(game, [&] { return events.entered == 3; }));
+    REQUIRE(seat.locked && events.entered_after_pointer && seat.x == locked_x);
+    if (!centered) {
+        REQUIRE(seat.placements == original_placements + 1);
+    }
+    alt(true);
+    seat.key(KEY_TAB);
+    seat.key(KEY_TAB);
+    alt(false);
+    REQUIRE(connection.roundtrip(game) && desktop.keyboard_window() == game_window &&
+            events.exited == 3 && events.entered == 3 && !seat.locked);
+    lock.reset();
+    lock = request_lock(one_shot);
+    REQUIRE(connection.wait(game, [&] { return events.entered == 4; }));
+    REQUIRE(seat.locked && events.entered_after_pointer);
+    return true;
+}
+
 bool run_lock_around_compositor_drag(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto primary = fixture.output();
@@ -3309,6 +3424,17 @@ int main(int argc, char **argv) {
         config.window.tiling = false;
         return run_fixture(config, run_fullscreen_lock) &&
                        run_fixture(config, run_lock_around_compositor_drag)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "fullscreen-lock-cycle") {
+        config.window.tiling = false;
+        return run_fixture(config, [](const Fixture &fixture) {
+                   return run_fullscreen_lock_cycle(fixture, false);
+               }) &&
+                       run_fixture(config, [](const Fixture &fixture) {
+                           return run_fullscreen_lock_cycle(fixture, true);
+                       })
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }

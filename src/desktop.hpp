@@ -44,7 +44,7 @@ class Desktop final {
                                                      std::uint8_t modifiers = 0,
                                                      std::optional<WindowId> window = {}) noexcept;
     void modifiers_changed(std::uint8_t modifiers) noexcept;
-    void finish_focus_cycle() noexcept;
+    void finish_focus_cycle(bool committed = false) noexcept;
     bool button(WindowId id, std::uint32_t button, bool pressed, std::uint8_t modifiers, double x,
                 double y) noexcept;
     void motion(double x, double y) noexcept;

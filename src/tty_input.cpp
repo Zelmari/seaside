@@ -4,14 +4,17 @@
 #include "wlr_input_method_compat.hpp"
 
 #include <libinput.h>
+#include <algorithm>
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <new>
+#include <optional>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <type_traits>
+#include <vector>
 
 extern "C" {
 #include <wlr/backend.h>
@@ -65,6 +68,8 @@ struct TtyInputState {
     double sensitivity;
     bool inverse_scroll;
     bool auto_center_on_lock;
+    bool focus_cycle;
+    bool restore_fullscreen_lock;
     struct tty_device *gesture_device;
     uint32_t gesture_button;
     bool gesture_released;
@@ -112,6 +117,7 @@ struct constraint_region_state {
     struct wlr_surface_synced synced;
     struct wl_listener commit, destroy;
     ConstraintRegion pending, current;
+    std::optional<seaside_cursor_point> last_lock;
 };
 static_assert(std::is_standard_layout_v<constraint_region_state>);
 
@@ -189,6 +195,19 @@ static bool constraint_contains(struct wlr_pointer_constraint_v1 *constraint, do
            pixman_region32_contains_point(region, (int32_t)sx, (int32_t)sy, nullptr);
 }
 
+static bool move_to_lock_target(TtyInputState *input, struct wlr_pointer_constraint_v1 *lock,
+                                double x, double y, TtyPointerTarget &target) {
+    target = {};
+    if (!input->observer->pointer_target_at(x, y, target) || target.surface != lock->surface ||
+        !constraint_contains(lock, target.sx, target.sy) || !input->observer->place_pointer(x, y)) {
+        return false;
+    }
+    wlr_seat_pointer_notify_enter(input->seat, lock->surface, target.sx, target.sy);
+    wlr_seat_pointer_notify_motion(input->seat, monotonic_msec(), target.sx, target.sy);
+    wlr_seat_pointer_notify_frame(input->seat);
+    return input->seat->pointer_state.focused_surface == lock->surface;
+}
+
 static struct wlr_pointer_constraint_v1 *center_pending_lock(TtyInputState *input,
                                                              struct wlr_surface *focus,
                                                              const TtyPointerTarget &hover,
@@ -207,19 +226,162 @@ static struct wlr_pointer_constraint_v1 *center_pending_lock(TtyInputState *inpu
 
     const double x = content.bounds.x + content.bounds.width / 2.0;
     const double y = content.bounds.y + content.bounds.height / 2.0;
-    TtyPointerTarget center{};
-    if (!input->observer->pointer_target_at(x, y, center) || center.surface != focus ||
-        !constraint_contains(lock, center.sx, center.sy) || !input->observer->place_pointer(x, y)) {
+    TtyPointerTarget center;
+    if (!move_to_lock_target(input, lock, x, y, center)) {
         return nullptr;
     }
-    wlr_seat_pointer_notify_enter(input->seat, focus, center.sx, center.sy);
-    wlr_seat_pointer_notify_motion(input->seat, monotonic_msec(), center.sx, center.sy);
-    wlr_seat_pointer_notify_frame(input->seat);
     window = center.window_id;
     return lock;
 }
 
-static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0) {
+struct LockArea {
+    double left, top, right, bottom;
+};
+
+// An input-region rectangle above the locking surface can be skipped in one
+// step, including when a fullscreen overlay covers the whole game.
+static std::optional<LockArea> lock_occluder(TtyInputState *input, const TtyPointerTarget &hit,
+                                             double x, double y) {
+    seaside_pointer_content content;
+    if (!hit.surface || hit.sx < 0 || hit.sy < 0 || hit.sx >= INT32_MAX || hit.sy >= INT32_MAX ||
+        !input->observer->pointer_content(hit.surface, content)) {
+        return std::nullopt;
+    }
+    pixman_box32_t box;
+    if (!pixman_region32_contains_point(&hit.surface->input_region, static_cast<int>(hit.sx),
+                                        static_cast<int>(hit.sy), &box)) {
+        return std::nullopt;
+    }
+    return LockArea{
+        std::max<double>(content.bounds.x, x + (box.x1 - hit.sx) * content.layout_per_surface_x),
+        std::max<double>(content.bounds.y, y + (box.y1 - hit.sy) * content.layout_per_surface_y),
+        std::min(content.bounds.x + double(content.bounds.width),
+                 x + (box.x2 - hit.sx) * content.layout_per_surface_x),
+        std::min(content.bounds.y + double(content.bounds.height),
+                 y + (box.y2 - hit.sy) * content.layout_per_surface_y),
+    };
+}
+
+static bool find_lock_point(TtyInputState *input, struct wlr_pointer_constraint_v1 *lock,
+                            LockArea area, uint64_t &window) try {
+    std::vector<LockArea> remaining;
+    const auto add = [&](LockArea next) {
+        if (next.left < next.right && next.top < next.bottom) {
+            remaining.push_back(next);
+        }
+    };
+    add(area);
+    while (!remaining.empty()) {
+        const auto [left, top, right, bottom] = remaining.back();
+        remaining.pop_back();
+        const double x = (left + right) / 2;
+        const double y = (top + bottom) / 2;
+        TtyPointerTarget hit;
+        if (move_to_lock_target(input, lock, x, y, hit)) {
+            window = hit.window_id;
+            return true;
+        }
+        if (hit.surface == lock->surface && constraint_contains(lock, hit.sx, hit.sy)) {
+            return false; // The cursor could not be placed at an eligible point.
+        }
+        if (hit.surface != lock->surface) {
+            const auto cover = lock_occluder(input, hit, x, y);
+            if (cover && cover->left <= x && x < cover->right && cover->top <= y &&
+                y < cover->bottom) {
+                const double first = std::max(left, cover->left);
+                const double last = std::min(right, cover->right);
+                add({left, top, first, bottom});
+                add({last, top, right, bottom});
+                add({first, top, last, std::min(bottom, cover->top)});
+                add({first, std::max(top, cover->bottom), last, bottom});
+                continue;
+            }
+        }
+        // Scene borders and input holes do not always have a surface extent.
+        // Search those pieces down to the resolution of a logical pixel.
+        if (right - left >= bottom - top && right - left > 1) {
+            add({left, top, x, bottom});
+            add({x, top, right, bottom});
+        } else if (bottom - top > 1) {
+            add({left, top, right, y});
+            add({left, y, right, bottom});
+        }
+    }
+    return false;
+} catch (const std::bad_alloc &) {
+    return false;
+}
+
+static struct wlr_pointer_constraint_v1 *
+restore_pending_lock(TtyInputState *input, struct wlr_surface *focus, const TtyPointerTarget &hover,
+                     struct wlr_pointer_constraint_v1 *candidate, uint64_t &window) {
+    auto *lock =
+        wlr_pointer_constraints_v1_constraint_for_surface(input->constraints, focus, input->seat);
+    seaside_pointer_content content;
+    if (!lock || lock->type != WLR_POINTER_CONSTRAINT_V1_LOCKED ||
+        !input->observer->pointer_content(focus, content) || !content.toplevel ||
+        !content.fullscreen) {
+        input->restore_fullscreen_lock = false;
+        return candidate;
+    }
+    if (input->seat->pointer_state.button_count) {
+        return nullptr;
+    }
+    if (input->auto_center_on_lock && center_pending_lock(input, focus, hover, window)) {
+        return lock;
+    }
+    if (candidate == lock) {
+        return lock;
+    }
+    const auto *region = constraint_region(lock);
+    if (!region) {
+        return candidate;
+    }
+
+    const auto [x, y, width, height] = content.bounds;
+    TtyPointerTarget corner{};
+    corner.surface = focus;
+    if (!input->observer->pointer_target_at(x, y, corner)) {
+        return candidate;
+    }
+    const auto move = [&](double lx, double ly) {
+        if (!seaside_cursor_contains(content.bounds, {lx, ly})) {
+            return false;
+        }
+        TtyPointerTarget hit;
+        if (!move_to_lock_target(input, lock, lx, ly, hit)) {
+            return false;
+        }
+        window = hit.window_id;
+        return true;
+    };
+    const auto *state = static_cast<const constraint_region_state *>(lock->data);
+    const double scale_x = content.layout_per_surface_x;
+    const double scale_y = content.layout_per_surface_y;
+    if (state->last_lock && move(x + (state->last_lock->x - corner.sx) * scale_x,
+                                 y + (state->last_lock->y - corner.sy) * scale_y)) {
+        return lock;
+    }
+    int count = 0;
+    const auto *rects = pixman_region32_rectangles(region, &count);
+    for (int index = 0; index < count; ++index) {
+        const auto &rect = rects[index];
+        const double left = std::max<double>(x, x + (rect.x1 - corner.sx) * scale_x);
+        const double top = std::max<double>(y, y + (rect.y1 - corner.sy) * scale_y);
+        const double right = std::min(x + double(width), x + (rect.x2 - corner.sx) * scale_x);
+        const double bottom = std::min(y + double(height), y + (rect.y2 - corner.sy) * scale_y);
+        if (left >= right || top >= bottom) {
+            continue;
+        }
+        if (find_lock_point(input, lock, {left, top, right, bottom}, window)) {
+            return lock;
+        }
+    }
+    return candidate;
+}
+
+static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
+                                   bool retry_restore = false) {
     struct wlr_seat *seat = input->seat;
     if (!input->constraints || !seat || wl_list_empty(&input->constraints->constraints)) {
         return window;
@@ -245,13 +407,21 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0) {
             candidate = nullptr;
         }
     }
+    if (candidate && candidate->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
+        (input->focus_cycle ||
+         (input->restore_fullscreen_lock && seat->pointer_state.button_count))) {
+        candidate = nullptr;
+    }
     if (candidate && candidate == input->constraint) {
         return window;
     }
     leave_constraint(input, true);
 
-    if ((!candidate || candidate->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) &&
-        (!candidate || candidate->surface == focus)) {
+    if (input->restore_fullscreen_lock && retry_restore) {
+        candidate = restore_pending_lock(input, focus, hover, candidate, window);
+    } else if (!input->focus_cycle && !input->restore_fullscreen_lock &&
+               (!candidate || candidate->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) &&
+               (!candidate || candidate->surface == focus)) {
         if (auto *centered = center_pending_lock(input, focus, hover, window)) {
             candidate = centered;
         }
@@ -262,6 +432,10 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0) {
         wl_signal_add(&candidate->events.destroy, &input->constraint_destroy);
         wlr_pointer_constraint_v1_send_activated(candidate);
         if (pointer_locked(input)) {
+            auto *state = static_cast<constraint_region_state *>(candidate->data);
+            state->last_lock =
+                seaside_cursor_point{seat->pointer_state.sx, seat->pointer_state.sy};
+            input->restore_fullscreen_lock = false;
             input->observer->pointer_locked(true);
         }
     }
@@ -532,6 +706,7 @@ static void set_keyboard_focus(TtyInputState *input, wlr_surface *surface) noexc
         return;
     }
     seaside_text_input_restore_keyboard(input->text_input);
+    input->restore_fullscreen_lock = false;
     wl_list_remove(&input->focus_destroy.link);
     wl_list_init(&input->focus_destroy.link);
     input->focus = surface;
@@ -655,7 +830,8 @@ static void handle_device_destroy(struct wl_listener *listener, void *data) noex
     remove_device(device);
 }
 
-static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec) {
+static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
+                                      bool retry_restore = false) {
     struct wlr_seat *seat = input->seat;
     if (!input->attached || !seat || input->snapshot.pointers == 0 ||
         !input->options.pointer_targets || input->consumed_button_count > 0) {
@@ -688,18 +864,35 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec) 
     } else {
         wlr_seat_pointer_notify_clear_focus(seat);
     }
-    return refresh_constraint(input, target.window_id);
+    return refresh_constraint(input, target.window_id, retry_restore);
 }
 
 static void refresh_pointer_focus(TtyInputState *input) noexcept {
     if (input->attached && input->seat) {
-        update_pointer_target(input, monotonic_msec());
+        update_pointer_target(input, monotonic_msec(), true);
         wlr_seat_pointer_notify_frame(input->seat);
     }
 }
 
 void TtyInput::refresh_pointer() noexcept {
     refresh_pointer_focus(state_.get());
+}
+
+void TtyInput::set_focus_cycle(bool active, bool committed) noexcept {
+    auto *input = state_.get();
+    input->focus_cycle = active;
+    auto *focus = input->focus;
+    auto *lock = committed && focus && input->constraints
+                     ? wlr_pointer_constraints_v1_constraint_for_surface(input->constraints, focus,
+                                                                         input->seat)
+                     : nullptr;
+    seaside_pointer_content content;
+    input->restore_fullscreen_lock = lock && lock->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
+                                     input->observer->pointer_content(focus, content) &&
+                                     content.toplevel && content.fullscreen;
+    if (input->restore_fullscreen_lock) {
+        refresh_pointer_focus(input);
+    }
 }
 
 static void handle_pointer_grab_begin(struct wl_listener *listener, void *data) noexcept {
@@ -941,7 +1134,7 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) noex
             }
             device->consumed_buttons[button] = false;
             --input->consumed_button_count;
-            update_pointer_target(input, event->time_msec);
+            update_pointer_target(input, event->time_msec, true);
         }
         return;
     }
@@ -993,7 +1186,7 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) noex
         input->pointer_grab_device = device;
     }
     if (!pressed && seat->pointer_state.button_count == 0) {
-        update_pointer_target(input, event->time_msec);
+        update_pointer_target(input, event->time_msec, true);
     }
 }
 
@@ -1040,7 +1233,7 @@ static void handle_pointer_frame(struct wl_listener *listener, void *data) noexc
             // The desktop can project a final resize before ending the drag.
             input->observer->pointer_button(0, button, false, input->modifiers);
             --input->consumed_button_count;
-            update_pointer_target(input, monotonic_msec());
+            update_pointer_target(input, monotonic_msec(), true);
         }
         wlr_seat_pointer_notify_frame(input->seat);
     }

@@ -102,6 +102,7 @@ class TtyInput final {
     void set_sensitivity(double sensitivity) noexcept;
     void set_inverse_scroll(bool inverse) noexcept;
     void set_auto_center_on_lock(bool enabled) noexcept;
+    void set_focus_cycle(bool active, bool committed = false) noexcept;
     void set_focus(wlr_surface *surface) noexcept;
     wlr_seat *seat() const noexcept;
     void refresh_pointer() noexcept;

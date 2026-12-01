@@ -726,9 +726,12 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         changed = focused != windows_.focused_window();
         break;
     case ActionKind::cycle_focus_mru:
-        cycle_modifiers_ = modifiers;
         if (!windows_.cycle_focus(modifiers != 0)) {
             return std::unexpected(Error::no_target);
+        }
+        cycle_modifiers_ = modifiers;
+        if (input_ && modifiers) {
+            input_->set_focus_cycle(true);
         }
         discard_drag();
         changed = true;
@@ -855,13 +858,16 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
 
 void Desktop::modifiers_changed(std::uint8_t modifiers) noexcept {
     if ((modifiers & cycle_modifiers_) != cycle_modifiers_) {
-        finish_focus_cycle();
+        finish_focus_cycle(true);
     }
 }
 
-void Desktop::finish_focus_cycle() noexcept try {
-    cycle_modifiers_ = 0;
+void Desktop::finish_focus_cycle(bool committed) noexcept try {
+    const bool was_held = std::exchange(cycle_modifiers_, 0) != 0;
     windows_.finish_focus_cycle();
+    if (input_ && was_held) {
+        input_->set_focus_cycle(false, committed);
+    }
 } catch (...) {
     failed_ = true;
 }

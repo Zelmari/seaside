@@ -755,6 +755,10 @@ test('part12-fullscreen-lock', part4_fixture, args: ['fullscreen-lock'],
   suite: ['integration', 'part12'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '12', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
 )
+test('part13-fullscreen-lock-cycle', part4_fixture, args: ['fullscreen-lock-cycle'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.4'},
+)
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},
 )
