@@ -260,11 +260,12 @@ test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeou
 
 capture_test = executable(
   'seaside-output-capture-test',
-  ['tests/integration/output_capture.cpp', 'tests/integration/capture_fence_fixture.cpp', capture_source_client, capture_copy_client, capture_copy_code,
+  ['tests/integration/output_capture.cpp', 'tests/integration/capture_fence_fixture.cpp',
+   'src/window_screenshot.cpp', capture_source_client, capture_copy_client, capture_copy_code,
    xdg_output_client, xdg_output_code, xdg_shell_client_header, xdg_shell_private_code,
    foreign_toplevel_client, legacy_capture_client, display_protocols['tearing-control-v1'], display_protocols['viewporter']],
   include_directories: include_directories('src'),
-  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, threads],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads],
   link_args: ['-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
               '-Wl,--wrap=wlr_linux_drm_syncobj_v1_state_add_release_point',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_create', '-Wl,--wrap=wlr_drm_syncobj_timeline_unref',
@@ -280,6 +281,10 @@ test('part3-output-capture', capture_test, suite: ['integration', 'part3'], time
 test('part7-selected-capture', capture_test, args: ['part7'], suite: ['integration', 'part7'],
   timeout: 25, env: {'SEASIDE_TEST_PART': '7', 'SEASIDE_REQUIREMENTS': '7.2,11,12.2b'},
 )
+if find_program('grim', required: false).found()
+  test('part13-window-png', capture_test, args: ['part13'], suite: ['integration', 'part13'],
+    timeout: 25)
+endif
 
 tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon, glib,
                     cpp.find_library('m')]

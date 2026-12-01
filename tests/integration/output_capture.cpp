@@ -4,6 +4,7 @@
 #include "scene_bridge.hpp"
 #include "tearing-control-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "window_screenshot.hpp"
 #include "wlr_compat.hpp"
 
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
@@ -13,18 +14,24 @@
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
+#include <atomic>
+#include <chrono>
 #include <errno.h>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <png.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <thread>
 #include <time.h>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 #include <wayland-client.h>
 #include <wayland-server-core.h>
 extern "C" {
@@ -1134,7 +1141,51 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
     return true;
 }
 
-static bool check_selected_window(CaptureFixture *fixture) noexcept {
+static bool check_window_png(CaptureFixture *fixture, const seaside_window_capture_info &info,
+                             uint32_t rgb) {
+    char staging[] = "/tmp/seaside-window-png-XXXXXX";
+    CHECK(mkdtemp(staging));
+    const std::filesystem::path directory(staging);
+    const ScopeExit remove{[&] noexcept {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }};
+    const auto path = directory / "wayland-test";
+    const auto output = directory / "window.png";
+    CHECK(wl_display_add_socket(fixture->server, path.c_str()) == 0);
+    std::atomic<bool> done = false;
+    bool saved = false;
+    std::jthread screenshot([&] {
+        auto result = seaside::save_window_screenshot(
+            path.string(), info.identifier, info.width, info.height, output.string(),
+            [] { return std::expected<void, std::string>{}; });
+        saved = result.has_value();
+        if (!saved)
+            fprintf(stderr, "%s\n", result.error().c_str());
+        done = true;
+    });
+    while (!done)
+        CHECK(pump_for(fixture, 10));
+    screenshot.join();
+    CHECK(saved);
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    const ScopeExit cleanup{[&] noexcept { png_image_free(&image); }};
+    CHECK(png_image_begin_read_from_file(&image, output.c_str()));
+    CHECK(image.width == static_cast<uint32_t>(info.width) &&
+          image.height == static_cast<uint32_t>(info.height));
+    image.format = PNG_FORMAT_RGB;
+    std::vector<uint8_t> pixels(PNG_IMAGE_SIZE(image));
+    CHECK(png_image_finish_read(&image, nullptr, pixels.data(), 0, nullptr));
+    for (size_t i = 0; i < pixels.size(); i += 3) {
+        const uint32_t color = static_cast<uint32_t>(pixels[i]) << 16 |
+                               static_cast<uint32_t>(pixels[i + 1]) << 8 | pixels[i + 2];
+        CHECK(color == rgb);
+    }
+    return true;
+}
+
+static bool check_selected_window(CaptureFixture *fixture, bool screenshot) noexcept {
     struct painted_window selected{}, occluding{};
     struct seaside_scene_bridge *scene = seaside_scene_create(fixture->server);
     window_placement placement{.scene = scene, .next_id = 0};
@@ -1208,6 +1259,12 @@ static bool check_selected_window(CaptureFixture *fixture) noexcept {
           strcmp(fixture->windows[0].identifier, fixture->windows[1].identifier) != 0);
     char identifier[sizeof(fixture->windows[0].identifier)];
     memcpy(identifier, fixture->windows[0].identifier, sizeof(identifier));
+    seaside_window_capture_info original{}, competing{}, geometry{};
+    CHECK(seaside_scene_get_window_capture_info(scene, 1, &original));
+    CHECK(seaside_scene_get_window_capture_info(scene, 2, &competing));
+    CHECK(strcmp(original.identifier, identifier) == 0 && original.width == 20 &&
+          original.height == 14 && original.surface.width == 20 && original.surface.height == 14 &&
+          original.frame_id != competing.frame_id);
     fixture->windows[0].done = false;
     xdg_toplevel_set_title(selected.toplevel, "two\nlines\x1b\xe2\x80\xa8 \xce\xbb");
     xdg_toplevel_set_app_id(selected.toplevel, "app\t\xe2\x80\xaeid");
@@ -1264,6 +1321,9 @@ static bool check_selected_window(CaptureFixture *fixture) noexcept {
     CHECK(paint_pattern(fixture, selected.surface, 30, 42, 0, true));
     CHECK(pump_until(fixture, &window.constrained) && pump_until(fixture, &painted.constrained));
     CHECK(window.width == 42 && window.height == 30 && painted.width == 42 && painted.height == 30);
+    CHECK(seaside_scene_get_window_capture_info(scene, 1, &geometry) && geometry.width == 42 &&
+          geometry.height == 30 && geometry.surface.width == 21 && geometry.surface.height == 15 &&
+          geometry.frame_id != original.frame_id);
     release_buffer(&window);
     release_buffer(&painted);
     CHECK(create_buffer(fixture, &window) && create_buffer(fixture, &painted));
@@ -1297,6 +1357,10 @@ static bool check_selected_window(CaptureFixture *fixture) noexcept {
     window.constrained = false;
     CHECK(paint(fixture, selected.surface, 20, 14, selected_rgb) &&
           pump_until(fixture, &window.constrained) && window.width == 20 && window.height == 14);
+    CHECK(seaside_scene_get_window_capture_info(scene, 1, &geometry) &&
+          geometry.frame_id != original.frame_id && geometry.width == original.width &&
+          geometry.height == original.height);
+    const auto restored_frame_id = geometry.frame_id;
     release_buffer(&window);
     CHECK(create_buffer(fixture, &window) && request_capture(&window) &&
           pump_until(fixture, &window.ready) && plain_frame(&window, selected_rgb));
@@ -1343,6 +1407,8 @@ static bool check_selected_window(CaptureFixture *fixture) noexcept {
     // Moving and then hiding the selected scene view must not change its source.
     place_window(scene, 1, 25, 9, true);
     place_window(scene, 1, 25, 9, false);
+    CHECK(seaside_scene_get_window_capture_info(scene, 1, &geometry) &&
+          geometry.frame_id == restored_frame_id);
     CHECK(request_capture(&window));
     CHECK(paint(fixture, occluding.surface, 20, 14, BACKGROUND_RGB));
     CHECK(pump_for(fixture, 45) && !window.ready);
@@ -1400,6 +1466,15 @@ static bool check_selected_window(CaptureFixture *fixture) noexcept {
 
     finish_session(&window);
     CHECK(sync_client(fixture));
+    if (screenshot) {
+        // Give the visible dialog the same title. ID 1 must still select
+        // the hidden parent, and its PNG contains only its own surface tree.
+        xdg_toplevel_set_title(selected.toplevel, "duplicate");
+        xdg_toplevel_set_title(occluding.toplevel, "duplicate");
+        xdg_toplevel_set_parent(occluding.toplevel, selected.toplevel);
+        CHECK(sync_client(fixture) && seaside_scene_get_window_capture_info(scene, 1, &geometry) &&
+              check_window_png(fixture, geometry, BACKGROUND_RGB));
+    }
     idle_callback = wl_surface_frame(selected.surface);
     CHECK(idle_callback);
     wl_callback_add_listener(idle_callback, &sync_listener, &idle_frame);
@@ -1412,15 +1487,26 @@ static bool check_selected_window(CaptureFixture *fixture) noexcept {
           create_buffer(fixture, &window));
     CHECK(request_capture(&window) && pump_until(fixture, &window.ready));
     CHECK(request_capture(&window));
-    close_painted_window(&selected);
+    CHECK(seaside_scene_get_window_capture_info(scene, 1, &geometry));
+    const auto last_frame_id = geometry.frame_id;
+    wl_surface_attach(selected.surface, nullptr, 0, 0);
+    wl_surface_commit(selected.surface);
     CHECK(pump_until(fixture, &window.stopped) && window.failed && fixture->windows[0].closed &&
           !fixture->windows[1].closed);
+    CHECK(!seaside_scene_get_window_capture_info(scene, 1, &geometry));
     stale_source = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
         fixture->window_manager, fixture->windows[0].handle);
     CHECK(stale_source);
     fixture->source = stale_source;
     CHECK(start_session(fixture, &stale, 0) && pump_until(fixture, &stale.stopped) &&
           !stale.constrained);
+    selected.configured = false;
+    wl_surface_commit(selected.surface);
+    CHECK(pump_until(fixture, &selected.configured) &&
+          paint(fixture, selected.surface, 27, 15, BACKGROUND_RGB) &&
+          pump_until(fixture, &fixture->windows[2].done));
+    CHECK(seaside_scene_get_window_capture_info(scene, 1, &geometry) &&
+          geometry.frame_id != last_frame_id && strcmp(identifier, geometry.identifier) != 0);
     return true;
 }
 
@@ -1436,7 +1522,7 @@ static bool check_display_destroy() noexcept {
     return !capture.copy_manager() && !capture.client_ready(getpid(), getuid());
 }
 
-static bool run_capture(bool part7) noexcept {
+static bool run_capture(bool part7, bool screenshot) noexcept {
     CHECK(check_display_destroy());
     CaptureFixture fixture{};
     std::optional<seaside::OutputCapture> capture;
@@ -1606,7 +1692,7 @@ static bool run_capture(bool part7) noexcept {
     finish_session(&resumed);
     CHECK(sync_client(&fixture) && fixture.output->attach_render_locks == 0);
     CHECK(!part7 || check_legacy_capture(&fixture));
-    CHECK(!part7 || check_selected_window(&fixture));
+    CHECK(!part7 || check_selected_window(&fixture, screenshot));
     puts("output capture PASS hidden=2 embedded=3 moved=yes reattached=yes layout=yes "
          "cursor-locks=0");
     if (part7) {
@@ -1618,5 +1704,7 @@ static bool run_capture(bool part7) noexcept {
 }
 
 int main(int argc, char **argv) {
-    return run_capture(argc == 2 && strcmp(argv[1], "part7") == 0) ? 0 : 1;
+    const bool screenshot = argc == 2 && strcmp(argv[1], "part13") == 0;
+    return run_capture(screenshot || (argc == 2 && strcmp(argv[1], "part7") == 0), screenshot) ? 0
+                                                                                               : 1;
 }
