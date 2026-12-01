@@ -243,8 +243,7 @@ bool Automation::in_use(WindowId family) const {
     const auto &windows = desktop_.windows();
     const auto &state = windows.state();
     const auto workspace = state.window(family)->home_workspace;
-    if (const auto output = windows.workspace_output(workspace);
-        output && state.output(*output)->shown == workspace) {
+    if (windows.workspace_visible(workspace)) {
         return true;
     }
     for (auto member : state.workspace(workspace)->windows) {
