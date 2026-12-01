@@ -48,7 +48,6 @@ struct TtyInputState {
     struct wl_list devices;
     struct wl_listener new_input;
     struct wl_listener backend_destroy;
-    bool attached;
     struct wlr_seat *seat;
     struct seaside_text_input *text_input;
     struct wlr_keyboard_group *group;
@@ -64,16 +63,17 @@ struct TtyInputState {
     struct wl_listener group_enter;
     struct wl_listener group_leave;
     bool consumed[KEY_CNT];
-    uint8_t modifiers;
     double sensitivity;
     bool inverse_scroll;
     bool auto_center_on_lock;
-    bool focus_cycle;
+    bool dispatching_button_press;
     struct tty_device *gesture_device;
     uint32_t gesture_button;
     bool gesture_released;
+    bool attached;
+    bool focus_cycle;
+    uint8_t modifiers;
     size_t consumed_button_count;
-    bool dispatching_button_press;
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *constraints;
     struct wlr_pointer_constraint_v1 *constraint;
