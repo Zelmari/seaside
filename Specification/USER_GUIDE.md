@@ -433,6 +433,8 @@ native Wayland instance. Session D-Bus activation, X11, layer-shell, and
 privileged clipboard control are unavailable to that client. Ordinary
 clipboard requests require a serial from the app’s seat. Apps with their own
 instance-reuse mechanism need their app-specific isolated-instance options.
+Launch `foot` directly for a fresh terminal. `footclient` requires an existing
+server and can try a shared socket, so Seaside rejects it for scoped launches.
 The command returns the first mapped `window_id`. If the app closes its
 connection or maps no window within eight seconds, the command returns
 `unsupported_launch`. Use trusted commands, which retain their usual access

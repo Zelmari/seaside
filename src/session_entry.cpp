@@ -1107,6 +1107,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (desktop_.windows().workspace_visible(workspace)) {
             return error("workspace_visible", "The requested workspace is already visible");
         }
+        const auto &argv = params.at("argv");
+        const auto executable = std::filesystem::path(argv.front().get_ref<const std::string &>());
+        if (executable.filename() == "footclient") {
+            return error("unsupported_launch",
+                         "footclient can reuse an existing server. Use standalone foot instead");
+        }
         auto runtime = std::filesystem::path(ipc_->path()).parent_path().string();
         auto connection =
             seaside::connect_workspace_client(server_.display(), workspace, std::move(runtime));
@@ -1116,8 +1122,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         const seaside::StorageFd child_end(connection->child_fd);
         std::unique_ptr<wl_client, decltype(&wl_client_destroy)> client(connection->client,
                                                                         wl_client_destroy);
-        auto pid =
-            commands_->launch_workspace(params.at("argv"), child_end.get(), connection->runtime);
+        auto pid = commands_->launch_workspace(argv, child_end.get(), connection->runtime);
         if (!pid) {
             return error("launch_failed", std::strerror(pid.error()));
         }
