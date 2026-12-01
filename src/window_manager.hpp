@@ -71,6 +71,7 @@ class WindowManager final {
     WindowView view(WindowId id) const;
     WindowFlags window_flags(WindowId id) const;
     bool is_descendant(WindowId id, WindowId ancestor) const;
+    WindowId transient_root(WindowId id) const;
 
     std::optional<WindowId> focused_window() const noexcept { return focused_window_; }
     bool click(WindowId id);
@@ -166,7 +167,6 @@ class WindowManager final {
     bool focus_on_output(std::string_view id, bool restore_workspace_focus = false);
     bool relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared = nullptr,
                          bool preserve_drag = false);
-    WindowId transient_root(WindowId id) const;
     void raise_subtree(WindowId id);
     void remember_focus(WindowId id, WorkspaceId workspace);
     void promote_seat_focus() noexcept;

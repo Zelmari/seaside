@@ -1,4 +1,6 @@
 #include "scene_bridge.hpp"
+
+#include "automation_seat_visibility.hpp"
 #include "layer_scene.hpp"
 #include "popup_grab.hpp"
 #include "scene_blur.hpp"
@@ -1989,6 +1991,10 @@ static void request_activation(struct wl_listener *listener, void *data) noexcep
     auto *scene = SceneListener::owner(listener);
     const struct wlr_xdg_activation_v1_request_activate_event *request =
         static_cast<const wlr_xdg_activation_v1_request_activate_event *>(data);
+    if (request->token->seat &&
+        seaside::AutomationSeatVisibility::private_global(request->token->seat->global)) {
+        return;
+    }
     struct wlr_surface *root = wlr_surface_get_root_surface(request->surface);
     struct scene_view *view =
         root ? toplevel_view(scene, wlr_xdg_toplevel_try_from_wlr_surface(root)) : nullptr;

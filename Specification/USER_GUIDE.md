@@ -374,6 +374,44 @@ when the capture geometry changes or the window remaps. If the window closes
 or the geometry changes during capture, the command reports failure and
 leaves the destination file alone.
 
+### Background input
+
+Open one persistent connection to the local JSONL socket at
+`$XDG_RUNTIME_DIR/seaside/$WAYLAND_DISPLAY.sock` to automate a hidden native
+Wayland window. The connection gets a private keyboard and pointer that only
+the selected app can bind. Select the window by ID and wait for its app to bind
+both devices. A client may only have one automation seat at a time.
+
+| IPC method | Parameters |
+|---|---|
+| `automation.open` | `window_id` |
+| `automation.status` | Empty object |
+| `automation.move` | `frame_id`, `x`, `y` |
+| `automation.click` | `frame_id`, `x`, `y`, `button` |
+| `automation.button` | `frame_id`, `x`, `y`, `button`, `pressed` |
+| `automation.scroll` | `frame_id`, `x`, `y`, `axis`, `steps` |
+| `automation.key` | `frame_id`, `keycode`, `pressed` |
+| `automation.cancel` | Empty object |
+
+Pass the frame geometry ID and convert PNG pixels to root-surface logical
+coordinates using the screenshot metadata above. Every input method accepts an
+optional `window_id` from the same dialog family. Capture the dialog itself
+when addressing it by ID. Mouse buttons and keycodes use Linux evdev numbers,
+such as `272` for the left mouse button and `30` for A. Scroll `axis` is
+`vertical` or `horizontal` and `steps` is a signed number of wheel steps.
+For example, send an atomic click using the frame ID returned by your capture.
+
+```json
+{"v":1,"id":3,"method":"automation.click","params":{"frame_id":27,"x":18.5,"y":42.5,"button":272}}
+```
+
+Input pauses when the family is visible or has physical focus. The seat
+releases held keys and buttons when paused, cancelled, disconnected, or
+when a target is lost. Poll `automation.status` through `awaiting_devices`
+to `ready`. A client that cannot bind both devices reports `unsupported_client`.
+XWayland targets also report `unsupported_client`. Capture again after a
+`stale_frame` error.
+
 Shells such as Quickshell and Conch can use `query.settings`,
 `action.settings_update`, and the `settings.changed` event over the same local
 socket. Send `setting` and `value` with each update, and include `revision`

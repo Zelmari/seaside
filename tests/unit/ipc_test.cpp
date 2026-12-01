@@ -410,6 +410,44 @@ TEST_F(IpcFixture, SettingsUpdatesValidateTypesAndWaitForTheCommitEvent) {
     EXPECT_EQ(receive(fd)["result"]["revision"], 8);
 }
 
+TEST_F(IpcFixture, AutomationRequestsAreValidatedAndScopedToTheirConnectionLifetime) {
+    std::vector<int> owners;
+    std::vector<int> closed;
+    struct ResetAutomation {
+        IpcServer &server;
+        ~ResetAutomation() { server.on_automation({}, {}); }
+    } reset{*server};
+    server->on_automation(
+        [&](int peer, std::string_view method, const IpcJson &params) -> IpcResult {
+            owners.push_back(peer);
+            return IpcJson{{"method", method}, {"params", params}};
+        },
+        [&](int peer) { closed.push_back(peer); });
+    const int first = connect_to();
+    const int second = connect_to();
+    ASSERT_GE(first, 0);
+    ASSERT_GE(second, 0);
+    send_all(first, request(1, "automation.open", {{"window_id", 17}}) +
+                        request(2, "automation.click",
+                                {{"frame_id", 8}, {"x", 2.5}, {"y", 3}, {"button", 272}}) +
+                        request(3, "automation.key", {{"keycode", 30}, {"pressed", true}}));
+    EXPECT_EQ(receive(first)["result"]["method"], "automation.open");
+    EXPECT_EQ(receive(first)["result"]["params"]["button"], 272);
+    EXPECT_EQ(receive(first)["error"]["code"], "invalid_args");
+    send_all(second, request(1, "automation.status"));
+    EXPECT_EQ(receive(second)["result"]["method"], "automation.status");
+    ASSERT_EQ(owners.size(), 3U);
+    EXPECT_EQ(owners[0], owners[1]);
+    EXPECT_NE(owners[0], owners[2]);
+    close(first);
+    clients.erase(first);
+    for (unsigned i = 0; i < 10 && closed.empty(); ++i) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 1), 0);
+    }
+    ASSERT_EQ(closed.size(), 1U);
+    EXPECT_EQ(closed[0], owners[0]);
+}
+
 TEST_F(IpcFixture, DeferredPipelineStaysBoundedWithoutDisconnectingOrStarvingOtherPeers) {
     std::vector<IpcServer::Completion> pending;
     auto deferred = make_server("wayland-12",

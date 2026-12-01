@@ -537,6 +537,12 @@ ipc_foundation = static_library(
   dependencies: [nlohmann_json, wayland_server],
   link_with: config_foundation, install: false,
 )
+automation_foundation = static_library(
+  'seaside-automation-foundation', 'src/automation.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, xkbcommon, nlohmann_json],
+  install: false,
+)
 seasidectl = executable(
   'seasidectl', ['src/seasidectl.cpp', 'src/window_screenshot.cpp', build_info],
   include_directories: include_directories('src'),
@@ -610,7 +616,8 @@ seaside = executable(
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm, systemd, pipewire, xkbcommon, xau, threads, nlohmann_json, gio_unix],
   link_with: [core, tty_foundation, config_foundation, capture_foundation, session_foundation,
-              desktop_foundation, ipc_foundation, idle_foundation, trace_foundation],
+              desktop_foundation, ipc_foundation, idle_foundation, trace_foundation,
+              automation_foundation],
   link_depends: bridge_binary,
   install: true,
 )
@@ -728,15 +735,19 @@ part4_fixture = executable(
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
-  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, xkbcommon, threads, gtest],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, xkbcommon, threads, gtest, nlohmann_json],
   link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
-  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation], install: false,
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
+              automation_foundation, ipc_foundation], install: false,
 )
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
 )
 test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
   suite: ['integration', 'part13'], timeout: 20,
+)
+test('part13-background-automation', part4_fixture, args: ['background-automation'],
+  suite: ['integration', 'part13'], timeout: 30, env: {'SEASIDE_TEST_PART': '13'},
 )
 test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
   suite: ['integration', 'part4'], timeout: 20,

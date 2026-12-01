@@ -1,3 +1,4 @@
+#include "automation.hpp"
 #include "build_info.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
@@ -457,6 +458,21 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             std::fprintf(stderr, "seaside: could not reserve an X11 display: %s\n",
                          std::strerror(satellite.error()));
         }
+        automation_.emplace(server_.display(), desktop_, scene_,
+                            [this](pid_t pid) { return satellite_ && satellite_->is_peer(pid); });
+        ipc_->on_automation(
+            [this](int owner, std::string_view method, const IpcJson &params) -> IpcResult {
+                if (!ready_ || stopping_ || ipc_exiting_ || !automation_) {
+                    return std::unexpected(
+                        IpcError{"not_ready", "The session is not accepting automation actions"});
+                }
+                return automation_->request(owner, method, params);
+            },
+            [this](int owner) {
+                if (automation_) {
+                    automation_->disconnect(owner);
+                }
+            });
         commands_.emplace(socket_, ipc_->path(), satellite_.get());
         const auto &browser = config_->transaction().active().applications.default_browser;
         browser_store_ = store;
@@ -466,6 +482,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 2}); queue)
             browser_queue_ = std::move(*queue);
         desktop_.on_projection([this] {
+            if (automation_) {
+                automation_->projection_changed();
+            }
             idle_->visibility_changed();
             publish();
         });
@@ -489,6 +508,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     Outcome shut_down() noexcept {
         stopping_ = true;
+        automation_.reset();
         timer_.reset();
         browser_queue_.reset();
         scene_.set_frame_observer(nullptr, nullptr);
@@ -1541,6 +1561,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::unique_ptr<seaside::Satellite> satellite_;
     std::optional<Commands> commands_;
     seaside::Desktop desktop_;
+    std::optional<seaside::Automation> automation_;
     seaside::OutputConfig outputs_;
     seaside::SessionControl control_;
     std::unique_ptr<LiveConfig> config_;

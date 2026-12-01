@@ -1,5 +1,7 @@
 #include "output_capture.hpp"
 
+#include "automation_seat_visibility.hpp"
+
 #include "legacy_capture.hpp"
 #include "wlr_compat.hpp"
 #include "workspace_launch.hpp"
@@ -548,6 +550,9 @@ static void on_display_destroy(struct wl_listener *listener, void *data) noexcep
 static bool session_global_visible(const struct wl_client *client, const struct wl_global *global,
                                    void *data) noexcept {
     (void)data;
+    if (const auto visible = AutomationSeatVisibility::visible(client, global)) {
+        return *visible;
+    }
     const char *interface = wl_global_get_interface(global)->name;
     if (workspace_client(client)) {
         constexpr std::string_view ordinary_app_globals[]{

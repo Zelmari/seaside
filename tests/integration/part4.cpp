@@ -1,3 +1,4 @@
+#include "automation.hpp"
 #include "desktop.hpp"
 #include "live_config.hpp"
 #include "output_capture.hpp"
@@ -194,6 +195,12 @@ struct Client {
     wl_surface *keyboard_surface = nullptr;
     wl_surface *pointer_surface = nullptr;
     unsigned keys = 0;
+    unsigned key_releases = 0;
+    unsigned button_releases = 0;
+    unsigned axis_events = 0;
+    std::uint32_t depressed_modifiers = 0;
+    unsigned seat_globals = 0;
+    unsigned seat_index = 1;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
     wl_surface *surface = nullptr;
@@ -299,10 +306,14 @@ void keyboard_key(void *data, wl_keyboard *, std::uint32_t, std::uint32_t, std::
                   std::uint32_t state) {
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
         ++static_cast<Client *>(data)->keys;
+    } else {
+        ++static_cast<Client *>(data)->key_releases;
     }
 }
-void keyboard_modifiers(void *, wl_keyboard *, std::uint32_t, std::uint32_t, std::uint32_t,
-                        std::uint32_t, std::uint32_t) {}
+void keyboard_modifiers(void *data, wl_keyboard *, std::uint32_t, std::uint32_t depressed,
+                        std::uint32_t, std::uint32_t, std::uint32_t) {
+    static_cast<Client *>(data)->depressed_modifiers = depressed;
+}
 void keyboard_repeat(void *, wl_keyboard *, std::int32_t, std::int32_t) {}
 const wl_keyboard_listener keyboard_listener{.keymap = keyboard_keymap,
                                              .enter = keyboard_enter,
@@ -325,9 +336,13 @@ void pointer_button(void *data, wl_pointer *, std::uint32_t serial, std::uint32_
                     std::uint32_t state) {
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         static_cast<Client *>(data)->button_serial = serial;
+    } else {
+        ++static_cast<Client *>(data)->button_releases;
     }
 }
-void pointer_axis(void *, wl_pointer *, std::uint32_t, std::uint32_t, wl_fixed_t) {}
+void pointer_axis(void *data, wl_pointer *, std::uint32_t, std::uint32_t, wl_fixed_t) {
+    ++static_cast<Client *>(data)->axis_events;
+}
 void pointer_frame(void *, wl_pointer *) {}
 void pointer_source(void *, wl_pointer *, std::uint32_t) {}
 void pointer_stop(void *, wl_pointer *, std::uint32_t, std::uint32_t) {}
@@ -403,9 +418,11 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
         client.data_devices = static_cast<wl_data_device_manager *>(
             wl_registry_bind(registry, name, &wl_data_device_manager_interface, 3));
     } else if (std::strcmp(interface, wl_seat_interface.name) == 0 && version >= 5) {
-        client.seat =
-            static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, 5));
-        wl_seat_add_listener(client.seat, &seat_listener, &client);
+        if (++client.seat_globals == client.seat_index) {
+            client.seat =
+                static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, 5));
+            wl_seat_add_listener(client.seat, &seat_listener, &client);
+        }
     } else if (std::strcmp(interface, zwp_pointer_constraints_v1_interface.name) == 0) {
         client.constraints = static_cast<zwp_pointer_constraints_v1 *>(
             wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1));
@@ -3026,6 +3043,150 @@ bool run_window_stacking(const Fixture &fixture) {
     return true;
 }
 
+bool run_background_automation(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right);
+    auto *left_output = part3_output_handle(left.get());
+    auto *right_output = part3_output_handle(right.get());
+    REQUIRE(desktop.add_output(left_output, "left", output_bounds));
+    REQUIRE(desktop.add_output(right_output, "right", {160, 0, 160, 90}));
+    const auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                   capture->copy_manager()));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+
+    Connection connection(fixture.display);
+    Client background, foreground, automated, dialog;
+    automated.seat_index = 2;
+    seat.click(165, 30);
+    REQUIRE(connection.connect(background) && connection.open(background));
+    REQUIRE(connection.attach(background, 52, 36, true, green));
+    const auto background_id = desktop.keyboard_window().value_or(0);
+    REQUIRE(background_id && connection.connect_sibling(automated, background));
+    seat.click(5, 30);
+    REQUIRE(connection.connect(foreground) && connection.open(foreground));
+    REQUIRE(connection.attach(foreground, 56, 44, true, red));
+    const auto foreground_id = desktop.keyboard_window();
+    REQUIRE(foreground_id && foreground_id != background_id);
+    const auto foreground_geometry = desktop.windows().view(*foreground_id).geometry;
+
+    seaside::Automation automation(fixture.display, desktop, scene);
+    desktop.on_projection([&] { automation.projection_changed(); });
+    struct ResetProjection {
+        seaside::Desktop &desktop;
+        ~ResetProjection() { desktop.on_projection({}); }
+    } reset{desktop};
+    using seaside::IpcJson;
+    const auto request = [&](std::string_view method, const IpcJson &params = IpcJson::object()) {
+        return automation.request(42, method, params);
+    };
+    const auto status = [&](std::string_view expected) {
+        const auto result = request("automation.status");
+        return result && result->at("state") == expected;
+    };
+    const auto failed = [](const seaside::IpcResult &result, std::string_view code) {
+        return !result && result.error().code == code;
+    };
+    const IpcJson open{{"window_id", background_id}};
+    REQUIRE(failed(request("automation.open", open), "paused"));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 7)));
+    seat.click(foreground_geometry.x + 5, foreground_geometry.y + 5);
+    REQUIRE(desktop.keyboard_window() == foreground_id);
+    REQUIRE(request("automation.open", open) && status("awaiting_devices"));
+    REQUIRE(connection.wait(automated, [&] { return status("ready"); }));
+    REQUIRE(automated.seat_globals == 2);
+    REQUIRE(connection.roundtrip(foreground) && foreground.seat_globals == 1);
+    REQUIRE(failed(automation.request(43, "automation.open", open), "already_open"));
+
+    const auto frame = scene.window_capture_frame_id(background_id);
+    REQUIRE(frame);
+    const IpcJson click{{"frame_id", *frame}, {"x", 4}, {"y", 6}, {"button", BTN_LEFT}};
+    REQUIRE(request("automation.click", click));
+    REQUIRE(connection.roundtrip(automated) && automated.button_serial &&
+            automated.button_releases == 1 && automated.pointer_surface == background.surface);
+    const auto private_button = automated.button_serial;
+    REQUIRE(connection.attach(background, 58, 40, true, blue));
+    const auto resized_frame = scene.window_capture_frame_id(background_id);
+    REQUIRE(resized_frame && resized_frame != frame);
+    REQUIRE(failed(request("automation.click", click), "stale_frame"));
+    REQUIRE(connection.roundtrip(automated) && automated.button_serial == private_button);
+
+    IpcJson pointer = click;
+    pointer["frame_id"] = *resized_frame;
+    pointer["pressed"] = true;
+    REQUIRE(request("automation.button", pointer));
+    const IpcJson scroll{
+        {"frame_id", *resized_frame}, {"x", 7}, {"y", 8}, {"axis", "vertical"}, {"steps", -1}};
+    REQUIRE(request("automation.scroll", scroll));
+    const IpcJson shift{
+        {"frame_id", *resized_frame}, {"keycode", KEY_LEFTSHIFT}, {"pressed", true}};
+    REQUIRE(request("automation.key", shift));
+    REQUIRE(connection.roundtrip(automated) && automated.axis_events &&
+            automated.depressed_modifiers != 0);
+
+    seat.key(KEY_A);
+    REQUIRE(connection.roundtrip(foreground) && foreground.keys == 1 &&
+            foreground.depressed_modifiers == 0 && desktop.keyboard_window() == foreground_id);
+    REQUIRE(automated.keys == 1 && automated.keyboard_surface == background.surface);
+    REQUIRE(seat.x == foreground_geometry.x + 5 && seat.y == foreground_geometry.y + 5);
+
+    // Showing the target on the other output pauses routing immediately,
+    // releases both devices, and leaves it ready to resume when hidden again.
+    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
+    REQUIRE(status("paused") && failed(request("automation.key", shift), "paused"));
+    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 1 &&
+            automated.button_releases == 2 && automated.depressed_modifiers == 0 &&
+            !automated.keyboard_surface && !automated.pointer_surface);
+    REQUIRE(desktop.action(action(ActionKind::workspace, 7)));
+    seat.click(foreground_geometry.x + 5, foreground_geometry.y + 5);
+    REQUIRE(status("ready"));
+
+    REQUIRE(connection.connect_sibling(dialog, background) && connection.open(dialog));
+    xdg_toplevel_set_parent(dialog.toplevel, background.toplevel);
+    REQUIRE(connection.attach(dialog, 21, 16, true, green));
+    WindowId dialog_id = 0;
+    for (const auto &[id, entry] : desktop.windows().state().windows()) {
+        if (desktop.windows().is_descendant(id, background_id)) {
+            dialog_id = id;
+        }
+    }
+    REQUIRE(dialog_id && desktop.keyboard_window() == foreground_id);
+    const auto dialog_frame = scene.window_capture_frame_id(dialog_id);
+    REQUIRE(dialog_frame && dialog_frame != frame);
+    auto dialog_click = click;
+    dialog_click["window_id"] = dialog_id;
+    REQUIRE(failed(request("automation.click", dialog_click), "stale_frame"));
+    dialog_click["frame_id"] = *dialog_frame;
+    REQUIRE(request("automation.click", dialog_click));
+    REQUIRE(connection.roundtrip(automated) && automated.pointer_surface == dialog.surface &&
+            automated.keyboard_surface == dialog.surface);
+    dialog_click["window_id"] = *foreground_id;
+    REQUIRE(failed(request("automation.click", dialog_click), "invalid_target"));
+
+    // Cancellation and a lost target each remove the private seat while the
+    // regular client still receives actual keyboard input.
+    REQUIRE(request("automation.key", shift));
+    automation.disconnect(42);
+    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 2);
+    REQUIRE(failed(request("automation.status"), "not_found"));
+    REQUIRE(request("automation.open", open));
+    background.destroy_window();
+    REQUIRE(connection.roundtrip(automated) && status("target_lost"));
+    REQUIRE(failed(request("automation.click", click), "target_lost"));
+    REQUIRE(request("automation.cancel"));
+    seat.key(KEY_B);
+    REQUIRE(connection.roundtrip(foreground) && foreground.keys == 2 &&
+            desktop.keyboard_window() == foreground_id);
+    desktop.remove_output(right_output);
+    desktop.remove_output(left_output);
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
 bool run_fullscreen_lock(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto primary = fixture.output();
@@ -3711,6 +3872,10 @@ int main(int argc, char **argv) {
                    : EXIT_FAILURE;
     }
     const std::string_view scenario = argv[1];
+    if (argc == 2 && scenario == "background-automation") {
+        config.window.tiling = false;
+        return run_fixture(config, run_background_automation) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (argc == 3 && scenario == "wayland-input") {
         config.window.tiling = false;
         return run_fixture(

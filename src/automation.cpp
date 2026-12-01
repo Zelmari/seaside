@@ -1,0 +1,384 @@
+#include "automation.hpp"
+
+#include "automation_seat_visibility.hpp"
+#include "desktop.hpp"
+#include "scene.hpp"
+#include "wlr_compat.hpp"
+
+#include <algorithm>
+#include <bitset>
+#include <chrono>
+#include <linux/input-event-codes.h>
+#include <span>
+
+extern "C" {
+#include <wlr/interfaces/wlr_keyboard.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_xdg_shell.h>
+}
+
+namespace seaside {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr auto device_timeout = std::chrono::seconds(2);
+constexpr wlr_keyboard_impl keyboard_impl{.name = "Seaside automation", .led_update = nullptr};
+
+enum class Availability { ready, awaiting_devices, paused, target_lost, unsupported_client };
+
+const char *state_name(Availability state) {
+    switch (state) {
+    case Availability::ready:
+        return "ready";
+    case Availability::awaiting_devices:
+        return "awaiting_devices";
+    case Availability::paused:
+        return "paused";
+    case Availability::target_lost:
+        return "target_lost";
+    case Availability::unsupported_client:
+        return "unsupported_client";
+    }
+    return "internal_error";
+}
+
+std::unexpected<IpcError> error(std::string code, std::string reason) {
+    return std::unexpected(IpcError{std::move(code), std::move(reason)});
+}
+
+std::uint32_t timestamp() noexcept {
+    return static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+            .count());
+}
+
+bool same_tree(wlr_surface *root, wlr_surface *surface) noexcept {
+    while (surface) {
+        surface = wlr_surface_get_root_surface(surface);
+        if (surface == root) {
+            return true;
+        }
+        auto *popup = wlr_xdg_popup_try_from_wlr_surface(surface);
+        surface = popup ? popup->parent : nullptr;
+    }
+    return false;
+}
+
+} // namespace
+
+struct Automation::Connection {
+    Connection(wl_client *peer, WindowId window, WindowId root)
+        : visibility(std::in_place, peer), client(peer), id(window), family(root) {}
+
+    ~Connection() { retire(); }
+
+    bool initialize(wl_display *display) noexcept {
+        std::unique_ptr<xkb_context, decltype(&xkb_context_unref)> context(
+            xkb_context_new(XKB_CONTEXT_NO_FLAGS), xkb_context_unref);
+        std::unique_ptr<xkb_keymap, decltype(&xkb_keymap_unref)> keymap(
+            context ? xkb_keymap_new_from_names(context.get(), nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS)
+                    : nullptr,
+            xkb_keymap_unref);
+        if (!keymap || !(seat = wlr_seat_create(display, "seaside-automation"))) {
+            return false;
+        }
+        visibility->set_global(seat->global);
+        wlr_keyboard_init(&keyboard, &keyboard_impl, "Seaside automation");
+        if (!wlr_keyboard_set_keymap(&keyboard, keymap.get())) {
+            return false;
+        }
+        wlr_keyboard_set_repeat_info(&keyboard, 0, 0);
+        wlr_seat_set_keyboard(seat, &keyboard);
+        wlr_seat_set_capabilities(seat, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+        return true;
+    }
+
+    bool devices_bound() const noexcept {
+        const auto *bound = wlr_seat_client_for_wl_client(seat, client);
+        return bound && !wl_list_empty(&bound->pointers) && !wl_list_empty(&bound->keyboards);
+    }
+
+    void key(std::uint32_t code, bool pressed) noexcept {
+        wlr_keyboard_key_event event{.time_msec = timestamp(),
+                                     .keycode = code,
+                                     .update_state = true,
+                                     .state = pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
+                                                      : WL_KEYBOARD_KEY_STATE_RELEASED};
+        wlr_keyboard_notify_key(&keyboard, &event);
+        wlr_seat_keyboard_notify_key(seat, event.time_msec, code, event.state);
+        wlr_seat_keyboard_notify_modifiers(seat, &keyboard.modifiers);
+    }
+
+    void button(std::uint32_t code, bool pressed) noexcept {
+        wlr_seat_pointer_notify_button(seat, timestamp(), code,
+                                       pressed ? WL_POINTER_BUTTON_STATE_PRESSED
+                                               : WL_POINTER_BUTTON_STATE_RELEASED);
+        buttons.set(code - BTN_MOUSE, pressed);
+        wlr_seat_pointer_notify_frame(seat);
+    }
+
+    void release() noexcept {
+        if (!seat) {
+            return;
+        }
+        for (auto code = BTN_MOUSE; code <= BTN_TASK; ++code) {
+            if (buttons.test(code - BTN_MOUSE)) {
+                button(code, false);
+            }
+        }
+        while (keyboard.num_keycodes) {
+            key(keyboard.keycodes[0], false);
+        }
+        if (wlr_seat_pointer_has_grab(seat)) {
+            wlr_seat_pointer_end_grab(seat);
+        }
+        if (wlr_seat_keyboard_has_grab(seat)) {
+            wlr_seat_keyboard_end_grab(seat);
+        }
+        wlr_seat_pointer_notify_clear_focus(seat);
+        wlr_seat_keyboard_notify_clear_focus(seat);
+        pointer_window.reset();
+        keyboard_window.reset();
+    }
+
+    void retire() noexcept {
+        if (seat) {
+            release();
+            wlr_seat_destroy(seat);
+            wlr_keyboard_finish(&keyboard);
+            seat = nullptr;
+        }
+        visibility.reset();
+    }
+
+    IpcResult send_key(WindowId window, wlr_surface *root, std::uint32_t code, bool pressed) {
+        if (!xkb_keymap_key_get_name(keyboard.keymap, code + 8)) {
+            return error("invalid_args", "The automation keyboard has no such key");
+        }
+        const auto keys = std::span(keyboard.keycodes, keyboard.num_keycodes);
+        const bool held = std::ranges::find(keys, code) != keys.end();
+        if (held == pressed || (pressed && keys.size() == WLR_KEYBOARD_KEYS_CAP)) {
+            return error("invalid_state", "Keyboard press and release must alternate");
+        }
+        if (!same_tree(root, seat->keyboard_state.focused_surface)) {
+            if (keyboard.num_keycodes || wlr_seat_keyboard_has_grab(seat)) {
+                return error("input_held", "Release held keys before changing the keyboard target");
+            }
+            wlr_seat_keyboard_notify_enter(seat, root, keyboard.keycodes, keyboard.num_keycodes,
+                                           &keyboard.modifiers);
+        }
+        keyboard_window = window;
+        key(code, pressed);
+        return IpcJson{{"sent", true}};
+    }
+
+    IpcResult send_pointer(std::string_view method, WindowId window, wlr_surface *root,
+                           const IpcJson &params) {
+        auto *toplevel = wlr_xdg_toplevel_try_from_wlr_surface(root);
+        double sx = 0, sy = 0;
+        auto *surface = wlr_xdg_surface_surface_at(toplevel->base, params.at("x").get<double>(),
+                                                   params.at("y").get<double>(), &sx, &sy);
+        if (!surface || !same_tree(root, surface)) {
+            return error("outside_target",
+                         "The point does not hit an input surface of this window");
+        }
+        if (buttons.any() && seat->pointer_state.focused_surface != surface) {
+            return error("input_held", "Release held buttons before changing the pointer target");
+        }
+        const auto code = params.value("button", std::uint32_t{0});
+        const bool pressed = params.value("pressed", true);
+        if ((method == "automation.click" && buttons.any()) ||
+            (method == "automation.button" && buttons.test(code - BTN_MOUSE) == pressed)) {
+            return error("invalid_state", "Pointer presses and releases must alternate");
+        }
+        // Focus the private keyboard before clicking so a client can take an
+        // XDG popup grab without needing any physical keyboard focus.
+        if (code && !keyboard.num_keycodes && !wlr_seat_keyboard_has_grab(seat)) {
+            wlr_seat_keyboard_notify_enter(seat, root, keyboard.keycodes, keyboard.num_keycodes,
+                                           &keyboard.modifiers);
+            keyboard_window = window;
+        }
+        wlr_seat_pointer_notify_enter(seat, surface, sx, sy);
+        wlr_seat_pointer_notify_motion(seat, timestamp(), sx, sy);
+        pointer_window = window;
+        if (method == "automation.scroll") {
+            const auto axis = params.at("axis") == "vertical" ? WL_POINTER_AXIS_VERTICAL_SCROLL
+                                                              : WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+            const int steps = params.at("steps").get<int>();
+            wlr_seat_pointer_notify_axis(seat, timestamp(), axis, steps * 15.0, steps * 120,
+                                         WL_POINTER_AXIS_SOURCE_WHEEL,
+                                         WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+        }
+        if (code) {
+            button(code, pressed);
+            if (method == "automation.click") {
+                button(code, false);
+            }
+        } else {
+            wlr_seat_pointer_notify_frame(seat);
+        }
+        return IpcJson{{"sent", true}};
+    }
+
+    std::optional<AutomationSeatVisibility> visibility;
+    wl_client *client;
+    WindowId id;
+    WindowId family;
+    Clock::time_point deadline = Clock::now() + device_timeout;
+    Availability state = Availability::awaiting_devices;
+    bool was_ready = false;
+    wlr_seat *seat = nullptr;
+    wlr_keyboard keyboard{};
+    std::bitset<BTN_TASK - BTN_MOUSE + 1> buttons;
+    std::optional<WindowId> keyboard_window;
+    std::optional<WindowId> pointer_window;
+};
+
+Automation::Automation(wl_display *display, Desktop &desktop, Scene &scene, IsXwayland is_xwayland)
+    : display_(display), desktop_(desktop), scene_(scene), is_xwayland_(std::move(is_xwayland)) {}
+
+Automation::~Automation() noexcept = default;
+
+bool Automation::in_use(WindowId family) const {
+    const auto &windows = desktop_.windows();
+    const auto &state = windows.state();
+    const auto workspace = state.window(family)->home_workspace;
+    if (const auto output = windows.workspace_output(workspace);
+        output && state.output(*output)->shown == workspace) {
+        return true;
+    }
+    for (auto member : state.workspace(workspace)->windows) {
+        if ((member == family || windows.is_descendant(member, family)) &&
+            (windows.view(member).visible || desktop_.keyboard_window() == member ||
+             windows.focused_window() == member)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+wlr_surface *Automation::target(const Connection &connection, WindowId id) const noexcept {
+    const auto &windows = desktop_.windows();
+    const auto *state = windows.state().window(id);
+    if (!state || !state->mapped || windows.transient_root(id) != connection.family) {
+        return nullptr;
+    }
+    auto *surface = scene_.window_surface(id);
+    return surface && wl_resource_get_client(surface->resource) == connection.client ? surface
+                                                                                     : nullptr;
+}
+
+void Automation::recheck(Connection &connection) const noexcept {
+    if (!connection.seat) {
+        return;
+    }
+    if (!target(connection, connection.id)) {
+        connection.state = Availability::target_lost;
+        connection.retire();
+        return;
+    }
+    if (in_use(connection.family)) {
+        connection.state = Availability::paused;
+        connection.release();
+        return;
+    }
+    if (!connection.devices_bound()) {
+        if (connection.was_ready || Clock::now() >= connection.deadline) {
+            connection.state = Availability::unsupported_client;
+            connection.retire();
+        } else {
+            connection.state = Availability::awaiting_devices;
+        }
+        return;
+    }
+    if ((connection.pointer_window && (!target(connection, *connection.pointer_window) ||
+                                       !connection.seat->pointer_state.focused_surface)) ||
+        (connection.keyboard_window && (!target(connection, *connection.keyboard_window) ||
+                                        !connection.seat->keyboard_state.focused_surface))) {
+        connection.release();
+    }
+    connection.was_ready = true;
+    connection.state = Availability::ready;
+}
+
+IpcResult Automation::open(int owner, WindowId id) {
+    if (connections_.contains(owner)) {
+        return error("already_open", "Cancel the existing automation connection first");
+    }
+    const auto *entry = desktop_.windows().state().window(id);
+    auto *surface = scene_.window_surface(id);
+    if (!entry || !entry->mapped || !surface) {
+        return error("not_found", "No mapped window has that ID");
+    }
+    auto *client = wl_resource_get_client(surface->resource);
+    pid_t pid = 0;
+    wl_client_get_credentials(client, &pid, nullptr, nullptr);
+    if (!wlr_xdg_toplevel_try_from_wlr_surface(surface) || (is_xwayland_ && is_xwayland_(pid))) {
+        return error("unsupported_client", "Automation requires a native Wayland toplevel");
+    }
+    const auto family = desktop_.windows().transient_root(id);
+    if (in_use(family)) {
+        return error("paused",
+                     "Automation requires a hidden workspace and an unused window family");
+    }
+    for (const auto &[peer, connection] : connections_) {
+        if (connection->seat && connection->client == client) {
+            return error("already_open", "This Wayland connection already has an automation seat");
+        }
+    }
+    auto connection = std::make_unique<Connection>(client, id, family);
+    if (!connection->initialize(display_)) {
+        return error("internal_error", "Could not create the private automation seat");
+    }
+    connections_.emplace(owner, std::move(connection));
+    return IpcJson{{"state", "awaiting_devices"}, {"window_id", id}};
+}
+
+IpcResult Automation::request(int owner, std::string_view method, const IpcJson &params) {
+    if (method == "automation.open") {
+        return open(owner, params.at("window_id").get<WindowId>());
+    }
+    const auto found = connections_.find(owner);
+    if (found == connections_.end()) {
+        return error("not_found", "Open an automation connection first");
+    }
+    if (method == "automation.cancel") {
+        connections_.erase(found);
+        return IpcJson{{"cancelled", true}};
+    }
+    auto &connection = *found->second;
+    recheck(connection);
+    if (method == "automation.status") {
+        return IpcJson{{"state", state_name(connection.state)}, {"window_id", connection.id}};
+    }
+    if (connection.state != Availability::ready) {
+        return error(state_name(connection.state), "The automation seat is not ready for input");
+    }
+    const auto id = params.value("window_id", connection.id);
+    auto *surface = target(connection, id);
+    if (!surface) {
+        return error("invalid_target", "The window must be mapped in the selected dialog family");
+    }
+    const auto frame = scene_.window_capture_frame_id(id);
+    if (!frame || *frame != params.at("frame_id").get<std::uint64_t>()) {
+        return error("stale_frame",
+                     "Capture a fresh frame of the target window before sending input");
+    }
+    if (method == "automation.key") {
+        return connection.send_key(id, surface, params.at("keycode").get<std::uint32_t>(),
+                                   params.at("pressed").get<bool>());
+    }
+    return connection.send_pointer(method, id, surface, params);
+}
+
+void Automation::disconnect(int owner) noexcept {
+    connections_.erase(owner);
+}
+
+void Automation::projection_changed() noexcept {
+    for (const auto &[owner, connection] : connections_) {
+        recheck(*connection);
+    }
+}
+
+} // namespace seaside
