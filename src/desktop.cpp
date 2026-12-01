@@ -759,6 +759,9 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         changed = windows_.toggle_scratchpad();
         break;
     case ActionKind::night_light:
+    case ActionKind::media_play_pause:
+    case ActionKind::media_previous:
+    case ActionKind::media_next:
     case ActionKind::exit:
     case ActionKind::exec:
         return std::unexpected(Error::invalid_state);

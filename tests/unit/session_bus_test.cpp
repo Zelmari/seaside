@@ -1,3 +1,4 @@
+#include "media_playback.hpp"
 #include "session_bus.hpp"
 #include "session_preferences.hpp"
 #include "session_systemd.hpp"
@@ -165,6 +166,130 @@ class SessionBusTest : public testing::Test {
         held.clear();
     }
 };
+
+struct FakeMediaPlayer {
+    static constexpr auto path = "/org/mpris/MediaPlayer2";
+    static constexpr auto interface = "org.mpris.MediaPlayer2.Player";
+
+    std::unique_ptr<SessionBus> bus;
+    sd_bus_slot *slot = nullptr;
+    const char *status = "Paused";
+    bool can_control = true;
+    bool can_next = true;
+    bool can_previous = true;
+    bool named = false;
+    std::vector<std::string> calls;
+
+    ~FakeMediaPlayer() { sd_bus_slot_unref(slot); }
+
+    static int get_property(sd_bus *, const char *, const char *, const char *name,
+                            sd_bus_message *reply, void *data, sd_bus_error *) {
+        const auto &player = *static_cast<FakeMediaPlayer *>(data);
+        const std::string_view property(name);
+        if (property == "PlaybackStatus")
+            return sd_bus_message_append(reply, "s", player.status);
+        const bool supported = property == "CanGoNext"       ? player.can_next
+                               : property == "CanGoPrevious" ? player.can_previous
+                                                             : player.can_control;
+        return sd_bus_message_append(reply, "b", static_cast<int>(supported));
+    }
+
+    static int call(sd_bus_message *message, void *data, sd_bus_error *) {
+        static_cast<FakeMediaPlayer *>(data)->calls.emplace_back(
+            sd_bus_message_get_member(message));
+        return sd_bus_reply_method_return(message, "");
+    }
+
+    bool start(wl_event_loop *loop, std::string_view address, const char *name) {
+        static const sd_bus_vtable vtable[]{
+            SD_BUS_VTABLE_START(0),
+            SD_BUS_PROPERTY("PlaybackStatus", "s", get_property, 0,
+                            SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+            SD_BUS_PROPERTY("CanControl", "b", get_property, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+            SD_BUS_PROPERTY("CanPlay", "b", get_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+            SD_BUS_PROPERTY("CanPause", "b", get_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+            SD_BUS_PROPERTY("CanGoNext", "b", get_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+            SD_BUS_PROPERTY("CanGoPrevious", "b", get_property, 0,
+                            SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+            SD_BUS_METHOD("PlayPause", "", "", call, SD_BUS_VTABLE_UNPRIVILEGED),
+            SD_BUS_METHOD("Previous", "", "", call, SD_BUS_VTABLE_UNPRIVILEGED),
+            SD_BUS_METHOD("Next", "", "", call, SD_BUS_VTABLE_UNPRIVILEGED),
+            SD_BUS_VTABLE_END};
+        auto connection = SessionBus::connect(loop, address);
+        if (!connection)
+            return false;
+        bus = std::move(*connection);
+        return sd_bus_add_object_vtable(bus->native_handle(), &slot, path, interface, vtable,
+                                        this) >= 0 &&
+               sd_bus_request_name_async(
+                   bus->native_handle(), nullptr, name, 0,
+                   [](sd_bus_message *reply, void *data, sd_bus_error *) {
+                       static_cast<FakeMediaPlayer *>(data)->named =
+                           sd_bus_message_is_method_error(reply, nullptr) == 0;
+                       return 0;
+                   },
+                   this) >= 0 &&
+               bus->refresh_events();
+    }
+
+    bool set_status(const char *value) {
+        status = value;
+        return sd_bus_emit_properties_changed(bus->native_handle(), path, interface,
+                                              "PlaybackStatus", nullptr) >= 0 &&
+               bus->refresh_events();
+    }
+};
+
+TEST_F(SessionBusTest, PlaybackChoosesOneEligiblePlayerUsingStatusActivityAndStableTies) {
+    using seaside::PlaybackAction;
+    ASSERT_TRUE(connect());
+    auto playback = seaside::MediaPlayback::start(*bus);
+    ASSERT_TRUE(playback);
+    playback->invoke(PlaybackAction::next);
+    ASSERT_TRUE(pump_until([&] { return bus->pending() == 0; }));
+    EXPECT_TRUE(bus->ready());
+
+    FakeMediaPlayer alpha, beta;
+    ASSERT_TRUE(beta.start(loop, address, "org.mpris.MediaPlayer2.Beta"));
+    ASSERT_TRUE(alpha.start(loop, address, "org.mpris.MediaPlayer2.Alpha"));
+    ASSERT_TRUE(pump_until([&] { return alpha.named && beta.named; }));
+    playback->invoke(PlaybackAction::play_pause);
+    ASSERT_TRUE(pump_until([&] { return alpha.calls.size() + beta.calls.size() == 1; }));
+    EXPECT_EQ(alpha.calls, std::vector<std::string>{"PlayPause"});
+    EXPECT_TRUE(beta.calls.empty());
+
+    ASSERT_TRUE(beta.set_status("Playing"));
+    playback->invoke(PlaybackAction::previous);
+    ASSERT_TRUE(pump_until([&] { return alpha.calls.size() + beta.calls.size() == 2; }));
+    EXPECT_EQ(beta.calls, std::vector<std::string>{"Previous"});
+
+    // Playing takes priority over the more recently active paused player.
+    ASSERT_TRUE(alpha.set_status("Playing"));
+    ASSERT_TRUE(beta.set_status("Paused"));
+    playback->invoke(PlaybackAction::play_pause);
+    ASSERT_TRUE(pump_until([&] { return alpha.calls.size() + beta.calls.size() == 3; }));
+    EXPECT_EQ(alpha.calls, (std::vector<std::string>{"PlayPause", "PlayPause"}));
+
+    // A later playback transition makes Beta the newer paused player.
+    ASSERT_TRUE(alpha.set_status("Paused"));
+    ASSERT_TRUE(pump_until([&] { return bus->pending() == 0; }));
+    ASSERT_TRUE(beta.set_status("Stopped"));
+    playback->invoke(PlaybackAction::next);
+    ASSERT_TRUE(pump_until([&] { return alpha.calls.size() + beta.calls.size() == 4; }));
+    EXPECT_EQ(beta.calls, (std::vector<std::string>{"Previous", "Next"}));
+
+    beta.can_next = false;
+    ASSERT_TRUE(beta.set_status("Playing"));
+    playback->invoke(PlaybackAction::next);
+    ASSERT_TRUE(pump_until([&] { return alpha.calls.size() + beta.calls.size() == 5; }));
+    ASSERT_EQ(alpha.calls.size(), 3U);
+    EXPECT_EQ(alpha.calls.back(), "Next");
+    alpha.can_next = false;
+    playback->invoke(PlaybackAction::next);
+    ASSERT_TRUE(pump_until([&] { return bus->pending() == 0; }));
+    EXPECT_EQ(alpha.calls.size() + beta.calls.size(), 5U);
+    EXPECT_EQ(bus->callback_failures(), 0U);
+}
 
 TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
     ASSERT_TRUE(connect());

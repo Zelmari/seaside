@@ -437,7 +437,7 @@ bridge_paths = configure_file(output: 'bridge_paths.hpp', configuration: bridge_
 
 session_foundation = static_library(
   'seaside-session-foundation',
-  ['src/session_activation.cpp', 'src/session_bus.cpp', 'src/session_pipewire.cpp',
+  ['src/media_playback.cpp', 'src/session_activation.cpp', 'src/session_bus.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
    'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
   include_directories: include_directories('src'),

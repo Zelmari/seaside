@@ -1,6 +1,7 @@
 #include "build_info.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
+#include "media_playback.hpp"
 #include "output_capture.hpp"
 #include "satellite.hpp"
 #include "scene.hpp"
@@ -449,6 +450,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         portal_.reset();
         systemd_.reset();
         pipewire_.reset();
+        media_.reset();
         power_.stop();
         if (activation_) {
             // Waiting for the private units also dispatches the Wayland loop.
@@ -654,6 +656,18 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     act(const Action &action, std::uint8_t modifiers = 0,
         std::optional<seaside::WindowId> window = {}) noexcept {
         switch (action.kind) {
+        case ActionKind::media_play_pause:
+            if (media_)
+                media_->invoke(seaside::PlaybackAction::play_pause);
+            return true;
+        case ActionKind::media_previous:
+            if (media_)
+                media_->invoke(seaside::PlaybackAction::previous);
+            return true;
+        case ActionKind::media_next:
+            if (media_)
+                media_->invoke(seaside::PlaybackAction::next);
+            return true;
         case ActionKind::exit:
             desktop_.finish_focus_cycle();
             stop_requested();
@@ -1186,7 +1200,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 activation_->replace_bus(**replacement);
             }
             settings_.reset();
+            media_.reset();
             bus_ = std::move(*replacement);
+            media_ = seaside::MediaPlayback::start(*bus_);
         }
         if (!settings_) {
             settings_ = seaside::SettingsPortal::start(
@@ -1427,6 +1443,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         nullptr, wl_event_source_remove};
     std::optional<seaside::OutputCapture> capture_;
     std::unique_ptr<seaside::SessionBus> bus_;
+    std::unique_ptr<seaside::MediaPlayback> media_;
     std::unique_ptr<seaside::SettingsPortal> settings_;
     seaside::PowerProfiles power_;
     std::unique_ptr<seaside::SystemdUserProbe> systemd_;

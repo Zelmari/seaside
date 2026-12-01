@@ -1,4 +1,5 @@
 #include "config_transaction.hpp"
+#include "config_edit.hpp"
 
 #include <algorithm>
 #include <latch>
@@ -23,16 +24,34 @@ LoadedConfig defaults_with(std::optional<Diagnostic> diagnostic) {
     return {default_config(), std::string(default_template()), ConfigSource::defaults,
             std::move(diagnostic)};
 }
+
+void persist_playback_migration(const ConfigStore &store, const std::filesystem::path &path,
+                                const Config &config, std::string &text,
+                                std::stop_token stop = {}) {
+    const auto &[chord, action] = *playback_bindings().begin();
+    auto migrated =
+        rewrite_setting(text, config, {Setting::keybinds, format_action(action), chord});
+    if (!migrated || stop.stop_requested())
+        return;
+    auto saved = store.replace_user(path, text, *migrated, [&] { return !stop.stop_requested(); });
+    if (saved || saved.error().publication_committed)
+        text = std::move(*migrated);
+}
+
 std::expected<ConfigCandidate, Diagnostic>
 parse_candidate(const std::filesystem::path &path, std::uint64_t generation,
-                std::expected<std::optional<std::string>, StorageError> text) {
+                std::expected<std::optional<std::string>, StorageError> text,
+                const ConfigStore *store = nullptr, std::stop_token stop = {}) {
     if (!text)
         return std::unexpected(storage_diagnostic(text.error()));
     if (!*text)
         return std::unexpected(Diagnostic{path.string(), 0, 0, "", "configuration is missing"});
-    auto config = parse_config(**text, path.string());
+    bool migrated_playback = false;
+    auto config = parse_config(**text, path.string(), &migrated_playback);
     if (!config)
         return std::unexpected(std::move(config.error()));
+    if (store && migrated_playback)
+        persist_playback_migration(*store, path, *config, **text, stop);
     return ConfigCandidate{generation, std::move(*config), std::move(**text)};
 }
 } // namespace
@@ -58,8 +77,11 @@ LoadedConfig load_startup_config(const ConfigStore &store, const ConfigPaths &pa
         if (user.error().operation == StorageStep::check_writer)
             error->message = "configuration is busy; waiting for a completed save";
     } else if (*user) {
-        auto parsed = parse_config(**user, paths.user.string());
+        bool migrated_playback = false;
+        auto parsed = parse_config(**user, paths.user.string(), &migrated_playback);
         if (parsed) {
+            if (!unchecked && migrated_playback)
+                persist_playback_migration(store, paths.user, *parsed, **user);
             LoadedConfig loaded{std::move(*parsed), std::move(**user), ConfigSource::user, {}};
             if (!unchecked)
                 return loaded;
@@ -195,7 +217,7 @@ AsyncConfigIo::load_prepared(std::filesystem::path path, std::uint64_t generatio
             if (!text && text.error().operation == StorageStep::check_writer)
                 return {std::make_shared<PreparedResult>(), sizeof(PreparedResult),
                         WorkError::none};
-            auto loaded = parse_candidate(path, generation, std::move(text));
+            auto loaded = parse_candidate(path, generation, std::move(text), &store, stop);
             if (!loaded)
                 return {
                     std::make_shared<PreparedResult>(std::unexpected(std::move(loaded.error()))),

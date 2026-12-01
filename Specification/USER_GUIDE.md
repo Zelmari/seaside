@@ -199,6 +199,7 @@ until it observes a completed save.
 | Alt+Tab | Cycle through recently focused windows on the workspaces currently displayed on all outputs |
 | Super+left mouse drag | Move a window |
 | Super+right mouse drag | Resize from a side or corner, or move a shared tile boundary |
+| Media play/pause, previous, and next | Control one eligible MPRIS player. Seaside prefers a playing player, then the one with the latest playback activity. |
 | Media volume down/up and mute | Adjust the default playback device in five-point steps, cap at 100%, or toggle mute |
 | Super+Shift+E | Exit Seaside and return to the console |
 
@@ -212,6 +213,19 @@ uncomment and save.
 
 ```toml
 "Super+B" = "exec firefox"
+```
+
+On keyboards that send media events through Fn or Fn Lock, the printed play
+and track controls use the same shortcuts. Plain function keys remain
+available to apps and custom bindings. Existing generated stock tables
+receive the playback entries once. To add the defaults to a custom table,
+copy these lines into its existing `[keybinds]` section. Change a key name
+to remap the action or remove its line to disable it.
+
+```toml
+"XF86AudioPlay" = "media_play_pause"
+"XF86AudioPrev" = "media_previous"
+"XF86AudioNext" = "media_next"
 ```
 
 Run `seasidectl bindings` to see the shortcuts the running session is using.

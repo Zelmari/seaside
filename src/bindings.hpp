@@ -50,6 +50,9 @@ enum class ActionKind {
     toggle_window_fullscreen,
     close_window,
     night_light,
+    media_play_pause,
+    media_previous,
+    media_next,
     exit,
     exec,
 };
@@ -70,6 +73,8 @@ std::expected<Chord, Diagnostic> parse_chord(std::string_view value);
 std::expected<Action, Diagnostic> parse_action(std::string_view value, const Chord &chord);
 std::string format_chord(const Chord &chord);
 std::string format_action(const Action &action);
+BindingMap legacy_default_bindings();
+const BindingMap &playback_bindings();
 BindingMap default_bindings();
 
 } // namespace seaside
