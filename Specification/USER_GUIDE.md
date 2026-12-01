@@ -412,6 +412,13 @@ to `ready`. A client that cannot bind both devices reports `unsupported_client`.
 XWayland targets also report `unsupported_client`. Capture again after a
 `stale_frame` error.
 
+Headless Wayland probes received clicks and keys in Qt 6.12.1 and Foot 1.28.0.
+The SDL 3.4.20 probe received keys and required
+`SDL_MOUSE_FOCUS_CLICKTHROUGH=1` for a click immediately after keyboard entry.
+The GTK 3.24.52 and 4.24.2 probes left the additional seat unbound after mapping
+and returned `unsupported_client`.
+[SDL Wayland input handling](https://github.com/libsdl-org/SDL/blob/release-3.4.20/src/video/wayland/SDL_waylandevents.c#L926-L934)
+
 Shells such as Quickshell and Conch can use `query.settings`,
 `action.settings_update`, and the `settings.changed` event over the same local
 socket. Send `setting` and `value` with each update, and include `revision`
