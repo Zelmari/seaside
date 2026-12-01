@@ -2867,10 +2867,59 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(connection.roundtrip(overlay) && hit(scene, overlap, *overlay_id));
     seat.click(overlap.x + 3, overlap.y + 3);
     REQUIRE(desktop.keyboard_window() == overlay_id);
+
+    // Save a lock position behind the overlay, then test same-output return
+    // with a partly and wholly occluded constraint region.
+    const int covered_x = overlap.x + 3;
+    const int covered_y = overlap.y + 3;
+    const std::unique_ptr<wl_region, decltype(&wl_region_destroy)> covered(
+        wl_compositor_create_region(game.compositor), wl_region_destroy);
+    wl_region_add(covered.get(), covered_x - 1, covered_y - 1, 4, 4);
+    zwp_locked_pointer_v1_set_region(lock.get(), covered.get());
+    wl_surface_commit(game.surface);
+    REQUIRE(connection.roundtrip(game) && !seat.locked);
+    seat.click(5, 15);
+    REQUIRE(desktop.keyboard_window() == game_id);
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
+                .value_or(false));
+    seat.x = covered_x;
+    seat.y = covered_y;
+    seat.input->refresh_pointer();
+    REQUIRE(connection.roundtrip(game) && seat.locked);
+
+    const std::unique_ptr<wl_region, decltype(&wl_region_destroy)> partly_visible(
+        wl_compositor_create_region(game.compositor), wl_region_destroy);
+    wl_region_add(partly_visible.get(), covered_x - 1, covered_y - 1, 4, 4);
+    wl_region_add(partly_visible.get(), 4, 14, 4, 4);
+    zwp_locked_pointer_v1_set_region(lock.get(), partly_visible.get());
+    wl_surface_commit(game.surface);
+    REQUIRE(connection.roundtrip(game) && seat.locked);
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
+                .value_or(false));
+    REQUIRE(connection.roundtrip(game) && !seat.locked);
+    seat.click(covered_x, covered_y);
+    REQUIRE(desktop.keyboard_window() == overlay_id);
+    const auto before_return = seat.placements;
+    seat.key_state(KEY_LEFTALT, true);
+    seat.key(KEY_TAB);
+    REQUIRE(desktop.keyboard_window() == game_id && !seat.locked && seat.x == covered_x);
+    seat.key_state(KEY_LEFTALT, false);
+    REQUIRE(connection.roundtrip(game) && seat.locked && seat.placements == before_return + 1 &&
+            seat.x >= 4 && seat.x < 8 && seat.y >= 14 && seat.y < 18);
+
+    zwp_locked_pointer_v1_set_region(lock.get(), covered.get());
+    wl_surface_commit(game.surface);
+    REQUIRE(connection.roundtrip(game) && !seat.locked);
+    seat.click(covered_x, covered_y);
+    REQUIRE(desktop.keyboard_window() == overlay_id);
+    alt_tab();
+    REQUIRE(desktop.keyboard_window() == game_id && !seat.locked && seat.x == covered_x &&
+            seat.placements == before_return + 1);
     wl_surface_attach(overlay.surface, nullptr, 0, 0);
     wl_surface_commit(overlay.surface);
     REQUIRE(connection.roundtrip(overlay));
     REQUIRE(desktop.keyboard_window() == game_id && desktop.fullscreen_inhibits_idle(left_output));
+    REQUIRE(connection.roundtrip(game) && seat.locked);
     REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
     REQUIRE(presented_as("scanout"));
     desktop.remove_output(right_output);
@@ -3025,11 +3074,12 @@ bool run_fullscreen_lock_cycle(const Fixture &fixture, bool centered) {
 
     LockEvents events{game};
     const zwp_locked_pointer_v1_listener listener{
-        .locked = [](void *data, zwp_locked_pointer_v1 *) {
-            auto &trace = *static_cast<LockEvents *>(data);
-            ++trace.entered;
-            trace.entered_after_pointer = trace.client.pointer_surface == trace.client.surface;
-        },
+        .locked =
+            [](void *data, zwp_locked_pointer_v1 *) {
+                auto &trace = *static_cast<LockEvents *>(data);
+                ++trace.entered;
+                trace.entered_after_pointer = trace.client.pointer_surface == trace.client.surface;
+            },
         .unlocked = [](void *data,
                        zwp_locked_pointer_v1 *) { ++static_cast<LockEvents *>(data)->exited; },
     };
@@ -3064,8 +3114,8 @@ bool run_fullscreen_lock_cycle(const Fixture &fixture, bool centered) {
     REQUIRE(connection.wait(passive, [&] { return passive.pointer_surface == passive.surface; }));
     seat.key(KEY_TAB);
     REQUIRE(desktop.keyboard_window() == game_window);
-    REQUIRE(connection.roundtrip(game) && !seat.locked && events.entered == 1 &&
-            seat.x == 50 && seat.y == 50 && seat.placements == original_placements);
+    REQUIRE(connection.roundtrip(game) && !seat.locked && events.entered == 1 && seat.x == 50 &&
+            seat.y == 50 && seat.placements == original_placements);
     alt(false);
     REQUIRE(connection.wait(game, [&] { return events.entered == 2; }));
     REQUIRE(seat.locked && events.entered_after_pointer && seat.x == locked_x &&
@@ -3612,12 +3662,14 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && scenario == "fullscreen-lock-cycle") {
         config.window.tiling = false;
-        return run_fixture(config, [](const Fixture &fixture) {
-                   return run_fullscreen_lock_cycle(fixture, false);
-               }) &&
-                       run_fixture(config, [](const Fixture &fixture) {
-                           return run_fullscreen_lock_cycle(fixture, true);
-                       })
+        return run_fixture(config,
+                           [](const Fixture &fixture) {
+                               return run_fullscreen_lock_cycle(fixture, false);
+                           }) &&
+                       run_fixture(config,
+                                   [](const Fixture &fixture) {
+                                       return run_fullscreen_lock_cycle(fixture, true);
+                                   })
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
