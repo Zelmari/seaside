@@ -556,6 +556,8 @@ static bool session_global_visible(const struct wl_client *client, const struct 
             "wl_shm",
             "wl_output",
             "wl_seat",
+            // Ordinary selection requests still require a serial from that seat.
+            "wl_data_device_manager",
             "wp_presentation",
             "wp_viewporter",
             "wp_fractional_scale_manager_v1",

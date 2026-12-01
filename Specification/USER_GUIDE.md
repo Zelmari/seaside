@@ -392,7 +392,8 @@ the first accepted save after a `config.error`.
 `launch --workspace` executes a standalone Wayland command with a dedicated
 connection and a private runtime directory. Use a command that opens a new
 native Wayland instance. Session D-Bus activation, X11, layer-shell, and
-clipboard protocols are unavailable to that client. Apps with their own
+privileged clipboard control are unavailable to that client. Ordinary
+clipboard requests require a serial from the app’s seat. Apps with their own
 instance-reuse mechanism need their app-specific isolated-instance options.
 The command returns the first mapped `window_id`. If the app closes its
 connection or maps no window within eight seconds, the command returns

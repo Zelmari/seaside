@@ -779,7 +779,7 @@ bool run_workspace_launch(const Fixture &fixture) {
     auto result = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
     Client app;
     REQUIRE(connection.connect_background(app, 2, [result](auto reply) { *result = reply; }));
-    REQUIRE(!app.layers && !app.activation && !app.data_devices);
+    REQUIRE(!app.layers && !app.activation);
     REQUIRE(connection.open(app));
     REQUIRE(!*result && desktop.keyboard_window() == foreground_id);
     REQUIRE(windows.state().workspace(2)->windows.size() == 1);
