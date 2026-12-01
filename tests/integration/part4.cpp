@@ -3416,27 +3416,45 @@ bool run_fullscreen_lock_cycle(const Fixture &fixture, bool centered) {
 
     alt(true);
     seat.key(KEY_TAB);
+    alt(false);
     REQUIRE(connection.wait(game, [&] { return events.exited == 2; }));
+    part3_input_relative(seat.devices.get(), 50 - seat.x, 50 - seat.y, -100, 5);
+    part3_input_button(seat.devices.get(), BTN_LEFT, true);
+    REQUIRE(connection.wait(passive, [&] { return passive.button_serial != passive_buttons; }));
+    const auto before_grab = seat.placements;
+    alt(true);
+    seat.key(KEY_TAB);
+    alt(false);
+    REQUIRE(connection.roundtrip(game) && desktop.keyboard_window() == game_window &&
+            !seat.locked && seat.placements == before_grab && seat.x == 50 && seat.y == 50);
+    part3_input_button(seat.devices.get(), BTN_LEFT, false);
+    REQUIRE(connection.wait(game, [&] { return events.entered == 3; }));
+    REQUIRE(seat.locked && events.entered_after_pointer && seat.placements == before_grab + 1 &&
+            seat.x == locked_x && seat.y == locked_y);
+
+    alt(true);
+    seat.key(KEY_TAB);
+    REQUIRE(connection.wait(game, [&] { return events.exited == 3; }));
     lock.reset();
     seat.key(KEY_TAB);
     REQUIRE(desktop.keyboard_window() == game_window);
     lock = request_lock(one_shot);
-    REQUIRE(connection.roundtrip(game) && !seat.locked && events.entered == 2);
+    REQUIRE(connection.roundtrip(game) && !seat.locked && events.entered == 3);
     alt(false);
-    REQUIRE(connection.wait(game, [&] { return events.entered == 3; }));
+    REQUIRE(connection.wait(game, [&] { return events.entered == 4; }));
     REQUIRE(seat.locked && events.entered_after_pointer && seat.x == locked_x);
     if (!centered) {
-        REQUIRE(seat.placements == original_placements + 1);
+        REQUIRE(seat.placements == before_grab + 1);
     }
     alt(true);
     seat.key(KEY_TAB);
     seat.key(KEY_TAB);
     alt(false);
     REQUIRE(connection.roundtrip(game) && desktop.keyboard_window() == game_window &&
-            events.exited == 3 && events.entered == 3 && !seat.locked);
+            events.exited == 4 && events.entered == 4 && !seat.locked);
     lock.reset();
     lock = request_lock(one_shot);
-    REQUIRE(connection.wait(game, [&] { return events.entered == 4; }));
+    REQUIRE(connection.wait(game, [&] { return events.entered == 5; }));
     REQUIRE(seat.locked && events.entered_after_pointer);
     return true;
 }
