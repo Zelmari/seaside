@@ -284,7 +284,8 @@ test('part7-selected-capture', capture_test, args: ['part7'], suite: ['integrati
 grim = find_program('grim', required: false)
 if grim.found()
   test('part13-window-png', capture_test, args: ['part13'], suite: ['integration', 'part13'],
-    timeout: 25)
+    timeout: 25, env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.2'},
+  )
 endif
 
 tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon, glib,
@@ -746,13 +747,16 @@ test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], t
 )
 test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
   suite: ['integration', 'part13'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.1'},
 )
 test('part13-background-automation', part4_fixture, args: ['background-automation'],
-  suite: ['integration', 'part13'], timeout: 30, env: {'SEASIDE_TEST_PART': '13'},
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.3'},
 )
 if grim.found()
   test('part13-background-acceptance', part4_fixture, args: ['background-acceptance'],
-    suite: ['integration', 'part13'], timeout: 30, env: {'SEASIDE_TEST_PART': '13'},
+    suite: ['integration', 'part13'], timeout: 30,
+    env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.1,13.5.2,13.5.3'},
   )
 endif
 test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
