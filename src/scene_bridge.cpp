@@ -1122,6 +1122,7 @@ static void icon_manager_destroy(struct wl_listener *listener, void *data) noexc
 static void view_commit(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct scene_view *view = wl_container_of(listener, view, commit);
+    seaside_window_capture_commit(view->capture);
     apply_icon(view);
     configure_decoration(view);
     if (view->toplevel->base->initial_commit) {
@@ -2374,6 +2375,12 @@ bool seaside_scene_enable_window_capture(struct seaside_scene_bridge *scene,
 bool seaside_scene_window_capture_client_ready(const struct seaside_scene_bridge *scene, pid_t pid,
                                                uid_t uid) {
     return scene && seaside_window_capture_client_ready(scene->capture, pid, uid);
+}
+
+bool seaside_scene_get_window_capture_info(const struct seaside_scene_bridge *scene, uint64_t id,
+                                           struct seaside_window_capture_info *info) {
+    const auto *view = find_view(scene, id);
+    return view && view->mapped && seaside_window_capture_get_info(view->capture, info);
 }
 
 void seaside_scene_capture_pointer(struct seaside_scene_bridge *scene, double x, double y) {

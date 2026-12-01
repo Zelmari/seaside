@@ -209,6 +209,14 @@ bool seaside_scene_enable_window_capture(struct seaside_scene_bridge *scene,
                                          struct wlr_ext_image_copy_capture_manager_v1 *copy);
 bool seaside_scene_window_capture_client_ready(const struct seaside_scene_bridge *scene, pid_t pid,
                                                uid_t uid);
+struct seaside_window_capture_info {
+    const char *identifier;
+    uint64_t frame_id;
+    struct seaside_scene_rect surface;
+    int width, height;
+};
+bool seaside_scene_get_window_capture_info(const struct seaside_scene_bridge *scene, uint64_t id,
+                                           struct seaside_window_capture_info *info);
 void seaside_scene_capture_pointer(struct seaside_scene_bridge *scene, double x, double y);
 void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
                                 const struct seaside_scene_window_placement *placement);

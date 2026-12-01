@@ -1,5 +1,6 @@
 #include "build_info.hpp"
 #include "ipc_protocol.hpp"
+#include "window_screenshot.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,7 @@ constexpr std::string_view usage =
     "       seasidectl window resize DIR [DELTA]\n"
     "       seasidectl window to-workspace ID | to-scratchpad\n"
     "       seasidectl window icon ID\n"
+    "       seasidectl window screenshot ID --output FILE\n"
     "       seasidectl night-light status|on|off|toggle\n"
     "       seasidectl settings [set SETTING VALUE]\n"
     "       seasidectl keybind set CHORD ACTION | unset CHORD | reset\n"
@@ -94,6 +96,10 @@ std::optional<Command> window_command(Args args) {
     }
     if (args.size() == 2 && operation == "icon") {
         return Command{"query.window_icon", IpcJson{{"window_id", integer(args[1])}}};
+    }
+    if (args.size() == 4 && operation == "screenshot" && std::string_view(args[2]) == "--output" &&
+        *args[3]) {
+        return Command{"query.window_capture", IpcJson{{"window_id", integer(args[1])}}};
     }
     return {};
 }
@@ -329,9 +335,66 @@ bool has_sequence(const IpcJson &record) {
            seq->get<std::uint64_t>() <= ipc::id_limit;
 }
 
+bool valid_response(const ipc::ParsedRecord &record, std::uint64_t id) {
+    const auto &object = record.object;
+    return record.error.empty() && record.id == id && object.contains("v") &&
+           object["v"].is_number_integer() && object["v"] == 1 && has_sequence(object) &&
+           object.contains("ok") && object["ok"].is_boolean();
+}
+
 int error(std::string_view message) {
     std::cerr << "seasidectl: " << message << '\n';
     return 1;
+}
+
+int screenshot(Client &client, ipc::ParsedRecord response, const IpcJson &params,
+               const std::string &output) {
+    auto &metadata = response.object["result"];
+    const auto positive = [&](const char *field, std::uint64_t maximum) {
+        const auto value = metadata.find(field);
+        return value != metadata.end() && value->is_number_unsigned() && *value > 0 &&
+               *value <= maximum;
+    };
+    if (!metadata.contains("window_id") || metadata["window_id"] != params["window_id"] ||
+        !metadata.contains("display") || !metadata["display"].is_string() ||
+        !metadata.contains("identifier") || !metadata["identifier"].is_string() ||
+        !positive("frame_id", ipc::id_limit) || !positive("width", 8192) ||
+        !positive("height", 8192) || !metadata.contains("surface_x") ||
+        !metadata["surface_x"].is_number_integer() || !metadata.contains("surface_y") ||
+        !metadata["surface_y"].is_number_integer() || !positive("surface_width", 8192) ||
+        !positive("surface_height", 8192))
+        return error("Invalid window capture metadata");
+
+    const auto saved = seaside::save_window_screenshot(
+        metadata["display"].get_ref<const std::string &>(),
+        metadata["identifier"].get_ref<const std::string &>(),
+        metadata["width"].get<std::uint32_t>(), metadata["height"].get<std::uint32_t>(), output,
+        [&]() -> std::expected<void, std::string> {
+            const auto request = ipc::serialize(
+                {{"v", 1}, {"id", 2}, {"method", "query.window_capture"}, {"params", params}});
+            const auto deadline = Clock::now() + connection_timeout;
+            if (const auto sent = client.send_all(*request, deadline); !sent)
+                return sent;
+            const auto wire = client.receive(deadline);
+            if (!wire)
+                return std::unexpected(wire.error());
+            const auto check = ipc::parse_record(*wire);
+            if (!valid_response(check, 2) || check.object["ok"] != true ||
+                !check.object.contains("result") || check.object["result"] != metadata)
+                return std::unexpected("Window closed or its capture geometry changed");
+            response.object["seq"] = check.object["seq"];
+            return {};
+        });
+    if (!saved)
+        return error(saved.error());
+    metadata.erase("display");
+    metadata.erase("identifier");
+    metadata["output"] = output;
+    const auto wire = ipc::serialize(response.object);
+    if (!wire)
+        return error("Could not serialize screenshot metadata");
+    std::cout << *wire << std::flush;
+    return std::cout ? 0 : error("Could not write screenshot metadata");
 }
 
 int run(Args args) {
@@ -379,11 +442,9 @@ int run(Args args) {
     if (!wire) {
         return error(wire.error());
     }
-    const auto response = ipc::parse_record(*wire);
+    auto response = ipc::parse_record(*wire);
     const auto &object = response.object;
-    if (!response.error.empty() || response.id != 1 || !object.contains("v") ||
-        !object["v"].is_number_integer() || object["v"] != 1 || !has_sequence(object) ||
-        !object.contains("ok") || !object["ok"].is_boolean()) {
+    if (!valid_response(response, 1)) {
         return error("Invalid response from Seaside");
     }
     if (object["ok"] != true) {
@@ -398,6 +459,8 @@ int run(Args args) {
     if (!object.contains("result") || !object["result"].is_object()) {
         return error("Missing result in Seaside response");
     }
+    if (method == "query.window_capture")
+        return screenshot(client, std::move(response), params, args.back());
     std::cout << *wire << '\n' << std::flush;
     if (method != "events.subscribe") {
         return std::cout ? 0 : error("Could not write the response");

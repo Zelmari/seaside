@@ -67,6 +67,7 @@ constexpr std::array methods{
     Method{"query.workspaces"},
     Method{"query.windows"},
     Method{"query.window_icon", window},
+    Method{"query.window_capture", window},
     Method{"query.focus"},
     Method{"query.config"},
     Method{"query.diagnostics"},

@@ -533,7 +533,7 @@ ipc_foundation = static_library(
   link_with: config_foundation, install: false,
 )
 seasidectl = executable(
-  'seasidectl', ['src/seasidectl.cpp', build_info],
+  'seasidectl', ['src/seasidectl.cpp', 'src/window_screenshot.cpp', build_info],
   include_directories: include_directories('src'),
   dependencies: nlohmann_json, link_with: ipc_foundation, install: true,
 )

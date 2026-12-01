@@ -2,6 +2,7 @@
 #define SEASIDE_WINDOW_CAPTURE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 struct wl_display;
@@ -12,6 +13,7 @@ struct wlr_renderer;
 struct wlr_xdg_toplevel;
 struct seaside_window_capture;
 struct seaside_window_source;
+struct seaside_window_capture_info;
 
 typedef bool (*seaside_window_cursor_fn)(void *data, double pixel_scale_x, double pixel_scale_y,
                                          struct wlr_render_texture_options *cursor);
@@ -29,6 +31,9 @@ struct seaside_window_source *seaside_window_capture_map(struct seaside_window_c
                                                          seaside_window_cursor_fn cursor,
                                                          void *cursor_data);
 void seaside_window_capture_unmap(struct seaside_window_source *source);
+void seaside_window_capture_commit(struct seaside_window_source *source);
+bool seaside_window_capture_get_info(const struct seaside_window_source *source,
+                                     struct seaside_window_capture_info *info);
 void seaside_window_capture_presented(struct seaside_window_source *source, bool presented);
 void seaside_window_capture_cursor_changed(struct seaside_window_capture *capture);
 bool seaside_window_capture_client_ready(const struct seaside_window_capture *capture, pid_t pid,

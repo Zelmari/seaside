@@ -331,6 +331,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl outputs` | List displays, selectors, modes, power state, and capabilities |
 | `seasidectl workspaces` / `seasidectl windows` | Inspect workspace and window IDs and state |
 | `seasidectl window icon ID` | Read an app-supplied icon name or base64 PNG bitmap |
+| `seasidectl window screenshot ID --output FILE` | Save a mapped window as a PNG using its ID |
 | `seasidectl focus` | Inspect the focused output, workspace, and window |
 | `seasidectl workspace 2` | Show workspace 2 |
 | `seasidectl window to-workspace 2` | Move the focused window to workspace 2 and follow it |
@@ -357,6 +358,19 @@ Each `query.windows` row includes the app-supplied `icon_name` and a
 `has_icon_bitmap` flag. Send `query.window_icon` with the `window_id` to get
 the window's icon name and `png_base64`. Use the named icon from your theme
 when available and the PNG as a fallback.
+
+Use the ID from `seasidectl windows` to capture a specific window, including
+one on a hidden workspace. A dialog with its own ID can be captured
+individually. The command leaves focus, pointer, and clipboard alone. On
+success its JSON result includes `window_id`, `output`, the PNG dimensions
+`width` and `height`, and the captured rectangle in root-surface logical
+units as `surface_x`, `surface_y`, `surface_width`, and `surface_height`.
+To map the centre of pixel `(x, y)` to the root surface, use
+`surface_x + (x + 0.5) * surface_width / width` and
+`surface_y + (y + 0.5) * surface_height / height`. The `frame_id` changes
+when the capture geometry changes or the window remaps. If the window closes
+or the geometry changes during capture, the command reports failure and
+leaves the destination file alone.
 
 Shells such as Quickshell and Conch can use `query.settings`,
 `action.settings_update`, and the `settings.changed` event over the same local

@@ -247,6 +247,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     bool configure(seaside::LoadedConfig config, const seaside::ConfigStore &store,
                    seaside::Wallpaper wallpaper, std::string_view runtime) {
+        wayland_socket_path_ = std::string(runtime) + "/" + std::string(socket_);
         auto trace = seaside::Trace::create(loop_, paths_.recovery.parent_path());
         if (!trace) {
             std::fprintf(stderr, "seaside: trace setup: %s\n", trace.error().c_str());
@@ -704,6 +705,23 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         const bool ending = ipc_exiting_ || stopping_;
         if (method == "query.window_icon") {
             return control_.window_icon(params.at("window_id").get<seaside::WindowId>());
+        }
+        if (method == "query.window_capture") {
+            const auto id = params.at("window_id").get<seaside::WindowId>();
+            const auto info = scene_.window_capture_info(id);
+            if (!info)
+                return std::unexpected(
+                    IpcError{"not_found", "The requested window has no mapped capture source"});
+            return IpcJson{{"window_id", id},
+                           {"display", wayland_socket_path_},
+                           {"identifier", info->identifier},
+                           {"frame_id", info->frame_id},
+                           {"surface_x", info->surface.x},
+                           {"surface_y", info->surface.y},
+                           {"surface_width", info->surface.width},
+                           {"surface_height", info->surface.height},
+                           {"width", info->width},
+                           {"height", info->height}};
         }
         if (method.starts_with("query.")) {
             auto last_error = last_error_;
@@ -1420,6 +1438,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::Scene &scene_;
     seaside::TtyDrm &drm_;
     std::string_view socket_;
+    std::string wayland_socket_path_;
     wl_event_loop *loop_;
     const seaside::ConfigPaths &paths_;
     std::vector<std::string> startup_commands_;
