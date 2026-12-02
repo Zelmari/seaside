@@ -75,7 +75,7 @@
  	bool restack_xwayland_surfaces;
 +	/* Opt a candidate surface into transform hints independent of DMA-BUF
 +	 * format feedback. Called only for its primary scene output. */
-+	bool (*prefer_scanout_transform)(struct wlr_surface *surface);
++	struct wlr_scene_surface *(*scanout_transform_surface)(struct wlr_scene_buffer *buffer);
  
  	struct {
  		struct wl_listener linux_dmabuf_v1_destroy;
@@ -106,7 +106,7 @@
  	/**
 --- a/types/scene/surface.c
 +++ b/types/scene/surface.c
-@@ -90,12 +90,35 @@
+@@ -90,12 +90,43 @@
  	};
  }
  
@@ -120,7 +120,9 @@
 +		}
 +		output->transform_surface = surface;
 +		if (surface) {
-+			assert(!surface->transform_output);
++			if (surface->transform_output) {
++				surface->transform_output->transform_surface = NULL;
++			}
 +			surface->transform_output = output;
 +		}
 +	}
@@ -136,13 +138,19 @@
  		wl_container_of(listener, surface, outputs_update);
  	struct wlr_scene_outputs_update_event *event = data;
  	struct wlr_scene *scene = scene_node_get_root(&surface->buffer->node);
-+	if (surface->transform_output && surface->transform_output != surface->buffer->primary_output) {
-+		scene_output_set_transform_surface(surface->transform_output, NULL);
++	if (surface->transform_output) {
++		bool still_present = false;
++		for (size_t i = 0; i < event->size; i++) {
++			still_present |= event->active[i] == surface->transform_output;
++		}
++		if (!still_present) {
++			scene_output_set_transform_surface(surface->transform_output, NULL);
++		}
 +	}
  
  	// If the surface is no longer visible on any output in the scene, keep the
  	// last sent preferred configuration to avoid unnecessary redraws
-@@ -391,6 +414,9 @@
+@@ -391,6 +422,9 @@
  
  static void surface_addon_destroy(struct wlr_addon *addon) {
  	struct wlr_scene_surface *surface = wl_container_of(addon, surface, addon);
@@ -190,7 +198,7 @@
  	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
  	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
  		return SCANOUT_INELIGIBLE;
-@@ -2112,6 +2101,20 @@
+@@ -2112,6 +2101,17 @@
  			buffer->color_range == WLR_COLOR_RANGE_FULL;
  
  	if (!(is_color_repr_none || is_color_repr_identity_full)) {
@@ -201,17 +209,14 @@
 +	// receives the hint before the scanout test. Keep DMA-BUF feedback's
 +	// own debounce, format selection and backend acceptance independent.
 +	if (data->transform != WL_OUTPUT_TRANSFORM_NORMAL &&
-+			buffer->primary_output == scene_output && scene_output->scene->prefer_scanout_transform) {
-+		struct wlr_scene_surface *surface = wlr_scene_surface_try_from_buffer(buffer);
-+		if (surface && scene_output->scene->prefer_scanout_transform(surface->surface)) {
-+			*transform_candidate = surface;
-+		}
++			buffer->primary_output == scene_output && scene_output->scene->scanout_transform_surface) {
++		*transform_candidate = scene_output->scene->scanout_transform_surface(buffer);
 +	}
 +	if (force_composition || buffer->transform != data->transform) {
  		return SCANOUT_INELIGIBLE;
  	}
  
-@@ -2443,9 +2446,11 @@
+@@ -2443,9 +2443,11 @@
  	// - There are no color transforms that need to be applied
  	// - Damage highlight debugging is not enabled
  	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
@@ -224,7 +229,7 @@
  	}
  
  	if (scanout_result == SCANOUT_INELIGIBLE) {
-@@ -2458,6 +2463,9 @@
+@@ -2458,6 +2460,9 @@
  		// scanout dmabuf feedback
  		scene_output->dmabuf_feedback_debounce++;
  	}

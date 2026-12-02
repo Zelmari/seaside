@@ -2,6 +2,7 @@
 #include "wlr_compat.hpp"
 
 #include <GLES3/gl31.h>
+#include <limits>
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -187,8 +188,15 @@ bool seaside_blur_filter_gles(wlr_texture *texture, int radius, int passes, uint
     glBindTexture(GL_TEXTURE_2D, attribs.tex);
     glBindSampler(0, filter->sampler);
     glUseProgram(filter->program);
-    const GLint width = texture->width, height = texture->height;
-    const GLsizeiptr bytes = GLsizeiptr(width) * height * sizeof(*pixels);
+    const uint64_t count = uint64_t{texture->width} * texture->height;
+    // The compute shader indexes pixels with signed GLSL ints.
+    if (count > std::numeric_limits<GLint>::max() ||
+        count > std::numeric_limits<GLsizeiptr>::max() / sizeof(*pixels)) {
+        return false;
+    }
+    const auto width = static_cast<GLint>(texture->width);
+    const auto height = static_cast<GLint>(texture->height);
+    const auto bytes = static_cast<GLsizeiptr>(count * sizeof(*pixels));
     if (bytes > filter->capacity) {
         for (GLuint buffer : filter->buffers) {
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);

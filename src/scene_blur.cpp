@@ -1,4 +1,5 @@
 #include "scene_blur.hpp"
+#include "layer_scene.hpp"
 #include "scene_blur_gles.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_scene_compat.hpp"
@@ -151,9 +152,8 @@ static void sampled_surface_commit(wl_listener *listener, void *data) noexcept {
     }
 }
 
-static uint64_t content_version(wlr_scene_buffer *node, wlr_scene_surface *scene_surface) {
-    if (scene_surface) {
-        wlr_surface *surface = scene_surface->surface;
+static uint64_t content_version(wlr_scene_buffer *node, wlr_surface *surface) {
+    if (surface) {
         content_stamp *stamp = content_stamp_for(&surface->addons, true);
         if (stamp && !stamp->commit.notify) {
             stamp->version = next_version();
@@ -403,14 +403,13 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
     if (wlr_box_empty(&dest)) {
         return;
     }
-    auto *surface = wlr_scene_surface_try_from_buffer(buffer);
-    const auto *sync =
-        surface ? wlr_linux_drm_syncobj_v1_get_surface_state(surface->surface) : nullptr;
+    auto *surface = seaside_scene_buffer_surface(buffer);
+    const auto *sync = surface ? wlr_linux_drm_syncobj_v1_get_surface_state(surface) : nullptr;
     if (buffer->WLR_PRIVATE.wait_timeline || (sync && sync->acquire_timeline) ||
-        (surface && seaside_wlr_surface_waits_for_sync_replacement(surface->surface))) {
+        (surface && seaside_wlr_attachment_sync(surface))) {
         // The regular scene pass owns these buffers' release fences.
         // A failed readback could leave a second GPU read in flight.
-        pass->blocked_source = surface ? surface->surface : nullptr;
+        pass->blocked_source = surface;
         pass->failed = true;
         return;
     }
@@ -793,7 +792,7 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
             if (ready && same_geometry) {
                 update_patch(patch, window, image, opacity);
                 applied = true;
-            } else if (ready) {
+            } else if (ready && image) {
                 if (!*blur) {
                     *blur = static_cast<seaside_scene_blur *>(calloc(1, sizeof(**blur)));
                     if (*blur) {

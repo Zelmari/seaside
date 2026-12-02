@@ -40,8 +40,20 @@ enum { WIDTH = 160, HEIGHT = 90, GLASS_WIDTH = 80, GLASS_HEIGHT = 50 };
 // internal output swapchain operations.
 static int allocations, reads;
 static wlr_surface *explicit_surface;
+static wlr_surface *retained_surface;
+static uint32_t retained_sequence;
 static wlr_drm_syncobj_timeline timeline;
 extern "C" {
+wlr_linux_drm_syncobj_surface_v1_state *__real_seaside_wlr_attachment_sync(wlr_surface *);
+wlr_linux_drm_syncobj_surface_v1_state *__wrap_seaside_wlr_attachment_sync(wlr_surface *surface) {
+    // The projection-sync fixture exercises real retained protocol attachments.
+    // Supply one attachment here to check the blur decision independently.
+    static wlr_linux_drm_syncobj_surface_v1_state retained{};
+    retained.acquire_timeline = &timeline;
+    return surface == retained_surface && surface->current.seq == retained_sequence
+               ? &retained
+               : __real_seaside_wlr_attachment_sync(surface);
+}
 wlr_linux_drm_syncobj_surface_v1_state *
 __real_wlr_linux_drm_syncobj_v1_get_surface_state(wlr_surface *);
 wlr_linux_drm_syncobj_surface_v1_state *
@@ -328,6 +340,8 @@ int main(void) {
     };
     expect_decline();
     lower.paint(0xff0000ff);
+    retained_surface = explicit_surface;
+    retained_sequence = explicit_surface->current.seq;
     explicit_surface = nullptr;
     expect_decline();
     lower.paint(0xff00ff00);

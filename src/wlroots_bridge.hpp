@@ -26,11 +26,11 @@ bool seaside_wlr_backend_start(struct wlr_backend *backend);
 void seaside_wlr_backend_destroy(struct wlr_backend *backend);
 void seaside_wlr_allocator_destroy(struct wlr_allocator *allocator);
 void seaside_wlr_renderer_destroy(struct wlr_renderer *renderer);
+struct wlr_linux_drm_syncobj_surface_v1_state *
+seaside_wlr_attachment_sync(struct wlr_surface *surface);
 }
 
 bool seaside_wlr_surface_waits_for_sync_replacement(struct wlr_surface *surface);
-struct wlr_linux_drm_syncobj_surface_v1_state *
-seaside_wlr_attachment_sync(struct wlr_surface *surface);
 bool seaside_wlr_has_explicit_attachments();
 const char *seaside_wlr_renderer_name(struct wlr_renderer *renderer);
 
