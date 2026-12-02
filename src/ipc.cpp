@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -26,6 +27,8 @@ constexpr std::size_t pending_limit = 32;
 constexpr std::size_t queue_records_limit = 256;
 constexpr std::size_t queue_bytes_limit = 1024 * 1024;
 constexpr std::size_t read_chunk = 16 * 1024;
+constexpr std::size_t records_per_turn = 4;
+constexpr auto request_slice = std::chrono::milliseconds(1);
 constexpr std::size_t write_budget = 64 * 1024;
 constexpr int exit_deadline_ms = 250;
 
@@ -100,7 +103,9 @@ struct IpcServer::Impl {
     struct Peer : std::enable_shared_from_this<Peer> {
         Peer(Impl &server, Fd fd) noexcept : server(server), fd(std::move(fd)) {}
         static int dispatch(int fd, std::uint32_t mask, void *data) noexcept;
+        static int resume(void *data) noexcept;
         void ready(std::uint32_t mask);
+        bool has_record() const noexcept;
         void consume();
         void request(std::string_view wire);
         void defer(std::uint64_t id, std::string_view method, const IpcJson &params);
@@ -114,6 +119,7 @@ struct IpcServer::Impl {
         Impl &server;
         Fd fd;
         Source source;
+        Source resume_timer;
         std::string input;
         std::deque<Pending> output;
         std::set<std::uint64_t> ids;
@@ -121,6 +127,7 @@ struct IpcServer::Impl {
         std::size_t requests = 0;
         bool subscribed = false;
         bool input_closed = false;
+        bool resume_armed = false;
         bool closed = false;
     };
 
@@ -296,7 +303,8 @@ void IpcServer::Impl::accept_peers() {
         auto peer = std::make_shared<Peer>(*this, std::move(fd));
         peer->source.reset(
             wl_event_loop_add_fd(loop, number, WL_EVENT_READABLE, Peer::dispatch, peer.get()));
-        if (peer->source) {
+        peer->resume_timer.reset(wl_event_loop_add_timer(loop, Peer::resume, peer.get()));
+        if (peer->source && peer->resume_timer) {
             peers.emplace(number, std::move(peer));
         }
     }
@@ -334,14 +342,12 @@ void IpcServer::Impl::Peer::ready(std::uint32_t mask) {
         return;
     }
 
-    consume();
-    if (!closed && !input_closed && requests < pending_limit &&
+    if (!resume_armed && !input_closed && requests < pending_limit && !has_record() &&
         (mask & (WL_EVENT_READABLE | WL_EVENT_HANGUP))) {
         std::array<char, read_chunk> bytes;
         const auto received = recv(fd.get(), bytes.data(), bytes.size(), MSG_DONTWAIT);
         if (received > 0) {
             input.append(bytes.data(), static_cast<std::size_t>(received));
-            consume();
         } else if (received == 0) {
             input_closed = true;
             if (!input.empty()) {
@@ -354,6 +360,9 @@ void IpcServer::Impl::Peer::ready(std::uint32_t mask) {
             disconnect();
         }
     }
+    if (!resume_armed) {
+        consume();
+    }
     if ((mask & WL_EVENT_HANGUP) && output.empty()) {
         disconnect();
         return;
@@ -361,9 +370,22 @@ void IpcServer::Impl::Peer::ready(std::uint32_t mask) {
     update_mask();
 }
 
+bool IpcServer::Impl::Peer::has_record() const noexcept {
+    return input.size() >= ipc::request_limit || input.find('\n') != std::string::npos;
+}
+
+int IpcServer::Impl::Peer::resume(void *data) noexcept {
+    auto &peer = *static_cast<Peer *>(data);
+    peer.resume_armed = false;
+    return dispatch(peer.fd.get(), 0, data);
+}
+
 void IpcServer::Impl::Peer::consume() {
+    const auto deadline = std::chrono::steady_clock::now() + request_slice;
     std::size_t begin = 0;
-    while (!closed && !input_closed && requests < pending_limit) {
+    for (std::size_t count = 0;
+         count < records_per_turn && !closed && !input_closed && requests < pending_limit;
+         ++count) {
         const auto newline = input.find('\n', begin);
         if (newline == std::string::npos) {
             if (input.size() - begin >= ipc::request_limit) {
@@ -383,8 +405,19 @@ void IpcServer::Impl::Peer::consume() {
             request(std::string_view(input).substr(begin, newline - begin));
         }
         begin = newline + 1;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
     }
     input.erase(0, begin);
+    if (!closed && !input_closed && requests < pending_limit && has_record()) {
+        // The whole burst may already be in userspace, with every reply deferred.
+        // Resume on a later loop turn even if neither socket direction is ready.
+        resume_armed = wl_event_source_timer_update(resume_timer.get(), 1) == 0;
+        if (!resume_armed) {
+            disconnect();
+        }
+    }
 }
 
 void IpcServer::Impl::Peer::request(std::string_view wire) {
@@ -536,6 +569,7 @@ void IpcServer::Impl::Peer::flush() {
 void IpcServer::Impl::Peer::disconnect() noexcept {
     if (!closed) {
         closed = true;
+        resume_timer.reset();
         source.reset();
         if (server.peer_closed) {
             try {
@@ -553,7 +587,7 @@ void IpcServer::Impl::Peer::update_mask() noexcept {
         return;
     }
     std::uint32_t mask = 0;
-    if (!input_closed && requests < pending_limit) {
+    if (!resume_armed && !input_closed && requests < pending_limit) {
         mask |= WL_EVENT_READABLE;
     }
     if (!output.empty()) {
@@ -561,7 +595,8 @@ void IpcServer::Impl::Peer::update_mask() noexcept {
     }
     // A full deferred pipeline or a client that only shut down its writing
     // half can have no readiness interests until a completion queues a reply.
-    if ((!mask && !requests && !subscribed) || wl_event_source_fd_update(source.get(), mask) < 0) {
+    if ((!mask && !resume_armed && !requests && !subscribed) ||
+        wl_event_source_fd_update(source.get(), mask) < 0) {
         disconnect();
     }
 }
