@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <map>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -193,6 +194,61 @@ TEST_F(IpcFixture, ReassemblesSplitAndCoalescedRecordsAndRejectsInflightDuplicat
     EXPECT_EQ(receive(fd)["ok"], true);
 }
 
+TEST_F(IpcFixture, BufferedDuplicateCannotRepeatActionAcrossSlicesButNewRequestCanReuseId) {
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    const auto action = request(1, "action.workspace_select", {{"workspace_id", 2}});
+    // The fifth request is beyond the dispatch budget. The sixth has already
+    // started in the same recv; only the seventh starts after the first reply.
+    send_all(fd, action + request(2) + request(3) + request(4) + action + action.substr(0, 10));
+    EXPECT_EQ(receive(fd)["id"], 1);
+    send_all(fd, action.substr(10) + action);
+    for (int id = 2; id <= 4; ++id) {
+        EXPECT_EQ(receive(fd)["id"], id);
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto duplicate = receive(fd);
+        EXPECT_EQ(duplicate["id"], 1);
+        EXPECT_EQ(duplicate["error"]["code"], "invalid_request");
+    }
+    EXPECT_EQ(receive(fd)["ok"], true);
+    EXPECT_EQ(calls, 5);
+}
+
+TEST_F(IpcFixture, ReadsRequestsWhileLargeReplyIsOnlyPartlyWritten) {
+    int handled = 0;
+    const std::string payload(128 * 1024, 'x');
+    server->on_automation(
+        [&](int peer, std::string_view, const IpcJson &) -> IpcResult {
+            const int size = 4096;
+            EXPECT_EQ(setsockopt(peer, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+            ++handled;
+            return IpcJson(payload);
+        },
+        {});
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    const auto action = request(1, "automation.status");
+    send_all(fd, action);
+    int waiting = 0;
+    for (int round = 0; !waiting && round < 10; ++round) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 1), 0);
+        ASSERT_EQ(ioctl(fd, FIONREAD, &waiting), 0);
+    }
+    ASSERT_GT(waiting, 0);
+    ASSERT_LT(static_cast<std::size_t>(waiting), payload.size());
+    send_all(fd, action + request(2));
+    // Leave the send buffer full until the independent action has executed.
+    for (int round = 0; !calls && round < 10; ++round) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 1), 0);
+    }
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(receive(fd)["result"], payload);
+    EXPECT_EQ(receive(fd)["error"]["code"], "invalid_request");
+    EXPECT_EQ(receive(fd)["id"], 2);
+    EXPECT_EQ(handled, 1);
+}
+
 TEST_F(IpcFixture, RejectsBadEnvelopesArgumentsAndAbsentMethods) {
     const int fd = connect_to();
     ASSERT_GE(fd, 0);
@@ -288,21 +344,89 @@ TEST_F(IpcFixture, RejectsExcessNestingAndOversizedRecordsWithBoundedReplies) {
     EXPECT_EQ(recv(fd, &byte, 1, 0), 0);
 }
 
-TEST_F(IpcFixture, BoundedPipelineStillMakesProgress) {
+TEST_F(IpcFixture, CoalescedBurstYieldsToOtherLoopWorkAndDrainsInOrder) {
+    struct Probe {
+        int handled = 0;
+        int seen_by_idle = 0;
+    } probe;
+    server->on_automation(
+        [&](int, std::string_view, const IpcJson &) -> IpcResult {
+            if (++probe.handled == 1) {
+                EXPECT_NE(wl_event_loop_add_idle(
+                              loop,
+                              [](void *data) {
+                                  auto &probe = *static_cast<Probe *>(data);
+                                  probe.seen_by_idle = probe.handled;
+                              },
+                              &probe),
+                          nullptr);
+            }
+            return IpcJson::object();
+        },
+        {});
     const int fd = connect_to();
     ASSERT_GE(fd, 0);
     std::string burst;
-    for (std::uint64_t id = 1; id <= 45; ++id) {
-        burst += request(id);
+    for (int id = 1; id <= 24; ++id) {
+        burst += request(id, "automation.status");
     }
-    send_all(fd, burst);
-    ASSERT_EQ(wl_event_loop_dispatch(loop, 0), 0);
-    ASSERT_EQ(wl_event_loop_dispatch(loop, 0), 0);
-    EXPECT_EQ(calls, 32);
-    for (std::uint64_t id = 1; id <= 45; ++id) {
+    send_all(fd, burst + R"({"id":25)");
+    ASSERT_EQ(shutdown(fd, SHUT_WR), 0);
+    for (int id = 1; id <= 24; ++id) {
         EXPECT_EQ(receive(fd)["id"], id);
     }
-    EXPECT_EQ(calls, 45);
+    auto tail = receive(fd);
+    EXPECT_EQ(tail["id"], 25);
+    EXPECT_EQ(tail["error"]["code"], "invalid_request");
+    EXPECT_GE(probe.seen_by_idle, 1);
+    EXPECT_LE(probe.seen_by_idle, 4);
+    EXPECT_EQ(probe.handled, 24);
+}
+
+TEST_F(IpcFixture, BufferedPeersYieldBetweenContinuations) {
+    struct Probe {
+        std::map<int, int> handled;
+        std::map<int, int> at_marker;
+        bool scheduled = false;
+    } probe;
+    server->on_automation(
+        [&](int peer, std::string_view, const IpcJson &) -> IpcResult {
+            ++probe.handled[peer];
+            // Make unrelated work ready from inside a continuation, while
+            // both peers still have complete records pending in userspace.
+            if (!probe.scheduled && probe.handled[peer] == 5) {
+                probe.scheduled = true;
+                EXPECT_NE(wl_event_loop_add_idle(
+                              loop,
+                              [](void *data) {
+                                  auto &probe = *static_cast<Probe *>(data);
+                                  probe.at_marker = probe.handled;
+                              },
+                              &probe),
+                          nullptr);
+            }
+            return IpcJson::object();
+        },
+        {});
+    const int first = connect_to();
+    const int second = connect_to();
+    ASSERT_GE(first, 0);
+    ASSERT_GE(second, 0);
+    std::string burst;
+    for (int id = 1; id <= 24; ++id) {
+        burst += request(id, "automation.status");
+    }
+    send_all(first, burst);
+    send_all(second, burst);
+    for (int id = 1; id <= 24; ++id) {
+        EXPECT_EQ(receive(first)["id"], id);
+        EXPECT_EQ(receive(second)["id"], id);
+    }
+    ASSERT_EQ(probe.at_marker.size(), 2);
+    for (const auto &[peer, count] : probe.at_marker) {
+        EXPECT_GE(count, 1);
+        EXPECT_LE(count, 8);
+    }
 }
 
 TEST_F(IpcFixture, QueuesSubscriptionReplyBeforeEventsAndTracksSnapshotWatermark) {
@@ -469,6 +593,13 @@ TEST_F(IpcFixture, DeferredPipelineStaysBoundedWithoutDisconnectingOrStarvingOth
     send_all(fd, burst);
     send_all(other, request(99));
     EXPECT_EQ(receive(other)["id"], 99);
+    // All input fits in one recv, but there are no writable replies and
+    // the client sends no more data. Buffered work must wake itself.
+    for (int round = 0; pending.size() < 32 && round < 100; ++round) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 5), 0);
+    }
+    ASSERT_EQ(pending.size(), 32);
+    ASSERT_EQ(wl_event_loop_dispatch(loop, 5), 0);
     ASSERT_EQ(pending.size(), 32);
     ASSERT_EQ(shutdown(fd, SHUT_WR), 0);
     pending[0](IpcJson{{"path", "/state/first.jsonl"}});

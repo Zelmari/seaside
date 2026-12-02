@@ -243,7 +243,7 @@ core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
-   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp'],
+    'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib],
   link_with: work_foundation,
@@ -753,6 +753,15 @@ test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], t
 test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
   suite: ['integration', 'part13'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.1'},
+)
+workspace_runtime_tests = executable(
+  'seaside-workspace-runtime-tests', 'tests/unit/workspace_runtime_test.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [gtest, wayland_server, threads], link_with: core,
+  link_args: ['-Wl,--wrap=unlinkat', '-Wl,--wrap=socketpair'], install: false,
+)
+test('part13-workspace-runtime', workspace_runtime_tests, suite: ['unit', 'part13'], timeout: 15,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.1'},
 )
 test('part13-background-automation', part4_fixture, args: ['background-automation'],
   suite: ['integration', 'part13'], timeout: 30,

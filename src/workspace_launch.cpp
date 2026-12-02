@@ -1,8 +1,7 @@
 #include "workspace_launch.hpp"
+#include "workspace_runtime.hpp"
 
 #include <cerrno>
-#include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -20,19 +19,14 @@ struct ClientState {
     } registration;
     wl_client *client = nullptr;
     WorkspaceId workspace;
-    std::string runtime;
+    WorkspaceRuntime runtime;
     wl_event_source *timeout = nullptr;
     WorkspaceLaunchCompletion complete;
 
-    ~ClientState() noexcept try {
+    ~ClientState() noexcept {
         if (timeout) {
             wl_event_source_remove(timeout);
         }
-        if (!runtime.empty()) {
-            std::error_code error;
-            std::filesystem::remove_all(runtime, error);
-        }
-    } catch (...) {
     }
 
     void finish(WorkspaceLaunchResult result) noexcept {
@@ -77,11 +71,11 @@ connect_workspace_client(wl_display *display, WorkspaceId workspace, std::string
     auto state = std::make_unique<ClientState>();
     state->workspace = workspace;
     if (!runtime.empty()) {
-        runtime += "/launch-XXXXXX";
-        if (!mkdtemp(runtime.data())) {
-            return std::unexpected(errno);
+        auto created = WorkspaceRuntime::create(display, std::move(runtime));
+        if (!created) {
+            return std::unexpected(created.error());
         }
-        state->runtime = std::move(runtime);
+        state->runtime = std::move(*created);
     }
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0) {
@@ -97,7 +91,7 @@ connect_workspace_client(wl_display *display, WorkspaceId workspace, std::string
     state->client = client;
     state->registration = {{.link = {}, .notify = destroy_client}, state.get()};
     wl_client_add_destroy_late_listener(client, &state->registration.listener);
-    const WorkspaceConnection connection{client, sockets[1], state->runtime};
+    const WorkspaceConnection connection{client, sockets[1], state->runtime.path()};
     state.release();
     return connection;
 }
