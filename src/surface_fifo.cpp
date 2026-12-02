@@ -12,6 +12,7 @@
 extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_subcompositor.h>
 }
 
 namespace seaside {
@@ -59,6 +60,7 @@ void reselect(SurfaceFifo *fifo) {
         wl_list_remove(&fifo->output_link);
         wl_list_init(&fifo->output_link);
         fifo->submitted = false;
+        wl_event_source_timer_update(fifo->watchdog, 0);
         defer(fifo);
     }
 }
@@ -147,7 +149,7 @@ void dispatch(void *data) {
         }
         state->locked = false;
         --fifo->locks;
-        wlr_surface_unlock_cached(surface, head->seq);
+        unlock_paced_commit(surface, head->seq);
     }
 }
 
@@ -165,8 +167,12 @@ void defer(SurfaceFifo *fifo) {
 void on_client_commit(wl_listener *listener, void *) {
     SurfaceFifo *fifo = wl_container_of(listener, fifo, client_commit);
     auto *surface = fifo->synced.surface;
-    if (fifo->pending.wait && (fifo->barrier || !wl_list_empty(&surface->cached)) &&
-        !effectively_synchronized(surface)) {
+    const bool synced =
+        (fifo->pending.wait || fifo->pending.set) && effectively_synchronized(surface);
+    if (synced) {
+        guard_synchronized_commit(wlr_subsurface_try_from_wlr_surface(surface));
+    }
+    if (!synced && fifo->pending.wait && (fifo->barrier || !wl_list_empty(&surface->cached))) {
         wlr_surface_lock_pending(surface);
         fifo->pending.locked = true;
         ++fifo->locks;
@@ -191,7 +197,7 @@ void on_apply(wlr_surface_synced *synced) {
             arm_barrier(fifo);
         }
     }
-    if (fifo->current.set || fifo->locks) {
+    if ((fifo->barrier && wl_list_empty(&fifo->output_link)) || fifo->locks) {
         // Never unlock recursively from inside wlroots' cached-state walk.
         defer(fifo);
     }
@@ -318,7 +324,8 @@ bool create_fifo_manager(wl_display *display) {
     return wl_global_create(
         display, &wp_fifo_manager_v1_interface, 1, nullptr,
         [](wl_client *client, void *, uint32_t version, uint32_t id) {
-            auto *resource = wl_resource_create(client, &wp_fifo_manager_v1_interface, version, id);
+            auto *resource = wl_resource_create(client, &wp_fifo_manager_v1_interface,
+                                                static_cast<int>(version), id);
             if (resource) {
                 wl_resource_set_implementation(resource, &manager_impl, nullptr, nullptr);
             } else {
@@ -336,7 +343,9 @@ void FifoOutput::init(wlr_scene_output *scene_output) {
 void FifoOutput::unavailable() {
     SurfaceFifo *fifo, *next;
     wl_list_for_each_safe(fifo, next, &barriers, output_link) {
-        clear_barrier(fifo);
+        // Scene visibility is recomputed after output destroy/disable. A
+        // surface still visible on another head needs that head's latch.
+        reselect(fifo);
     }
 }
 
@@ -360,8 +369,13 @@ void FifoOutput::submitted(uint32_t seq) {
 void FifoOutput::presented(uint32_t seq, bool success) {
     SurfaceFifo *fifo, *next;
     wl_list_for_each_safe(fifo, next, &barriers, output_link) {
-        if (fifo->submitted && fifo->output_seq == seq && success) {
-            clear_barrier(fifo);
+        if (fifo->submitted && fifo->output_seq == seq) {
+            if (success) {
+                clear_barrier(fifo);
+            } else {
+                fifo->submitted = false;
+                wlr_output_schedule_frame(viewport->output);
+            }
         }
     }
 }

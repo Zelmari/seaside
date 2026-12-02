@@ -199,6 +199,7 @@ struct Client {
     zwlr_layer_shell_v1 *layers = nullptr;
     wl_data_device_manager *data_devices = nullptr;
     bool clipboard_control_available = false;
+    bool fifo_available = false, commit_timing_available = false;
     wl_seat *seat = nullptr;
     wl_keyboard *keyboard = nullptr;
     wl_pointer *pointer = nullptr;
@@ -444,6 +445,10 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
             wl_registry_bind(registry, name, &wl_data_device_manager_interface, 3));
     } else if (std::strcmp(interface, "zwlr_data_control_manager_v1") == 0) {
         client.clipboard_control_available = true;
+    } else if (std::strcmp(interface, "wp_fifo_manager_v1") == 0) {
+        client.fifo_available = true;
+    } else if (std::strcmp(interface, "wp_commit_timing_manager_v1") == 0) {
+        client.commit_timing_available = true;
     } else if (std::strcmp(interface, wl_seat_interface.name) == 0 && version >= 5) {
         if (++client.seat_globals == client.seat_index) {
             client.seat =
@@ -835,7 +840,7 @@ bool run_workspace_launch(const Fixture &fixture) {
     Client app;
     REQUIRE(connection.connect_background(app, 2, [result](auto reply) { *result = reply; }));
     REQUIRE(!app.layers && !app.activation && !app.clipboard_control_available);
-    REQUIRE(app.data_devices);
+    REQUIRE(app.data_devices && app.fifo_available && app.commit_timing_available);
     REQUIRE(connection.open(app));
     REQUIRE(!*result && desktop.keyboard_window() == foreground_id);
     REQUIRE(windows.state().workspace(2)->windows.size() == 1);

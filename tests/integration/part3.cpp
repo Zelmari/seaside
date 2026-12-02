@@ -1,3 +1,4 @@
+#include "commit-timing-v1-client-protocol.h"
 #include "fifo-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "part3_bridge.hpp"
@@ -79,6 +80,9 @@ struct Client {
     wp_fractional_scale_manager_v1 *fractional_scale = nullptr;
     wp_presentation *presentation = nullptr;
     wp_fifo_manager_v1 *fifo_manager = nullptr;
+    wp_commit_timing_manager_v1 *timing = nullptr;
+    uint64_t not_before_ns = 0;
+    bool early = false;
     xdg_surface *xdg = nullptr;
     unsigned configures = 0;
     unsigned frames = 0;
@@ -109,10 +113,12 @@ const wp_fractional_scale_v1_listener scale_listener{.preferred_scale = preferre
 
 void sync_output(void *, struct wp_presentation_feedback *, wl_output *) {}
 
-void frame_presented(void *data, struct wp_presentation_feedback *feedback, std::uint32_t,
-                     std::uint32_t, std::uint32_t nanoseconds, std::uint32_t, std::uint32_t,
+void frame_presented(void *data, struct wp_presentation_feedback *feedback, std::uint32_t high,
+                     std::uint32_t low, std::uint32_t nanoseconds, std::uint32_t, std::uint32_t,
                      std::uint32_t, std::uint32_t) {
     auto &client = *static_cast<Client *>(data);
+    const uint64_t seconds = (static_cast<uint64_t>(high) << 32) | low;
+    client.early |= seconds * 1'000'000'000 + nanoseconds < client.not_before_ns;
     client.presented += nanoseconds < 1'000'000'000;
     wp_presentation_feedback_destroy(feedback);
 }
@@ -136,6 +142,10 @@ void registry_global(void *data, wl_registry *registry, std::uint32_t name, cons
         client.shell =
             static_cast<xdg_wm_base *>(wl_registry_bind(registry, name, &xdg_wm_base_interface, 6));
         xdg_wm_base_add_listener(client.shell, &shell_listener, nullptr);
+    } else if (client.test_display_protocols &&
+               std::strcmp(interface, wp_commit_timing_manager_v1_interface.name) == 0) {
+        client.timing = static_cast<wp_commit_timing_manager_v1 *>(
+            wl_registry_bind(registry, name, &wp_commit_timing_manager_v1_interface, 1));
     } else if (client.test_display_protocols &&
                std::strcmp(interface, wp_fifo_manager_v1_interface.name) == 0) {
         client.fifo_manager = static_cast<wp_fifo_manager_v1 *>(
@@ -250,6 +260,18 @@ template <class Predicate> bool wait_for(Client &client, Predicate ready) {
 // Submit the whole chain in one flush. Replacing the current state before
 // latching would cause wp_presentation to discard the earlier feedback.
 bool fifo_chain(Client &client, wl_surface *surface, wl_buffer *buffer) {
+    timespec now{};
+    if (!client.timing || !client.presentation_clock ||
+        clock_gettime(static_cast<clockid_t>(*client.presentation_clock), &now) != 0) {
+        return false;
+    }
+    client.not_before_ns =
+        static_cast<uint64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec + 80'000'000;
+    const uint64_t seconds = client.not_before_ns / 1'000'000'000;
+    auto *timer = wp_commit_timing_manager_v1_get_timer(client.timing, surface);
+    wp_commit_timer_v1_set_timestamp(timer, seconds >> 32, seconds,
+                                     client.not_before_ns % 1'000'000'000);
+    wp_commit_timer_v1_destroy(timer);
     auto *fifo = wp_fifo_manager_v1_get_fifo(client.fifo_manager, surface);
     const unsigned start = client.presented;
     for (unsigned i = 0; i < 3; ++i) {
@@ -273,7 +295,7 @@ bool fifo_chain(Client &client, wl_surface *surface, wl_buffer *buffer) {
     }
     return wait_for(client,
                     [&] { return client.presented == start + 2 || client.feedback_discarded; }) &&
-           !client.feedback_discarded;
+           !client.feedback_discarded && !client.early;
 }
 
 bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_fd,
@@ -384,6 +406,9 @@ bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_
         wp_fractional_scale_manager_v1_destroy(client.fractional_scale);
         wp_presentation_destroy(client.presentation);
         wp_fifo_manager_v1_destroy(client.fifo_manager);
+        if (client.timing) {
+            wp_commit_timing_manager_v1_destroy(client.timing);
+        }
     }
     if (hold) {
         const unsigned char result = passed;

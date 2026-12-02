@@ -89,7 +89,7 @@ idle_inhibit_code = custom_target(
 display_protocols = {}
 pacing_server = []
 pacing_client = []
-foreach name : ['fifo']
+foreach name : ['fifo', 'commit-timing']
   protocol = name + '-v1'
   xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging' / name / (protocol + '.xml')
   pacing_server += custom_target(protocol + '-server-header', input: xml, output: protocol + '-server-protocol.h',
@@ -256,7 +256,7 @@ core = static_library(
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
    'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/surface_fifo.cpp',
-   'src/subsurface_snapshot.cpp', pacing_server],
+   'src/subsurface_snapshot.cpp', 'src/commit_timing.cpp', pacing_server],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib],
   link_with: work_foundation,
