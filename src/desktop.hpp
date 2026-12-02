@@ -81,9 +81,18 @@ class Desktop final {
         std::pair<int, int> delta(double target_x, double target_y) const noexcept;
     };
     struct OpeningWindow {
-        WindowId id;
-        WindowRect geometry;
-        std::uint32_t serial;
+        OpeningWindow(Desktop &desktop, WorkspaceId workspace)
+            : desktop(desktop), workspace(workspace) {}
+        ~OpeningWindow();
+        OpeningWindow(const OpeningWindow &) = delete;
+        OpeningWindow &operator=(const OpeningWindow &) = delete;
+
+        Desktop &desktop;
+        WorkspaceId workspace;
+        wl_event_source *deadline = nullptr;
+        WindowId id = 0;
+        WindowRect geometry{};
+        std::uint32_t serial = 0;
     };
     struct PresentedWindow {
         WindowRect geometry;
@@ -118,7 +127,6 @@ class Desktop final {
     std::map<WindowId, PresentedWindow> presented_;
     std::map<WorkspaceId, OpeningWindow> opening_;
     std::set<WindowId> fitting_;
-    wl_event_source *opening_deadline_ = nullptr;
     TtyInput *input_ = nullptr;
     std::optional<Drag> drag_;
     std::optional<PointerPosition> pointer_;

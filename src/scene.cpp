@@ -373,8 +373,8 @@ std::uint32_t Scene::configure_tiled_window(std::uint64_t id,
     return seaside_scene_configure_tiled_window(bridge_.get(), id, geometry);
 }
 
-std::uint32_t Scene::window_commit_serial(std::uint64_t id) const noexcept {
-    return seaside_scene_window_commit_serial(bridge_.get(), id);
+bool Scene::window_size_pending(std::uint64_t id) const noexcept {
+    return seaside_scene_window_size_pending(bridge_.get(), id);
 }
 
 seaside_scene_rect Scene::window_content_geometry(std::uint64_t id) const noexcept {

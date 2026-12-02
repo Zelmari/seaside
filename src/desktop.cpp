@@ -89,10 +89,13 @@ Desktop::Desktop(Scene &scene, const Config &config)
         this);
 }
 
-Desktop::~Desktop() noexcept {
-    if (opening_deadline_) {
-        wl_event_source_remove(opening_deadline_);
+Desktop::OpeningWindow::~OpeningWindow() {
+    if (deadline) {
+        wl_event_source_remove(deadline);
     }
+}
+
+Desktop::~Desktop() noexcept {
     if (frame_paced_resize_) {
         scene_.set_before_frame(nullptr, nullptr);
     }
@@ -217,8 +220,10 @@ void Desktop::apply_config(const Config &config) noexcept try {
     scene_.set_border_colors(config.window.active_border_color,
                              config.window.inactive_border_color);
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
-    windows_.apply_layout_config(config);
-    project_all();
+    if (windows_.apply_layout_config(config)) {
+        opening_.clear();
+    }
+    project();
 } catch (...) {
     failed_ = true;
 }
@@ -255,10 +260,7 @@ void Desktop::on_layer_changed(void *self) noexcept {
 }
 
 void Desktop::project_all() {
-    if (!opening_.empty()) {
-        opening_.clear();
-        wl_event_source_timer_update(opening_deadline_, 0);
-    }
+    opening_.clear();
     project();
 }
 
@@ -273,9 +275,6 @@ void Desktop::project(WindowId resize, bool geometry_only) {
                    !view.tile_layout || !same_size(view.geometry, target.geometry);
         })) {
         geometry_only = false;
-        if (opening_.empty()) {
-            wl_event_source_timer_update(opening_deadline_, 0);
-        }
     }
     if (drag_) {
         const auto view = windows_.view(drag_->window);
@@ -343,7 +342,11 @@ void Desktop::project(WindowId resize, bool geometry_only) {
             continue;
         }
         const auto view = windows_.view(id);
-        auto geometry = view.geometry;
+        // An initialized toplevel can still be drawing its first buffer while
+        // another map changes the layout. Keep its predicted configure tiled.
+        const auto preview =
+            state.initialized && !state.mapped ? windows_.initial_tile_geometry(id) : std::nullopt;
+        auto geometry = preview.value_or(view.geometry);
         // On its first transition out of tiling the client may have no saved
         // ordinary size. Keep it in place while asking it for that size.
         const bool choose_floating_size =
@@ -367,10 +370,18 @@ void Desktop::project(WindowId resize, bool geometry_only) {
             (shown == presented_.end() || !same_size(geometry, shown->second.geometry))) {
             fitting_.insert(id);
         }
-        if (fitting_.contains(id) &&
-            (view.maximized || view.fullscreen ||
-             same_size(geometry, from_scene(scene_.window_content_geometry(id))))) {
-            fitting_.erase(id);
+        if (fitting_.contains(id)) {
+            // The current buffer can match again before a superseded resize
+            // finishes. Keep fitting through the new tile-size configure.
+            const bool changing_tile_size =
+                view.tile_layout &&
+                ((shown != presented_.end() && !same_size(shown->second.geometry, geometry)) ||
+                 scene_.window_size_pending(id));
+            if (view.maximized || view.fullscreen ||
+                (!changing_tile_size &&
+                 same_size(geometry, from_scene(scene_.window_content_geometry(id))))) {
+                fitting_.erase(id);
+            }
         }
         const bool fitted = view.visible && fitting_.contains(id);
         scene_.place_window(
@@ -387,7 +398,7 @@ void Desktop::project(WindowId resize, bool geometry_only) {
                 .maximized = view.maximized,
                 .fullscreen = view.fullscreen,
                 .stretch_fullscreen = fullscreen_aspect_ == FullscreenAspect::stretch,
-                .tiled = view.tile_layout,
+                .tiled = view.tile_layout || preview.has_value(),
                 .resize = id == resize,
                 .resizing = drag_ && drag_->started && drag_->resize && drag_->window == id,
                 .fit_resize_buffer = fitted,
@@ -445,7 +456,7 @@ bool Desktop::stage_opening(WindowId id) {
     const auto pending = opening_.find(workspace);
     const bool was_waiting = pending != opening_.end() && pending->second.id == id;
     const bool ready = same_size(geometry, from_scene(scene_.window_content_geometry(id))) &&
-                       (!was_waiting || includes_serial(scene_.window_commit_serial(id), serial));
+                       (!was_waiting || !scene_.window_size_pending(id));
     bool has_previous_tile = false;
     for (const auto candidate : windows_.state().workspace(workspace)->windows) {
         const auto tile = windows_.view(candidate);
@@ -474,37 +485,34 @@ bool Desktop::stage_opening(WindowId id) {
         finish_opening(workspace);
         return false;
     }
-    if (!opening_deadline_) {
-        opening_deadline_ = wl_event_loop_add_timer(scene_.event_loop(), on_opening_deadline, this);
-        if (!opening_deadline_) {
+    auto [record, inserted] = opening_.try_emplace(workspace, *this, workspace);
+    auto &target = record->second;
+    if (inserted) {
+        target.deadline =
+            wl_event_loop_add_timer(scene_.event_loop(), on_opening_deadline, &target);
+        if (!target.deadline ||
+            wl_event_source_timer_update(target.deadline, opening_timeout_ms) < 0) {
+            opening_.erase(record);
             return false;
         }
     }
-    // One stalled client must not delay a series of new windows indefinitely.
-    if (opening_.empty() &&
-        wl_event_source_timer_update(opening_deadline_, opening_timeout_ms) < 0) {
-        return false;
-    }
-    opening_[workspace] = {id, geometry, serial};
+    // Superseding the target on this workspace does not extend its deadline.
+    target.id = id;
+    target.geometry = geometry;
+    target.serial = serial;
     return true;
 }
 
 bool Desktop::finish_opening(WorkspaceId workspace) {
-    if (!opening_.erase(workspace)) {
-        return false;
-    }
-    if (opening_.empty()) {
-        wl_event_source_timer_update(opening_deadline_, 0);
-    }
-    return true;
+    return opening_.erase(workspace) != 0;
 }
 
 int Desktop::on_opening_deadline(void *self) noexcept {
-    auto &desktop = *static_cast<Desktop *>(self);
+    auto &target = *static_cast<OpeningWindow *>(self);
+    auto &desktop = target.desktop;
     try {
-        if (!desktop.opening_.empty()) {
-            desktop.project_all();
-        }
+        desktop.finish_opening(target.workspace);
+        desktop.project();
     } catch (...) {
         desktop.failed_ = true;
     }
@@ -640,6 +648,16 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             return 0;
         }
         const auto current = windows_.view(event.id);
+        const auto shown = presented_.find(event.id);
+        const bool matches_placement =
+            shown != presented_.end() &&
+            same_size(shown->second.geometry, from_scene(event.geometry));
+        // A tile can return to its original size before the client draws an
+        // intervening configure. Fit that late buffer for as long as it is shown.
+        if (shown != presented_.end() && current.tile_layout && !matches_placement &&
+            scene_.window_size_pending(event.id) && fitting_.insert(event.id).second) {
+            scene_.set_fit_resize_buffer(event.id, true);
+        }
         if (const auto pending = opening_.find(entry->home_workspace);
             pending != opening_.end() && !limits_changed && current.tile_layout) {
             const auto &target = pending->second;
@@ -653,9 +671,8 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             return 0;
         }
         const bool was_fitting = fitting_.contains(event.id);
-        if (const auto shown = presented_.find(event.id);
-            was_fitting && shown != presented_.end() &&
-            same_size(shown->second.geometry, from_scene(event.geometry))) {
+        if (was_fitting && matches_placement &&
+            (!current.tile_layout || !scene_.window_size_pending(event.id))) {
             fitting_.erase(event.id);
             scene_.set_fit_resize_buffer(event.id, false);
         }
@@ -945,7 +962,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     if (focus_changed) {
         scene_.select_layer(nullptr);
     }
-    const auto subject = focus_changed && !resized ? windows_.focused_window().value_or(id) : id;
+    const auto subject = focus_changed && !resized ? windows_.focused_window().value_or(0) : id;
     project_window(subject, resized != 0, !had_drag && !focus_changed);
     return changed;
 } catch (...) {

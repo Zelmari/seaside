@@ -2629,9 +2629,9 @@ uint32_t seaside_scene_configure_tiled_window(struct seaside_scene_bridge *scene
     return view->size_configure_serial;
 }
 
-uint32_t seaside_scene_window_commit_serial(const struct seaside_scene_bridge *scene, uint64_t id) {
+bool seaside_scene_window_size_pending(const struct seaside_scene_bridge *scene, uint64_t id) {
     const struct scene_view *view = find_view(scene, id);
-    return view ? view->toplevel->base->current.configure_serial : 0;
+    return view && !configure_applied(view, view->size_configure_serial);
 }
 
 struct seaside_scene_rect

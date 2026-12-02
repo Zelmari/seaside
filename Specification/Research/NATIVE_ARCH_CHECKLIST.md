@@ -40,8 +40,11 @@ and the AMD display checks below remain open on physical hardware. [Hardening re
   tile should appear with the neighbor's current buffer fitted to its new
   bounds, even while the other output still shows its previous layout. Check
   pointer coordinates before and after the neighbor redraws. A wrong-size
-  newcomer may retain the previous layout until it redraws or the bounded
-  opening deadline expires.
+  newcomer may retain the previous layout until it redraws or its workspace's
+  90 ms deadline expires. Stagger two stalled openings. After the first
+  timeout, type on the still-held output: the visible old client should get
+  the key. Rotating the other output without changing this workspace's
+  bounds, primary assignment or tiled layout should leave its opening pending.
 - [ ] Resize a floating window with a child dialog. Drag to its size limit
   and reverse direction. Verify the window responds as soon as the requested
   size moves back within bounds, the dialog stays aligned and clickable, and

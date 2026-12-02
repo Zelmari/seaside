@@ -1477,7 +1477,7 @@ bool WindowManager::toggle_tiling(WindowId id) {
     return true;
 }
 
-void WindowManager::apply_layout_config(const Config &config) {
+bool WindowManager::apply_layout_config(const Config &config) {
     if (allow_edge_drag_ != config.window.allow_edge_drag) {
         cancel_active_move();
         allow_edge_drag_ = config.window.allow_edge_drag;
@@ -1491,7 +1491,7 @@ void WindowManager::apply_layout_config(const Config &config) {
     const bool rebuild = settings.kind != layout_settings_.kind;
     const bool changed_tiling = config.window.tiling != tiling_;
     if (settings == layout_settings_ && !changed_tiling) {
-        return;
+        return false;
     }
     cancel_active_move();
     if (rebuild || changed_tiling) {
@@ -1552,6 +1552,7 @@ void WindowManager::apply_layout_config(const Config &config) {
             }
         }
     }
+    return true;
 }
 
 bool WindowManager::move_window(WindowId id, Direction direction, int step) {
