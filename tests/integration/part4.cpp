@@ -1259,6 +1259,52 @@ bool run_edge_drag(const Fixture &fixture) {
     return true;
 }
 
+bool run_edge_preview_family(const Fixture &fixture) {
+    auto left = fixture.output();
+    auto right = fixture.output();
+    auto &desktop = fixture.desktop;
+    REQUIRE(left && right);
+    REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
+    Connection connection(fixture.display);
+    Client neighbor, parent, dialog, nested;
+    desktop.button(0, BTN_LEFT, true, 0, 200, 45);
+    REQUIRE(connection.connect(neighbor) && connection.open(neighbor));
+    REQUIRE(connection.attach(neighbor, 160, 90, true, green));
+    const auto neighbor_id = desktop.keyboard_window();
+    desktop.button(0, BTN_LEFT, true, 0, 40, 45);
+    REQUIRE(connection.connect(parent) && connection.open(parent));
+    REQUIRE(connection.attach(parent, 50, 40, true, red));
+    const auto parent_id = desktop.keyboard_window();
+    REQUIRE(parent_id && neighbor_id);
+    REQUIRE(connection.connect_sibling(dialog, parent) && connection.open(dialog));
+    xdg_toplevel_set_parent(dialog.toplevel, parent.toplevel);
+    REQUIRE(connection.attach(dialog, 24, 20));
+    REQUIRE(connection.connect_sibling(nested, parent) && connection.open(nested));
+    xdg_toplevel_set_parent(nested.toplevel, dialog.toplevel);
+    REQUIRE(connection.attach(nested, 10, 8, true, blue));
+    const auto nested_id = desktop.keyboard_window();
+    REQUIRE(nested_id && nested_id != parent_id);
+
+    const auto parent_box = desktop.windows().view(*parent_id).geometry;
+    const double x = parent_box.x + 2, y = parent_box.y + 2;
+    REQUIRE(begin_drag(fixture, *parent_id, BTN_LEFT, x, y));
+    desktop.motion(172, y);
+    const auto before = fixture.scene.snapshot().window_placements;
+    desktop.motion(200, y);
+    REQUIRE(fixture.scene.snapshot().window_placements - before == 3);
+    const auto child_box = desktop.windows().view(*nested_id).geometry;
+    REQUIRE(child_box.x > 200 && hit(fixture.scene, child_box, *nested_id));
+    REQUIRE(wait_pixel(connection, nested, right.get(), child_box.x - 160 + 2, child_box.y + 2,
+                       blue));
+    REQUIRE(wait_pixel(connection, neighbor, right.get(), 15, y, green));
+    desktop.cancel_drag();
+    REQUIRE(desktop.windows().view(*parent_id).geometry == parent_box);
+    REQUIRE(wait_pixel(connection, neighbor, right.get(), child_box.x - 160 + 2, child_box.y + 2,
+                       green));
+    return true;
+}
+
 bool pump_frames(Connection &connection, Client &client) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(35);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -3858,7 +3904,11 @@ bool run_dwindle(const Fixture &fixture) {
     REQUIRE(begin_drag(fixture, b, BTN_LEFT, resized_b.x + 3, 45));
     desktop.motion(14, 45);
     REQUIRE(windows.view(a).geometry == full);
-    desktop.button(0, BTN_LEFT, false, super, 14, 45);
+    const auto detached = fixture.scene.snapshot().window_placements;
+    desktop.motion(16, 45);
+    REQUIRE(fixture.scene.snapshot().window_placements - detached == 1);
+    REQUIRE(windows.view(a).geometry == full && !windows.view(b).tile_layout);
+    desktop.button(0, BTN_LEFT, false, super, 16, 45);
     const auto reinserted_a = windows.view(a).geometry;
     const auto reinserted_b = windows.view(b).geometry;
     REQUIRE(reinserted_b.x < reinserted_a.x);
@@ -4251,9 +4301,12 @@ int main(int argc, char **argv) {
         transaction.window.border_width = 0;
         auto edge_drag = transaction;
         edge_drag.window.allow_edge_drag = true;
+        auto floating_edge_drag = edge_drag;
+        floating_edge_drag.window.tiling = false;
         config.window.gaps_outer = 4;
         config.window.gaps_inner = 6;
         return run_fixture(config, run_dwindle) && run_fixture(edge_drag, run_edge_drag) &&
+                       run_fixture(floating_edge_drag, run_edge_preview_family) &&
                        run_fixture(transaction, run_tile_popup) &&
                        run_fixture(transaction, run_opening_transaction) &&
                        run_fixture(transaction, run_workspace_during_opening) &&

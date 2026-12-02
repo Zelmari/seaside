@@ -260,9 +260,9 @@ void Desktop::on_layer_changed(void *self) noexcept {
     }
 }
 
-void Desktop::project(WindowId resize, bool geometry_only) {
+void Desktop::project(WindowId resize, WindowId family) {
     if (!opening_.empty()) {
-        geometry_only = false;
+        family = 0;
         opening_.clear();
         wl_event_source_timer_update(opening_deadline_, 0);
     }
@@ -270,7 +270,7 @@ void Desktop::project(WindowId resize, bool geometry_only) {
         const auto view = windows_.view(drag_->window);
         if (!view.visible || view.maximized || view.fullscreen || (drag_->client && view.tiled) ||
             (drag_->resize && drag_->tiled != view.tile_layout)) {
-            geometry_only = false;
+            family = 0;
             discard_drag();
         }
     }
@@ -282,7 +282,7 @@ void Desktop::project(WindowId resize, bool geometry_only) {
         const auto work = from_scene(
             scene_.layer_work_area(handle, to_scene(*bounds), windows_.has_fullscreen(record.id)));
         if (record.work != work) {
-            geometry_only = false;
+            family = 0;
             discard_drag();
             if (!windows_.update_output(record.id, *bounds, work)) {
                 failed_ = true;
@@ -296,13 +296,8 @@ void Desktop::project(WindowId resize, bool geometry_only) {
     const auto *dragged =
         drag_ && drag_->started && drag_->resize ? windows_.state().window(drag_->window) : nullptr;
     auto *layer_focus = scene_.layer_keyboard_focus(focused_output_handle());
-    // Resizing an ordinary floating window can also move dialogs anchored
-    // to it (including nested dialogs). Tiled resizes redistribute a layout.
-    const bool floating_resize = geometry_only && resized && !windows_.view(resize).tiled;
-    for (const auto &[id, state] : windows_.state().windows()) {
-        if (floating_resize && id != resize && !windows_.is_descendant(id, resize)) {
-            continue;
-        }
+    const auto place = [&](const WindowState &state) {
+        const WindowId id = state.id;
         const auto view = windows_.view(id);
         const auto output = windows_.window_output(id);
         auto geometry = view.geometry;
@@ -366,6 +361,20 @@ void Desktop::project(WindowId resize, bool geometry_only) {
         } else {
             presented_.erase(id);
             fitting_.erase(id);
+        }
+    };
+    if (family && !(resize && windows_.view(resize).tiled)) {
+        // Descendants follow the moving geometry, including nested dialogs. They share the
+        // parent's home workspace even when the family is displayed on a pinned workspace.
+        const auto home = windows_.state().window(family)->home_workspace;
+        for (const auto id : windows_.state().workspace(home)->windows) {
+            if (id == family || windows_.is_descendant(id, family)) {
+                place(*windows_.state().window(id));
+            }
+        }
+    } else {
+        for (const auto &[id, state] : windows_.state().windows()) {
+            place(state);
         }
     }
     update_keyboard_focus(layer_focus, focused);
@@ -899,7 +908,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     if (focus_changed) {
         scene_.select_layer(nullptr);
     }
-    project(resized, !had_drag && !focus_changed);
+    project(resized, !had_drag && !focus_changed ? resized : 0);
     return changed;
 } catch (...) {
     failed_ = true;
@@ -1112,7 +1121,7 @@ void Desktop::apply_drag_motion(double x, double y) {
                                horizontal == Direction::left, vertical == Direction::up);
         if (changed) {
             drag_->started = true;
-            project(id, true);
+            project(id, id);
         }
         return;
     }
@@ -1121,6 +1130,7 @@ void Desktop::apply_drag_motion(double x, double y) {
     }
     drag_->x += dx;
     drag_->y += dy;
+    const bool continuing = drag_->started && !windows_.focus_cycle_active();
     if (!drag_->started) {
         if (!windows_.begin_move(id)) {
             discard_drag();
@@ -1129,7 +1139,9 @@ void Desktop::apply_drag_motion(double x, double y) {
         drag_->started = true;
     }
     if (windows_.move_window_by(id, dx, dy)) {
-        project();
+        // Detachment reflows the layout and starting an edge preview changes its layer.
+        // Between that placement and drop/cancel, only this subtree follows the pointer.
+        project(0, continuing ? id : 0);
     }
 }
 

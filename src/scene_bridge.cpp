@@ -2520,6 +2520,7 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
         return;
     }
     struct seaside_scene_window_placement previous = view->placement;
+    ++scene->snapshot.window_placements;
     view->placement = *placement;
     const struct seaside_scene_rect box = placement->geometry;
     if (previous.geometry.x != box.x || previous.geometry.y != box.y ||
