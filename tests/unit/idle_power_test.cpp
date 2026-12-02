@@ -265,6 +265,33 @@ TEST_F(IdleTrial, ShortenedExtendedAndDisabledTimeoutUseTheCurrentIdleTime) {
     EXPECT_EQ(changes_.size(), 8u);
 }
 
+TEST_F(IdleTrial, InputBurstPreservesDeadlineAndRearmsAnExhaustedWake) {
+    for (unsigned i = 0; i < 8000; ++i) {
+        now_ += 125us;
+        idle_->activity();
+    }
+    ASSERT_NO_FATAL_FAILURE(advance(15min - 1ms));
+    EXPECT_TRUE(changes_.empty());
+    ASSERT_NO_FATAL_FAILURE(advance(1ms));
+    ASSERT_EQ(changes_.size(), 2u);
+
+    rejection_target_ = &right_;
+    remaining_rejections_ = 2;
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    ASSERT_NO_FATAL_FAILURE(advance(250ms));
+    EXPECT_EQ(std::ranges::count(changes_, PowerChange{&right_, true}), 2);
+    now_ += 999ms;
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_EQ(changes_.size(), 5u);
+    now_ += 1ms;
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_EQ(std::ranges::count(changes_, PowerChange{&right_, true}), 3);
+    EXPECT_EQ(std::ranges::count(changes_, PowerChange{&left_, true}), 1);
+}
+
 TEST_F(IdleTrial, FullscreenOnEitherDisplayProtectsTheWholeSeat) {
     fullscreen_ = &left_;
     ASSERT_NO_FATAL_FAILURE(check());

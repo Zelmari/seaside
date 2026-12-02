@@ -206,6 +206,9 @@ void IdlePower::activity() noexcept {
         return;
     }
     const auto now = last_activity_ = now_();
+    if (!activity_needs_scan_) {
+        return;
+    }
     bool recheck = sleeping_;
     for (auto &[output, state] : outputs_) {
         if (state.retry &&
@@ -250,6 +253,10 @@ void IdlePower::update() {
     const auto expires = last_activity_ + timeout_;
     const bool counts_idle = timeout_ > 0min && !inhibited_;
     sleeping_ = counts_idle && now >= expires;
+    // Only update() can put an output to sleep or start a retry. Keep the
+    // conservative path until every power transition below has completed.
+    activity_needs_scan_ = true;
+    bool needs_attention = sleeping_;
     auto next = counts_idle && !sleeping_ ? expires : Clock::time_point::max();
     for (auto &[output, state] : outputs_) {
         if (state.sleeping == sleeping_) {
@@ -273,7 +280,9 @@ void IdlePower::update() {
         if (state.retry && !state.retry->exhausted) {
             next = std::min(next, state.retry->after);
         }
+        needs_attention |= state.sleeping || state.retry.has_value();
     }
+    activity_needs_scan_ = needs_attention;
 
     if (!check_queued_) {
         if (next == Clock::time_point::max()) {
