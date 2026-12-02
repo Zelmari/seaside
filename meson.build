@@ -87,6 +87,18 @@ idle_inhibit_code = custom_target(
   command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 display_protocols = {}
+pacing_server = []
+pacing_client = []
+foreach name : ['fifo']
+  protocol = name + '-v1'
+  xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging' / name / (protocol + '.xml')
+  pacing_server += custom_target(protocol + '-server-header', input: xml, output: protocol + '-server-protocol.h',
+    command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+  pacing_server += custom_target(protocol + '-private-code', input: xml, output: protocol + '-protocol.c',
+    command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+  pacing_client += custom_target(protocol + '-client-header', input: xml, output: protocol + '-client-protocol.h',
+    command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+endforeach
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1']
@@ -243,7 +255,8 @@ core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
-   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp'],
+   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/surface_fifo.cpp',
+   'src/subsurface_snapshot.cpp', pacing_server],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib],
   link_with: work_foundation,
@@ -257,6 +270,11 @@ blur_test = executable(
   link_with: core, install: false,
 )
 test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeout: 10)
+
+pacing_test = executable('seaside-surface-pacing', ['tests/integration/surface_pacing.cpp', pacing_client],
+  include_directories: include_directories('src'), dependencies: [wlroots, wayland_client, wayland_server, pixman],
+  link_with: core, install: false)
+test('surface-pacing', pacing_test, suite: 'integration', timeout: 10)
 
 capture_test = executable(
   'seaside-output-capture-test',
@@ -668,7 +686,7 @@ headless_fixture = executable(
 part3_fixture = executable(
   'seaside-part3-fixture',
   ['tests/integration/part3.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp',
-   xdg_shell_client_header, xdg_shell_private_code,
+   xdg_shell_client_header, xdg_shell_private_code, pacing_client,
    display_protocols['presentation-time'], display_protocols['fractional-scale-v1']],
   include_directories: include_directories('src', 'tests/integration'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, threads],

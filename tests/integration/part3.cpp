@@ -1,3 +1,4 @@
+#include "fifo-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "part3_bridge.hpp"
 #include "presentation-time-client-protocol.h"
@@ -77,6 +78,7 @@ struct Client {
     xdg_wm_base *shell = nullptr;
     wp_fractional_scale_manager_v1 *fractional_scale = nullptr;
     wp_presentation *presentation = nullptr;
+    wp_fifo_manager_v1 *fifo_manager = nullptr;
     xdg_surface *xdg = nullptr;
     unsigned configures = 0;
     unsigned frames = 0;
@@ -134,6 +136,10 @@ void registry_global(void *data, wl_registry *registry, std::uint32_t name, cons
         client.shell =
             static_cast<xdg_wm_base *>(wl_registry_bind(registry, name, &xdg_wm_base_interface, 6));
         xdg_wm_base_add_listener(client.shell, &shell_listener, nullptr);
+    } else if (client.test_display_protocols &&
+               std::strcmp(interface, wp_fifo_manager_v1_interface.name) == 0) {
+        client.fifo_manager = static_cast<wp_fifo_manager_v1 *>(
+            wl_registry_bind(registry, name, &wp_fifo_manager_v1_interface, 1));
     } else if (client.test_display_protocols &&
                std::strcmp(interface, wp_presentation_interface.name) == 0) {
         client.presentation = static_cast<wp_presentation *>(
@@ -241,6 +247,35 @@ template <class Predicate> bool wait_for(Client &client, Predicate ready) {
     return true;
 }
 
+// Submit the whole chain in one flush. Replacing the current state before
+// latching would cause wp_presentation to discard the earlier feedback.
+bool fifo_chain(Client &client, wl_surface *surface, wl_buffer *buffer) {
+    auto *fifo = wp_fifo_manager_v1_get_fifo(client.fifo_manager, surface);
+    const unsigned start = client.presented;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i != 0) {
+            wp_fifo_v1_wait_barrier(fifo);
+        }
+        if (i != 2) {
+            wp_fifo_v1_set_barrier(fifo);
+        }
+        if (i == 2) {
+            // Destroy before committing: pending and cached constraints survive.
+            wp_fifo_v1_destroy(fifo);
+        }
+        if (i != 1) {
+            auto *feedback = wp_presentation_feedback(client.presentation, surface);
+            wp_presentation_feedback_add_listener(feedback, &feedback_listener, &client);
+            wl_surface_attach(surface, buffer, 0, 0);
+            wl_surface_damage_buffer(surface, 0, 0, client_width, client_height);
+        }
+        wl_surface_commit(surface);
+    }
+    return wait_for(client,
+                    [&] { return client.presented == start + 2 || client.feedback_discarded; }) &&
+           !client.feedback_discarded;
+}
+
 bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_fd,
                      bool test_display_protocols) {
     if (unsetenv("WAYLAND_SOCKET") < 0) {
@@ -257,7 +292,8 @@ bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_
     wl_registry_add_listener(registry, &registry_listener, &client);
     if (wl_display_roundtrip(client.display) < 0 || !client.compositor || !client.shm ||
         !client.shell ||
-        (test_display_protocols && (!client.fractional_scale || !client.presentation))) {
+        (test_display_protocols &&
+         (!client.fractional_scale || !client.presentation || !client.fifo_manager))) {
         wl_display_disconnect(client.display);
         return false;
     }
@@ -300,6 +336,7 @@ bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_
     }
     const unsigned rounds = abrupt ? 1 : 2;
     for (unsigned i = 0; passed && i < rounds; i++) {
+        const unsigned presentations_before_map = client.presented;
         const unsigned activations_before_map = client.activations;
         auto *frame = wl_surface_frame(surface);
         wl_callback_add_listener(frame, &frame_listener, &client);
@@ -312,12 +349,15 @@ bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_
         wl_surface_commit(surface);
         passed = wait_for(client, [&] {
             return client.frames >= i + 1 &&
-                   (!test_display_protocols || client.presented >= i + 1 ||
+                   (!test_display_protocols || client.presented > presentations_before_map ||
                     client.feedback_discarded) &&
                    (!client.expect_focus || client.activations > activations_before_map);
         });
         if (abrupt) {
             break;
+        }
+        if (passed && test_display_protocols && i == 0) {
+            passed = fifo_chain(client, surface, buffer);
         }
         const unsigned configured = client.configures;
         xdg_toplevel_set_maximized(toplevel);
@@ -336,13 +376,14 @@ bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_
         passed && !client.invalid_configure && (client.activations != 0) == client.expect_focus;
     if (test_display_protocols) {
         passed = passed && client.presentation_clock == CLOCK_MONOTONIC &&
-                 client.preferred_scale == 150 && client.presented == rounds &&
+                 client.preferred_scale == 150 && client.presented == rounds + 2 &&
                  !client.feedback_discarded;
         std::printf("part8 client presentation events=%u preferred scale=%u discarded=%d\n",
                     client.presented, client.preferred_scale, client.feedback_discarded);
         wp_fractional_scale_v1_destroy(scale);
         wp_fractional_scale_manager_v1_destroy(client.fractional_scale);
         wp_presentation_destroy(client.presentation);
+        wp_fifo_manager_v1_destroy(client.fifo_manager);
     }
     if (hold) {
         const unsigned char result = passed;
@@ -615,7 +656,8 @@ bool run_round(bool abrupt, int stop_signal, bool hold = false,
              focus.focused == expected_focus_events && focus.cleared == expected_focus_events;
     passed = passed && snapshot.live_toplevels == 0 && snapshot.mapped_toplevels == 0 &&
              snapshot.map_events == expected && snapshot.unmap_events == expected &&
-             snapshot.destroyed_toplevels == 1 && snapshot.buffer_commits == expected &&
+             snapshot.destroyed_toplevels == 1 &&
+             snapshot.buffer_commits == expected + (test_display_protocols ? 3 : 0) &&
              snapshot.initial_configures == expected && !snapshot.failed &&
              pixels.black_frames > 0 && pixels.client_frames >= expected &&
              pixels.invalid_frames == 0;

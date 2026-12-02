@@ -4,6 +4,7 @@
 #include "layer_scene.hpp"
 #include "popup_grab.hpp"
 #include "scene_blur.hpp"
+#include "surface_fifo.hpp"
 #include "window_capture.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
@@ -173,6 +174,7 @@ enum class LutRequest { clean, pending, retry };
 
 struct scene_output {
     struct seaside_scene_bridge *owner;
+    seaside::FifoOutput fifo;
     struct wlr_scene_output *viewport;
     struct wlr_scene_buffer *wallpaper, *banner;
     struct wl_list link;
@@ -1608,6 +1610,9 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
     struct scene_output *view = wl_container_of(listener, view, commit);
     const struct wlr_output_event_commit *event =
         static_cast<const wlr_output_event_commit *>(data);
+    if ((event->state->committed & WLR_OUTPUT_STATE_ENABLED) && !event->state->enabled) {
+        view->fifo.unavailable();
+    }
     if (event->state->committed &
         (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED |
          WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)) {
@@ -1628,6 +1633,7 @@ static void output_present(struct wl_listener *listener, void *data) noexcept {
     struct scene_output *view = wl_container_of(listener, view, present);
     const struct wlr_output_event_present *event =
         static_cast<const wlr_output_event_present *>(data);
+    view->fifo.presented(event->commit_seq, event->presented);
     if (!view->pending_mode || event->commit_seq != view->pending_commit) {
         return;
     }
@@ -1815,7 +1821,7 @@ static bool commit_frame(struct scene_output *view) {
             view->tearing_window = candidate;
             view->scanout_tearing_rejected = view->composed_tearing_rejected = false;
         }
-        async = candidate && !*tearing_rejected;
+        async = candidate && !*tearing_rejected && wl_list_empty(&view->fifo.barriers);
         view->render_status.tearing_reason =
             candidate && *tearing_rejected ? "backend rejected asynchronous presentation" : nullptr;
     }
@@ -1844,6 +1850,9 @@ static bool commit_frame(struct scene_output *view) {
             view->render_status.night_light_applied = view->owner->night_light;
         }
         if (state.buffer) {
+            if (!async) {
+                view->fifo.submitted(output->commit_seq);
+            }
             view->pending_commit = output->commit_seq;
             view->pending_mode = scanout ? "scanout" : "composed";
             view->pending_tearing = async;
@@ -1913,6 +1922,7 @@ static void output_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct scene_output *output = wl_container_of(listener, output, destroy);
     struct seaside_scene_bridge *scene = output->owner;
+    output->fifo.finish();
     clear_output_blur(output);
     if (scene->layers) {
         seaside_layer_scene_remove_output(scene->layers, output->viewport->output);
@@ -2052,7 +2062,7 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
     scene->tearing = wlr_tearing_control_manager_v1_create(display, 1);
     scene->layers = seaside_layer_scene_create(display, scene->windows, scene->drag_icons);
     if (!scene->activation || !decoration_manager || !icon_manager || !scene->tearing ||
-        !scene->layers) {
+        !scene->layers || !seaside::create_fifo_manager(display)) {
         seaside_layer_scene_destroy(scene->layers);
         wlr_scene_node_destroy(&scene->scene->tree.node);
         return nullptr;
@@ -2260,6 +2270,7 @@ bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_out
         return false;
     }
     view->frame.notify = output_frame;
+    view->fifo.init(view->viewport);
     view->destroy.notify = output_destroy;
     view->commit.notify = output_commit;
     view->present.notify = output_present;
