@@ -11,6 +11,7 @@
 #include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
 
+#include <algorithm>
 #include <drm_fourcc.h>
 #include <glib.h>
 #include <limits.h>
@@ -34,6 +35,12 @@
 extern "C" {
 #include <wlr/backend/drm.h>
 #include <wlr/backend/headless.h>
+#include <wlr/config.h>
+#if WLR_HAS_GLES2_RENDERER
+#include <GLES2/gl2.h>
+#include <wlr/render/egl.h>
+#include <wlr/render/gles2.h>
+#endif
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pass.h>
@@ -2127,6 +2134,7 @@ struct frame_consumer {
     struct wlr_scene_buffer *buffer;
     struct wlr_linux_drm_syncobj_surface_v1_state *sync;
     bool sampled;
+    bool gles_read;
 };
 
 struct frame_consumers {
@@ -2134,9 +2142,25 @@ struct frame_consumers {
     bool failed;
 };
 
-static void mark_sampled(struct wl_listener *listener, void *) noexcept {
+static void mark_sampled(struct wl_listener *listener, void *data) noexcept {
     frame_consumer *item = wl_container_of(listener, item, sample);
     item->sampled = true;
+#if WLR_HAS_GLES2_RENDERER
+    const auto &event = *static_cast<wlr_scene_output_sample_event *>(data);
+    auto *output = event.output->output;
+    if (!event.direct_scanout && wlr_renderer_is_gles2(output->renderer)) {
+        // GLES has already issued this draw, but the pass hasn't exported
+        // its fence yet. Retain the merger even if that export later fails.
+        item->gles_read = true;
+        if (!event.release_timeline ||
+            !wlr_linux_drm_syncobj_v1_state_add_release_point(
+                item->sync, event.release_timeline, event.release_point, output->event_loop)) {
+            glFinish(); // output_sample runs inside the renderer's current pass
+        }
+    }
+#else
+    (void)data;
+#endif
 }
 
 static void prepare_frame_consumer(struct wlr_scene_buffer *buffer, int, int, void *data) noexcept {
@@ -2169,8 +2193,31 @@ static void prepare_frame_consumer(struct wlr_scene_buffer *buffer, int, int, vo
     *item = {.sample = {.link = {}, .notify = mark_sampled},
              .buffer = buffer,
              .sync = sync,
-             .sampled = false};
+             .sampled = false,
+             .gles_read = false};
 }
+
+#if WLR_HAS_GLES2_RENDERER
+static void finish_failed_gles_pass(struct wlr_scene_output *scene_output) {
+    // submit() restored its caller's context, possibly EGL_NO_CONTEXT.
+    // Drain the context that issued the draws before signaling the missing
+    // render point. On EGL failure leave the read queued: a later fence in
+    // this same renderer timeline also orders the failed pass's commands.
+    auto *egl = wlr_gles2_renderer_get_egl(scene_output->output->renderer);
+    const EGLDisplay display = wlr_egl_get_display(egl);
+    const EGLDisplay previous = eglGetCurrentDisplay();
+    const EGLContext context = eglGetCurrentContext();
+    const EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
+    if (eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, wlr_egl_get_context(egl))) {
+        glFinish();
+        if (glGetError() == GL_NO_ERROR) {
+            wlr_drm_syncobj_timeline_signal(scene_output->WLR_PRIVATE.in_timeline,
+                                            scene_output->WLR_PRIVATE.in_point);
+        }
+        eglMakeCurrent(previous == EGL_NO_DISPLAY ? display : previous, draw, read, context);
+    }
+}
+#endif
 
 static bool wait_for_render(struct wlr_drm_syncobj_timeline *timeline, uint64_t point) {
     int result;
@@ -2257,6 +2304,11 @@ static bool commit_frame(struct scene_output *view) {
         wl_signal_add(&item.buffer->events.output_sample, &item.sample);
     }
     bool built = wlr_scene_output_build_state(scene_output, &state, nullptr);
+#if WLR_HAS_GLES2_RENDERER
+    if (!built && std::ranges::any_of(samples, &frame_consumer::gles_read)) {
+        finish_failed_gles_pass(scene_output);
+    }
+#endif
     for (auto &item : samples) {
         wl_list_remove(&item.sample.link);
     }
@@ -2278,8 +2330,9 @@ static bool commit_frame(struct scene_output *view) {
         auto *release = scanout ? state.signal_timeline : state.wait_timeline;
         const auto point = scanout ? state.signal_point : state.wait_point;
         for (const auto &item : samples) {
-            if (item.sampled && (!release || !wlr_linux_drm_syncobj_v1_state_add_release_point(
-                                                 item.sync, release, point, output->event_loop))) {
+            if (item.sampled && !item.gles_read &&
+                (!release || !wlr_linux_drm_syncobj_v1_state_add_release_point(
+                                 item.sync, release, point, output->event_loop))) {
                 // Scanout hasn't been submitted; composition already has.
                 built = !scanout && release && wait_for_render(release, point);
                 break;
