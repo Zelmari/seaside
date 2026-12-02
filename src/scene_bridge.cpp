@@ -1797,14 +1797,13 @@ static bool commit_frame(struct scene_output *view) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     const bool retry_lut = view->lut_request == LutRequest::retry;
-    const bool compose = view->retry_composed || retry_lut || blur;
-    if (compose) {
+    if (blur) {
         wlr_output_lock_attach_render(output, true);
     }
     wlr_scene_output_state_options options{};
-    options.preserve_transform_hint = view->retry_composed || retry_lut;
+    options.force_composition = view->retry_composed || retry_lut;
     bool built = wlr_scene_output_build_state(scene_output, &state, &options);
-    if (compose) {
+    if (blur) {
         wlr_output_lock_attach_render(output, false);
     }
     const bool scanout =
@@ -1995,8 +1994,13 @@ static bool prefer_scanout_transform(struct wlr_surface *surface) noexcept {
     auto *root = wlr_surface_get_root_surface(surface);
     auto *toplevel = root ? wlr_xdg_toplevel_try_from_wlr_surface(root) : nullptr;
     const auto *view = toplevel ? static_cast<scene_view *>(toplevel->base->data) : nullptr;
-    return view && view->owner->direct_scanout && view->mapped && view->placement.visible &&
-           view->placement.fullscreen;
+    if (!view || !view->owner->direct_scanout || !view->mapped || !view->placement.visible) {
+        return false;
+    }
+    const auto &box = view->placement.geometry;
+    const auto &output = view->placement.output;
+    return view->placement.fullscreen || (box.x == output.x && box.y == output.y &&
+                                          box.width == output.width && box.height == output.height);
 }
 
 static void request_activation(struct wl_listener *listener, void *data) noexcept {

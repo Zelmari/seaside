@@ -43,6 +43,7 @@ void part3_input_relative(struct part3_input *input, double dx, double dy, doubl
 void part3_input_absolute(struct part3_input *input, double x, double y);
 bool part3_seat_has_drag(const struct wlr_seat *seat);
 void part8_reject_next_frame(struct wlr_output *output);
+void part8_reject_frame_now(struct wlr_output *output);
 struct part3_output_snapshot part3_output_get_snapshot(struct part3_output *output);
 bool part3_output_sample_pixel(struct part3_output *output, unsigned x, unsigned y);
 struct part3_output_pixel part3_output_get_pixel(struct part3_output *output);

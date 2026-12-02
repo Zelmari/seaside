@@ -3151,6 +3151,59 @@ bool run_window_stacking(const Fixture &fixture) {
     return true;
 }
 
+bool map_overlay_on_scanout_retry(const Fixture &fixture, Connection &connection, Client &game,
+                                  Layer &overlay, wlr_output *portrait) {
+    zwlr_layer_surface_v1_add_listener(overlay.role, &layer_listener, &overlay);
+    wl_surface_commit(overlay.surface);
+    REQUIRE(connection.wait(game, [&] { return overlay.serial != 0; }));
+    // The mapping commit queues layer arrangement at idle. Interleave a
+    // rejected scanout before that arrangement; its retry runs just after it.
+    struct MapFault {
+        uint32_t game_id;
+        wlr_output *output;
+        bool fired = false, rejected = false, normal_sent = false;
+        bool retried = false, normal_at_retry = false;
+    } fault{wl_proxy_get_id(reinterpret_cast<wl_proxy *>(game.surface)), portrait};
+    auto reject_before_map = [](void *data, wl_protocol_logger_type direction,
+                                const wl_protocol_logger_message *message) {
+        auto &fault = *static_cast<MapFault *>(data);
+        if (!fault.fired && direction == WL_PROTOCOL_LOGGER_REQUEST &&
+            std::strcmp(message->message->name, "sync") == 0) {
+            fault.fired = true;
+            part8_reject_frame_now(fault.output);
+        }
+        if (fault.rejected && direction == WL_PROTOCOL_LOGGER_EVENT &&
+            wl_resource_get_id(message->resource) == fault.game_id &&
+            std::strcmp(message->message->name, "preferred_buffer_transform") == 0) {
+            fault.normal_sent = message->arguments[0].u == WL_OUTPUT_TRANSFORM_NORMAL;
+        }
+    };
+    const std::unique_ptr<wl_protocol_logger, decltype(&wl_protocol_logger_destroy)> logger(
+        wl_display_add_protocol_logger(fixture.display, reject_before_map, &fault),
+        wl_protocol_logger_destroy);
+    fixture.scene.set_frame_observer(
+        [](void *data, wlr_output *output, const seaside_scene_frame_observation *frame) {
+            auto &fault = *static_cast<MapFault *>(data);
+            if (output != fault.output || !fault.fired || fault.retried ||
+                std::string_view(frame->event) != "commit" || !frame->presentation_mode) {
+                return;
+            }
+            if (!frame->succeeded) {
+                fault.rejected = std::string_view(frame->presentation_mode) == "scanout";
+            } else if (fault.rejected) {
+                fault.retried = true;
+                fault.normal_at_retry =
+                    fault.normal_sent && std::string_view(frame->presentation_mode) == "composed";
+            }
+        },
+        &fault);
+    const bool retried = logger && connection.attach_layer(game, overlay, 0xffffff) &&
+                         connection.wait(game, [&] { return fault.retried; });
+    fixture.scene.set_frame_observer(nullptr, nullptr);
+    REQUIRE(retried && fault.normal_at_retry);
+    return true;
+}
+
 bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     auto left = fixture.output(), right = fixture.output();
     REQUIRE(left && right);
@@ -3169,6 +3222,8 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     REQUIRE(connection.connect(game) && connection.open(game));
     REQUIRE(wl_surface_get_version(game.surface) == version);
     REQUIRE(connection.attach(game, ordinary_width, ordinary_height));
+    xdg_toplevel_set_maximized(game.toplevel);
+    REQUIRE(connection.wait(game, [&] { return game.configured.maximized; }));
     xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
     REQUIRE(connection.wait(game, [&] {
         return game.configured.fullscreen && game.configured.width == 90 &&
@@ -3199,8 +3254,22 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
         REQUIRE(connection.paint_corners(game, false));
     }
     REQUIRE(game.transform_hints.size() == initial_hints && presented(portrait, "composed"));
-    for (int i = 0; i < 35; ++i) {
-        REQUIRE(connection.paint_corners(game, true));
+    // Exit to an equally large maximized placement on both sides of the
+    // format-feedback debounce. A client must never see an intervening NORMAL.
+    for (int frames : {1, 35}) {
+        for (int i = 0; i < frames; ++i) {
+            REQUIRE(connection.paint_corners(game, true));
+        }
+        xdg_toplevel_unset_fullscreen(game.toplevel);
+        REQUIRE(connection.wait(game, [&] {
+            return !game.configured.fullscreen && game.configured.maximized &&
+                   game.configured.width == rotated_bounds.width &&
+                   game.configured.height == rotated_bounds.height;
+        }));
+        REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+        REQUIRE(game.transform_hints.size() == initial_hints);
+        xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+        REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
     }
     REQUIRE(game.transform_hints.size() == initial_hints && presented(portrait, "scanout"));
     REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
@@ -3230,7 +3299,7 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
                    ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 12, 12, 0);
     zwlr_layer_surface_v1_set_keyboard_interactivity(
         overlay.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
-    REQUIRE(map_layer(connection, game, overlay, 12, 12, 0xffffff));
+    REQUIRE(map_overlay_on_scanout_retry(fixture, connection, game, overlay, portrait));
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL) && presented(portrait, "composed"));
     REQUIRE(connection.paint_corners(game, true));
     REQUIRE(wait_pixel(connection, game, left.get(), 157, 3, 0xffffff));
@@ -3278,6 +3347,7 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     fixture.scene.set_render_policy(true, false, false, 4500);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
     xdg_toplevel_unset_fullscreen(game.toplevel);
+    xdg_toplevel_unset_maximized(game.toplevel);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
     xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
@@ -4356,18 +4426,16 @@ int main(int argc, char **argv) {
                    : EXIT_FAILURE;
     }
     const std::string_view scenario = argv[1];
-    if (argc == 3 && scenario == "scanout-transform-render-node") {
+    if ((argc == 3 && scenario == "scanout-transform-render-node") ||
+        (argc == 2 && scenario == "scanout-transform")) {
         config.window.tiling = false;
+        config.window.gaps_outer = config.window.border_width = 0;
         return run_fixture(
-                   config, [](const Fixture &f) { return run_scanout_transform(f, 6); }, argv[2])
-                   ? EXIT_SUCCESS
-                   : EXIT_FAILURE;
-    }
-    if (argc == 2 && scenario == "scanout-transform") {
-        config.window.tiling = false;
-        return run_fixture(config, [](const Fixture &f) { return run_scanout_transform(f, 6); }) &&
-                       run_fixture(config,
-                                   [](const Fixture &f) { return run_scanout_transform(f, 4); })
+                   config, [](const Fixture &f) { return run_scanout_transform(f, 6); },
+                   argc == 3 ? argv[2] : nullptr) &&
+                       (argc == 3 ||
+                        run_fixture(config,
+                                    [](const Fixture &f) { return run_scanout_transform(f, 4); }))
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
