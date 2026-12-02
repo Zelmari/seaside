@@ -452,8 +452,9 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
 
 static void handle_constraint_commit(struct wl_listener *listener, void *) noexcept {
     struct constraint_region_state *state = wl_container_of(listener, state, commit);
-    if (state->refreshed_commit == state->constraint->surface->current.seq) {
-        state->refreshed_commit.reset();
+    const bool refreshed = state->refreshed_commit == state->constraint->surface->current.seq;
+    state->refreshed_commit.reset();
+    if (refreshed) {
         return;
     }
     // A surface's synced states are already committed here. Deactivating a

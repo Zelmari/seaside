@@ -9,12 +9,14 @@
 #include "primary-selection-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
 
+#include <algorithm>
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -264,6 +266,13 @@ struct keyboard_client {
     unsigned unconfines;
     double relative_dx, unaccelerated_dx;
     double pointer_x, pointer_y;
+    std::string *pointer_order = nullptr;
+
+    void record(char event) {
+        if (pointer_order) {
+            pointer_order->push_back(event);
+        }
+    }
 };
 
 static void client_keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, int fd,
@@ -379,6 +388,7 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
         client->button_serial = serial;
     }
     ++client->pointer_buttons;
+    client->record(state == WL_POINTER_BUTTON_STATE_PRESSED ? 'P' : 'U');
 }
 
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis,
@@ -387,13 +397,16 @@ static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, 
     (void)time;
     auto *client = static_cast<keyboard_client *>(data);
     ++client->pointer_axes;
+    client->record('A');
     client->axis_orientation = axis;
     client->axis_delta = wl_fixed_to_double(value);
 }
 
 static void pointer_frame(void *data, struct wl_pointer *pointer) noexcept {
     (void)pointer;
-    ++static_cast<keyboard_client *>(data)->pointer_frames;
+    auto *client = static_cast<keyboard_client *>(data);
+    ++client->pointer_frames;
+    client->record('F');
 }
 
 static void pointer_axis_source(void *data, struct wl_pointer *pointer, uint32_t source) noexcept {
@@ -468,7 +481,7 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     auto *client = static_cast<keyboard_client *>(data);
     if (strcmp(interface, wl_compositor_interface.name) == 0) {
         client->compositor = static_cast<wl_compositor *>(
-            wl_registry_bind(registry, name, &wl_compositor_interface, 1));
+            wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 4u)));
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
         client->seat =
             static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, 5));
@@ -850,6 +863,7 @@ static void relative_motion(void *data, struct zwp_relative_pointer_v1 *relative
     (void)unaccel_dy;
     auto *client = static_cast<keyboard_client *>(data);
     ++client->relative_motions;
+    client->record('R');
     client->relative_dx = wl_fixed_to_double(dx);
     client->unaccelerated_dx = wl_fixed_to_double(unaccel_dx);
 }
@@ -1071,6 +1085,14 @@ static void exercise_wayland_cursor(void) {
     wl_surface_commit(cursor);
     round_trip(server, left.display);
     check(!scene.unchanged_cursor_pixels, "reattaching the cursor buffer reused stale pixels");
+    wl_surface_set_buffer_scale(cursor, 2);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(!scene.unchanged_cursor_pixels, "rescaling the cursor reused stale pixels");
+    wl_surface_set_buffer_transform(cursor, WL_OUTPUT_TRANSFORM_90);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(!scene.unchanged_cursor_pixels, "rotating the cursor reused stale pixels");
 
     capture_test_enable_fences(renderer);
     wl_surface_attach(cursor, left.buffer, 0, 0);
@@ -1175,6 +1197,9 @@ static void exercise_wayland_pointer(void) {
               right.events.axis_delta == 3 && right.events.axis_discrete == 0 &&
               right.events.pointer_x == 10 && right.events.pointer_y == 10,
           "hover or background scrolling changed keyboard focus or reached the wrong surface");
+    check(left.events.relative_motions == 1 && left.events.relative_dx == 100 &&
+              left.events.unaccelerated_dx == 90 && right.events.relative_motions == 0,
+          "cross-output report or its raw delta went to the post-motion pointer focus");
 
     struct zwp_locked_pointer_v1 *lock = zwp_pointer_constraints_v1_lock_pointer(
         right.events.constraints, right.surface, right.events.pointer, nullptr,
@@ -1190,11 +1215,15 @@ static void exercise_wayland_pointer(void) {
           "click did not focus the hover target and activate its pointer lock");
     const unsigned old_regular = right.events.pointer_motions;
     const unsigned old_relative = right.events.relative_motions;
+    std::string order;
+    right.events.pointer_order = &order;
     relative(&pointer, -125, -111);
     scene.input->set_inverse_scroll(true);
     axis(&pointer);
     button(&pointer, BTN_LEFT, false);
     round_trip(server, right.display);
+    right.events.pointer_order = nullptr;
+    check(order == "RFAFUF", "locked motion, scroll, release or frames changed order");
     check(scene.x == 110 && right.events.pointer_motions == old_regular &&
               right.events.relative_motions == old_relative + 1 &&
               right.events.relative_dx == -125 && right.events.unaccelerated_dx == -111 &&
@@ -1272,10 +1301,11 @@ static void exercise_wayland_pointer(void) {
     struct Projection {
         wl_listener commit;
         seaside::TtyInput *input;
-    } projection{{}, scene.input.get()};
-    projection.commit.notify = [](wl_listener *listener, void *surface) {
+        wlr_surface *reported;
+    } projection{{}, scene.input.get(), scene.surfaces[1]};
+    projection.commit.notify = [](wl_listener *listener, void *) {
         Projection *projection = wl_container_of(listener, projection, commit);
-        projection->input->refresh_pointer_after_commit(static_cast<wlr_surface *>(surface));
+        projection->input->refresh_pointer_after_commit(projection->reported);
     };
     wl_signal_add(&scene.surfaces[1]->events.commit, &projection.commit);
     struct wl_region *region = wl_compositor_create_region(right.events.compositor);
@@ -1292,6 +1322,11 @@ static void exercise_wayland_pointer(void) {
     round_trip(server, right.display);
     check(scene.target_queries == before_commit + 1,
           "fullscreen projection and the surface constraint repeated a stable hit-test");
+    projection.reported = scene.surfaces[0];
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    check(scene.target_queries == before_commit + 3,
+          "projection for a different surface suppressed the constraint's own commit refresh");
     wl_list_remove(&projection.commit.link);
 
     const unsigned before_relative = right.events.relative_motions;
