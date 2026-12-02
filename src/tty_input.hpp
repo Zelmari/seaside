@@ -20,6 +20,7 @@ struct wlr_surface;
 
 namespace seaside {
 
+struct CursorSelection;
 struct TtyPointerTarget {
     wlr_surface *surface;
     double sx, sy;
@@ -109,7 +110,7 @@ class TtyInput final {
     wlr_seat *seat() const noexcept;
     void refresh_pointer() noexcept;
     void refresh_pointer_after_commit(wlr_surface *surface) noexcept;
-    wlr_surface *cursor_frame_surface() const noexcept;
+    CursorSelection cursor_selection() const noexcept;
     // Take over a live client grab and return its initiating button, or zero.
     std::uint32_t begin_client_gesture(wlr_seat_client *client, wlr_surface *root,
                                        std::uint32_t serial) noexcept;

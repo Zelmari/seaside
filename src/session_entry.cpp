@@ -1,5 +1,6 @@
 #include "automation.hpp"
 #include "build_info.hpp"
+#include "cursor_frame.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
 #include "media_playback.hpp"
@@ -52,6 +53,7 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using seaside::Action;
 using seaside::ActionKind;
+using seaside::CursorSelection;
 using seaside::DesktopActionError;
 using seaside::IpcError;
 using seaside::IpcJson;
@@ -674,8 +676,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
     }
 
-    wlr_surface *cursor_frame_surface() const noexcept override {
-        return !stopping_ && input_ ? input_->cursor_frame_surface() : nullptr;
+    CursorSelection cursor_selection() const noexcept override {
+        return !stopping_ && input_ ? input_->cursor_selection() : CursorSelection{};
     }
 
     void pointer_cancelled() noexcept override {

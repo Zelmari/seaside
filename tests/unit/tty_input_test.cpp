@@ -1039,13 +1039,115 @@ struct FrameReceipt {
     }
 };
 
+static void exercise_invisible_crossing(wl_display *server, pointer_client &client,
+                                        seaside::TtyInput &input) {
+    auto *backend = wlr_headless_backend_create(wl_display_get_event_loop(server));
+    check(backend, "could not create crossing backend");
+    auto *left = wlr_headless_add_output(backend, 100, 100);
+    auto *right = wlr_headless_add_output(backend, 100, 100);
+    check(left && right, "could not create crossing outputs");
+    wlr_output_create_global(left, server);
+    wlr_output_create_global(right, server);
+    auto *registry = wl_display_get_registry(client.display);
+    round_trip(server, client.display);
+    auto *peer = wl_resource_get_client(input.cursor_selection().surface->resource);
+    auto bind = [&](wlr_output *output) {
+        return static_cast<wl_output *>(wl_registry_bind(
+            registry, wl_global_get_name(output->global, peer), &wl_output_interface, 1));
+    };
+    struct Membership {
+        wl_output *left, *right;
+        std::string events;
+    } membership{bind(left), bind(right), {}};
+    static const wl_surface_listener listener{
+        .enter =
+            [](void *data, wl_surface *, wl_output *output) {
+                auto &m = *static_cast<Membership *>(data);
+                m.events += output == m.left ? 'A' : 'B';
+            },
+        .leave =
+            [](void *data, wl_surface *, wl_output *output) {
+                auto &m = *static_cast<Membership *>(data);
+                m.events += output == m.left ? 'a' : 'b';
+            },
+        .preferred_buffer_scale = nullptr,
+        .preferred_buffer_transform = nullptr,
+    };
+    auto *cursor = wl_compositor_create_surface(client.events.compositor);
+    wl_surface_add_listener(cursor, &listener, &membership);
+    wl_surface_attach(cursor, client.buffer, 0, 0);
+    wl_surface_commit(cursor);
+    auto set_hotspot = [&](int x) {
+        wl_pointer_set_cursor(client.events.pointer, client.events.pointer_serial, cursor, x, 0);
+        round_trip(server, client.display);
+    };
+    seaside::CursorFrame a, b;
+    wlr_output_cursor plane{};
+    for (bool destination_first : {false, true}) {
+        set_hotspot(0);
+        membership.events.clear();
+        plane.visible = true;
+        a.submit(plane, true, input.cursor_selection().ready_surface());
+        a.present(left, input.cursor_selection(), true, {1, 0});
+        round_trip(server, client.display);
+        check(membership.events == "A", "client did not enter visible source output");
+
+        // On crossing, A submits its transparent plane and the hotspot places
+        // the entire selected sprite to the left of B's first pixel.
+        FrameReceipt receipt;
+        receipt.request(cursor);
+        wl_surface_commit(cursor);
+        set_hotspot(256);
+        a.submit(plane, false, nullptr);
+        plane.visible = false;
+        b.submit(plane, true, input.cursor_selection().ready_surface());
+        auto present = [&](bool destination) {
+            if (destination) {
+                b.present(right, input.cursor_selection(), true, {2, 0});
+            } else {
+                a.present(left, input.cursor_selection(), false, {2, 0});
+            }
+            round_trip(server, client.display);
+            check(membership.events == "Aa" && !receipt.count,
+                  "invisible crossing missed leave(A), entered B or completed a callback");
+        };
+        present(destination_first);
+        present(!destination_first);
+
+        set_hotspot(0);
+        plane.visible = true;
+        b.submit(plane, true, input.cursor_selection().ready_surface());
+        b.present(right, input.cursor_selection(), true, {3, 0});
+        round_trip(server, client.display);
+        check(membership.events == "AaB" && receipt.count == 1 && receipt.msec == 3000,
+              "visible destination did not enter B and complete the retained callback");
+        a.submit(plane, false, nullptr);
+        a.present(left, input.cursor_selection(), false, {4, 0});
+        round_trip(server, client.display);
+        check(membership.events == "AaB", "late source flip removed destination membership");
+        // Start the next trial outside both outputs.
+        plane.visible = false;
+        b.submit(plane, true, input.cursor_selection().ready_surface());
+        b.present(right, input.cursor_selection(), true, {5, 0});
+        round_trip(server, client.display);
+        check(membership.events == "AaBb", "invisible destination retained membership");
+    }
+    wl_surface_destroy(cursor);
+    round_trip(server, client.display);
+    wl_output_destroy(membership.left);
+    wl_output_destroy(membership.right);
+    wl_registry_destroy(registry);
+    wlr_backend_destroy(backend);
+}
+
 static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_surface *cursor,
                                    wl_pointer *pointer, uint32_t serial, wl_buffer *buffer,
                                    seaside::TtyInput &input) {
     auto *backend = wlr_headless_backend_create(wl_display_get_event_loop(server));
     check(backend, "could not create cursor presentation backend");
     auto *output = wlr_headless_add_output(backend, 100, 100);
-    check(output, "could not create cursor presentation output");
+    auto *second_output = wlr_headless_add_output(backend, 100, 100);
+    check(output && second_output, "could not create cursor presentation outputs");
     seaside::CursorFrame frame, other_output;
     wlr_output_cursor plane{};
     plane.visible = true;
@@ -1057,23 +1159,23 @@ static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_su
     // Each submission races a later same-surface image/hotspot and callback.
     // The older callback completes with this flip's timestamp, never the next.
     for (uint32_t i = 0; i < 8; ++i) {
-        frame.submit(plane, true, input.cursor_frame_surface());
+        frame.submit(plane, true, input.cursor_selection().ready_surface());
         wl_pointer_set_cursor(pointer, serial, cursor, static_cast<int32_t>(i), 2);
         receipts[i + 1].request(cursor);
         wl_surface_attach(cursor, buffer, 0, 0);
         wl_surface_commit(cursor);
         round_trip(server, client);
-        frame.present(output, input.cursor_frame_surface(), {1, i * 1'000'000L});
+        frame.present(output, input.cursor_selection(), true, {1, i * 1'000'000L});
         round_trip(server, client);
         check(receipts[i].count == 1 && receipts[i].msec == 1000 + i && !receipts[i + 1].count,
               "presentation starved its callback or acknowledged a later commit");
     }
-    frame.submit(plane, true, input.cursor_frame_surface());
+    frame.submit(plane, true, input.cursor_selection().ready_surface());
     frame.discard();
-    other_output.submit(plane, true, input.cursor_frame_surface());
-    frame.submit(plane, true, input.cursor_frame_surface());
-    other_output.present(nullptr, nullptr, {2, 0});
-    frame.present(output, input.cursor_frame_surface(), {3, 0});
+    other_output.submit(plane, true, input.cursor_selection().ready_surface());
+    frame.submit(plane, true, input.cursor_selection().ready_surface());
+    other_output.present(nullptr, {}, false, {2, 0});
+    frame.present(output, input.cursor_selection(), true, {3, 0});
     round_trip(server, client);
     check(receipts[8].count == 1 && receipts[8].msec == 2000,
           "discard or competing output presentation lost or duplicated a cursor callback");
@@ -1089,20 +1191,22 @@ static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_su
         batches[1].request(cursor);
         wl_surface_commit(cursor);
         round_trip(server, client);
-        frame.submit(plane, true, input.cursor_frame_surface());
+        frame.submit(plane, true, input.cursor_selection().ready_surface());
         batches[2].request(cursor);
         wl_surface_commit(cursor);
         batches[3].request(cursor);
         batches[4].request(cursor);
         wl_surface_commit(cursor);
         round_trip(server, client);
-        other_output.submit(plane, true, input.cursor_frame_surface());
+        other_output.submit(plane, true, input.cursor_selection().ready_surface());
         auto &first = newer_first ? other_output : frame;
         auto &second = newer_first ? frame : other_output;
-        first.present(output, input.cursor_frame_surface(), {4, 0});
+        first.present(newer_first ? second_output : output, input.cursor_selection(), newer_first,
+                      {4, 0});
         round_trip(server, client);
         check(order == (newer_first ? "abcde" : "ab"), "first flip reordered cursor callbacks");
-        second.present(output, input.cursor_frame_surface(), {5, 0});
+        second.present(newer_first ? output : second_output, input.cursor_selection(), !newer_first,
+                       {5, 0});
         round_trip(server, client);
         check(order == "abcde", "competing flips reordered or duplicated cursor callbacks");
     }
@@ -1190,6 +1294,9 @@ static void exercise_wayland_cursor(void) {
     check(!scene.unchanged_cursor_pixels, "rotating the cursor reused stale pixels");
     exercise_cursor_frames(server, left.display, cursor, left_seat->pointer,
                            left_seat->pointer_serial, left.buffer, *scene.input);
+    exercise_invisible_crossing(server, left, *scene.input);
+    wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, cursor, 7, 2);
+    round_trip(server, left.display);
 
     capture_test_enable_fences(renderer);
     wl_surface_attach(cursor, left.buffer, 0, 0);
@@ -1281,10 +1388,10 @@ static void exercise_wayland_cursor(void) {
     round_trip(server, left.display);
     wlr_output_cursor plane{};
     plane.visible = true;
-    destroyed_frame.submit(plane, true, scene.input->cursor_frame_surface());
+    destroyed_frame.submit(plane, true, scene.input->cursor_selection().ready_surface());
     wl_surface_destroy(cursor);
     round_trip(server, left.display);
-    destroyed_frame.present(nullptr, nullptr, {4, 0});
+    destroyed_frame.present(nullptr, {}, false, {4, 0});
     round_trip(server, left.display);
     check(destroyed_receipt.count == 0, "destroyed cursor surface retained an in-flight callback");
     wl_callback_destroy(destroyed_callback);

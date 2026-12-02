@@ -81,7 +81,7 @@ TEST(CursorQualification, HiddenMoveCannotQualifyWhenTheNextImageIsStagedBeforeP
     staged.visible = true;
     bool showing = true;
     submitted.submit(staged, showing, nullptr);
-    submitted.present(nullptr, nullptr, {1, 0});
+    submitted.present(nullptr, {}, false, {1, 0});
 
     // Hiding uses a transparent hardware image. wlroots' on-output flag can
     // stay true throughout both the hidden move and the subsequent show.
@@ -91,15 +91,15 @@ TEST(CursorQualification, HiddenMoveCannotQualifyWhenTheNextImageIsStagedBeforeP
     showing = true;
     staged.x = 14;
     EXPECT_FALSE(submitted.visible_motion());
-    submitted.present(nullptr, nullptr, {2, 0});
+    submitted.present(nullptr, {}, false, {2, 0});
 
     submitted.submit(staged, showing, nullptr);
     EXPECT_FALSE(submitted.visible_motion()); // First visible baseline after showing.
-    submitted.present(nullptr, nullptr, {3, 0});
+    submitted.present(nullptr, {}, false, {3, 0});
     staged.x = 18;
     submitted.submit(staged, showing, nullptr);
     EXPECT_TRUE(submitted.visible_motion());
-    submitted.present(nullptr, nullptr, {4, 0});
+    submitted.present(nullptr, {}, false, {4, 0});
     staged.x = 22;
     staged.visible = false; // Hotspot puts the entire image off-output.
     submitted.submit(staged, showing, nullptr);

@@ -693,8 +693,8 @@ static void handle_cursor_shapes_destroy(struct wl_listener *listener, void *dat
     forget_cursor_shapes(input);
 }
 
-wlr_surface *TtyInput::cursor_frame_surface() const noexcept {
-    return state_->cursor_buffer_ready ? state_->cursor_surface : nullptr;
+CursorSelection TtyInput::cursor_selection() const noexcept {
+    return {state_->cursor_surface, state_->cursor_buffer_ready};
 }
 
 static void handle_pointer_focus_change(struct wl_listener *listener, void *data) noexcept {

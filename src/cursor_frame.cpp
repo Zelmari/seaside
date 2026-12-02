@@ -116,20 +116,26 @@ bool CursorFrame::visible_motion() const noexcept {
            (submitted_.x != presented_.x || submitted_.y != presented_.y);
 }
 
-void CursorFrame::present(wlr_output *output, wlr_surface *current_surface,
+void CursorFrame::present(wlr_output *output, CursorSelection selected, bool cursor_target,
                           const timespec &when) noexcept {
     presented_ = submitted_;
-    if (output && surface_ && surface_ == current_surface) {
+    if (output && selected.surface) {
+        // A transparent old output can retire only its own membership. A
+        // flip on the pointer target also retires the previous output, even
+        // when the hotspot puts the submitted sprite entirely off the target.
+        const bool enter = cursor_target && surface_ && surface_ == selected.ready_surface();
         wlr_surface_output *entry, *next;
-        wl_list_for_each_safe(entry, next, &surface_->current_outputs, link) {
-            if (entry->output != output) {
-                wlr_surface_send_leave(surface_, entry->output);
+        wl_list_for_each_safe(entry, next, &selected.surface->current_outputs, link) {
+            if (entry->output == output ? !enter : cursor_target) {
+                wlr_surface_send_leave(selected.surface, entry->output);
             }
         }
-        wlr_surface_send_enter(surface_, output);
-        wlr_fractional_scale_v1_notify_scale(surface_, output->scale);
-        wlr_surface_set_preferred_buffer_scale(surface_,
-                                               static_cast<int32_t>(std::ceil(output->scale)));
+        if (enter) {
+            wlr_surface_send_enter(surface_, output);
+            wlr_fractional_scale_v1_notify_scale(surface_, output->scale);
+            wlr_surface_set_preferred_buffer_scale(surface_,
+                                                   static_cast<int32_t>(std::ceil(output->scale)));
+        }
     }
     const uint32_t msec =
         static_cast<uint32_t>(static_cast<uint64_t>(when.tv_sec) * 1000 + when.tv_nsec / 1'000'000);

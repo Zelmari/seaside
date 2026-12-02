@@ -552,7 +552,7 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
     ++view->committed_frames;
     view->commit_seq = view->output->commit_seq;
     auto *surface = view == drm->pointer_output && drm->observer
-                        ? drm->observer->cursor_frame_surface()
+                        ? drm->observer->cursor_selection().ready_surface()
                         : nullptr;
     view->cursor_frame.submit(*view->cursor, view->cursor_visible, surface);
     view->commit_pending = true;
@@ -606,10 +606,9 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
     if (position_changed) {
         ++drm->evidence.presented_moves;
     }
-    auto *current_surface = view == drm->pointer_output && view->cursor_visible && drm->observer
-                                ? drm->observer->cursor_frame_surface()
-                                : nullptr;
-    view->cursor_frame.present(view->output, current_surface, event->when);
+    const auto selected = drm->observer ? drm->observer->cursor_selection() : CursorSelection{};
+    view->cursor_frame.present(view->output, selected,
+                               view == drm->pointer_output && view->cursor_visible, event->when);
 }
 
 static bool primary_card_path(const char *path) {

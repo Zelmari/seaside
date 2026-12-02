@@ -9,6 +9,12 @@ struct wlr_surface;
 
 namespace seaside {
 
+struct CursorSelection {
+    wlr_surface *surface;
+    bool buffer_ready;
+    wlr_surface *ready_surface() const noexcept { return buffer_ready ? surface : nullptr; }
+};
+
 // Per-output snapshot. wlroots retains ownership of the callbacks, so a
 // discarded flip leaves them eligible for the next submission on any output.
 class CursorFrame {
@@ -21,7 +27,8 @@ class CursorFrame {
     static void record_callback_batch(wlr_surface *surface) noexcept;
     void submit(const wlr_output_cursor &cursor, bool showing, wlr_surface *surface) noexcept;
     bool visible_motion() const noexcept;
-    void present(wlr_output *output, wlr_surface *current_surface, const timespec &when) noexcept;
+    void present(wlr_output *output, CursorSelection selected, bool cursor_target,
+                 const timespec &when) noexcept;
     void discard() noexcept;
 
   private:
