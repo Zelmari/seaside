@@ -117,6 +117,7 @@ struct constraint_region_state {
     struct wlr_surface_synced synced;
     struct wl_listener commit, destroy;
     ConstraintRegion pending, current;
+    std::optional<uint32_t> refreshed_commit;
     std::optional<seaside_cursor_point> last_lock;
 };
 static_assert(std::is_standard_layout_v<constraint_region_state>);
@@ -379,7 +380,8 @@ restore_pending_lock(TtyInputState *input, struct wlr_surface *focus, const TtyP
 }
 
 static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
-                                   bool retry_restore = false) {
+                                   bool retry_restore = false,
+                                   const TtyPointerTarget *known_hover = nullptr) {
     struct wlr_seat *seat = input->seat;
     if (!input->constraints || !seat || wl_list_empty(&input->constraints->constraints)) {
         return window;
@@ -393,7 +395,11 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
     }
 
     TtyPointerTarget hover{};
-    input->observer->pointer_target(hover);
+    if (known_hover) {
+        hover = *known_hover;
+    } else {
+        input->observer->pointer_target(hover);
+    }
     struct wlr_pointer_constraint_v1 *candidate = nullptr;
     // The scene hit is current even while the seat suppresses locked motion.
     // Hover scrolling alone cannot activate a background surface's request.
@@ -441,6 +447,10 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
 
 static void handle_constraint_commit(struct wl_listener *listener, void *) noexcept {
     struct constraint_region_state *state = wl_container_of(listener, state, commit);
+    if (state->refreshed_commit == state->constraint->surface->current.seq) {
+        state->refreshed_commit.reset();
+        return;
+    }
     // A surface's synced states are already committed here. Deactivating a
     // one-shot constraint during the synced-state iteration would unlink it.
     refresh_pointer_focus(state->input);
@@ -856,6 +866,11 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
             target = TtyPointerTarget{};
         }
     }
+    // A lookup pinned to an implicit grab's surface isn't a hit-test. Focus
+    // changes and grab callbacks can also change the scene during notification.
+    const bool reuse_hover = input->constraint && !implicit_grab &&
+                             !wlr_seat_pointer_has_grab(seat) &&
+                             target.surface == seat->pointer_state.focused_surface;
     if (target.surface) {
         wlr_seat_pointer_notify_enter(seat, target.surface, target.sx, target.sy);
         if (!pointer_locked(input)) {
@@ -864,7 +879,8 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
     } else {
         wlr_seat_pointer_notify_clear_focus(seat);
     }
-    return refresh_constraint(input, target.window_id, retry_restore);
+    return refresh_constraint(input, target.window_id, retry_restore,
+                              reuse_hover ? &target : nullptr);
 }
 
 static void refresh_pointer_focus(TtyInputState *input) noexcept {
@@ -876,6 +892,17 @@ static void refresh_pointer_focus(TtyInputState *input) noexcept {
 
 void TtyInput::refresh_pointer() noexcept {
     refresh_pointer_focus(state_.get());
+}
+
+void TtyInput::refresh_pointer_after_commit(wlr_surface *surface) noexcept {
+    auto *input = state_.get();
+    refresh_pointer_focus(input);
+    // Fullscreen projection and a constraint on the same surface both listen
+    // to this commit. The projection is now current, including synced regions.
+    if (input->constraint && input->constraint->surface == surface) {
+        auto *state = static_cast<constraint_region_state *>(input->constraint->data);
+        state->refreshed_commit = surface->current.seq;
+    }
 }
 
 void TtyInput::set_focus_cycle(bool active, bool committed) noexcept {

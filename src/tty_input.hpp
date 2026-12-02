@@ -106,6 +106,7 @@ class TtyInput final {
     void set_focus(wlr_surface *surface) noexcept;
     wlr_seat *seat() const noexcept;
     void refresh_pointer() noexcept;
+    void refresh_pointer_after_commit(wlr_surface *surface) noexcept;
     void cursor_presented(wlr_output *output, const timespec *when) noexcept;
     // Take over a live client grab and return its initiating button, or zero.
     std::uint32_t begin_client_gesture(wlr_seat_client *client, wlr_surface *root,
