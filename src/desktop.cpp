@@ -398,7 +398,7 @@ void Desktop::place_window(const WindowState &state, bool activated, const Windo
     const auto output = windows_.window_output(id);
     const auto workspace = output ? windows_.state().output(*output)->shown : std::nullopt;
     const auto shown = presented_.find(id);
-    if (workspace && opening_.contains(*workspace) &&
+    if (workspace && opening_.contains(*workspace) && !windows_.background_window(id) &&
         (shown == presented_.end() || shown->second.workspace == *workspace)) {
         // Preserve the entire old placement (including clipping and stacking),
         // but move activation with the seat. Windows migrated here during

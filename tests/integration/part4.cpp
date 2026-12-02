@@ -1773,6 +1773,13 @@ bool run_workspace_during_opening(const Fixture &fixture) {
             connection.attach(fourth, 8, 8, true, green));
     REQUIRE(deadline.arms == 2 && deadline.timers.size() == 1 &&
             desktop.keyboard_window() == right);
+    // Cancelling an armed (unmoved) drag must not publish the stalled tile.
+    REQUIRE(begin_drag(fixture, left, BTN_LEFT, 40, 45));
+    const auto rejected =
+        desktop.dispatch(directional_action(ActionKind::resize_window, Direction::left, 0));
+    REQUIRE(!rejected && rejected.error() == seaside::DesktopActionError::invalid_state);
+    REQUIRE(deadline.timers.size() == 1 &&
+            wait_pixel(connection, first, output.get(), 40, 45, red));
     const auto switched = desktop.dispatch(action(ActionKind::workspace, 4));
     REQUIRE(switched && *switched && !desktop.keyboard_window() && deadline.timers.empty());
     seaside_scene_target empty{};
