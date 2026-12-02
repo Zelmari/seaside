@@ -47,6 +47,7 @@ build() {
 
 check() {
   cd "$srcdir/$pkgname-$pkgver"
+  CARGO_PROFILE_RELEASE_STRIP=none tools/prepare-xwayland-bridge --check --work-dir "$srcdir/bridge-build"
   # Check the staged payload here. The full harness has its own runtime
   # environment, and the installed TTY trial needs a real seat.
   meson test -C build --no-rebuild --print-errorlogs --suite part10

@@ -424,12 +424,17 @@ if not fs.is_absolute(bridge_path) or not fs.is_file(bridge_path)
 endif
 bridge_program = find_program(bridge_path)
 bridge_version = run_command(bridge_program, '-version', check: false)
-bridge_patch = files('packaging/xwayland-bridge/data-control.patch')
-# A changed backport must reconfigure existing build trees and select its new helper.
-patch_digest = run_command(find_program('sha256sum'), bridge_patch, check: true).stdout().split()[0]
-bridge_revision = '+seaside.' + patch_digest.substring(0, 12)
+bridge_patches = files('packaging/xwayland-bridge/data-control.patch',
+  'packaging/xwayland-bridge/tearing-control.patch')
+# Track each input so Meson rechecks even a user-supplied helper when a patch changes.
+patch_hashes = []
+foreach patch : bridge_patches
+  digest = run_command(find_program('sha256sum'), patch, check: true).stdout().split()[0]
+  patch_hashes += digest.substring(0, 12)
+endforeach
+bridge_revision = '+seaside.' + '.'.join(patch_hashes)
 if bridge_version.returncode() != 0 or not bridge_version.stdout().strip().endswith(bridge_revision)
-  error('The selected Xwayland bridge does not report the Seaside data-control backport: ' + bridge_path)
+  error('The selected Xwayland bridge does not report the required Seaside patches: ' + bridge_path)
 endif
 bridge_binary = custom_target('private-xwayland-bridge',
   input: bridge_path, output: bridge_name,
@@ -634,7 +639,7 @@ install_data('packaging/xdg-desktop-portal-wlr/Seaside',
 install_data('packaging/xwayland-bridge/LICENSE', 'packaging/xwayland-bridge/OFL.txt',
   'packaging/xwayland-bridge/NOTICE.md', 'packaging/xwayland-bridge/THIRD-PARTY.txt',
   install_dir: get_option('datadir') / 'licenses' / 'seaside' / 'xwayland-satellite')
-install_data(bridge_patch,
+install_data(bridge_patches,
   install_dir: get_option('datadir') / 'doc' / 'seaside' / 'xwayland-bridge')
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses' / 'seaside')
 install_data('Specification/SEASIDE_CONFIG_EXAMPLE.toml',

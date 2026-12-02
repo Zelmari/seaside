@@ -1,0 +1,436 @@
+--- a/src/server/clientside.rs
++++ b/src/server/clientside.rs
+@@ -78,6 +78,10 @@
+             zwp_tablet_tool_v2::ZwpTabletToolV2,
+             zwp_tablet_v2::ZwpTabletV2,
+         },
++        tearing_control::v1::client::{
++            wp_tearing_control_manager_v1::WpTearingControlManagerV1,
++            wp_tearing_control_v1::WpTearingControlV1,
++        },
+         viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+     },
+     xdg::{
+@@ -264,6 +268,8 @@
+ delegate_noop!(MyWorld: WpLinuxDrmSyncobjManagerV1);
+ delegate_noop!(MyWorld: WpLinuxDrmSyncobjSurfaceV1);
+ delegate_noop!(MyWorld: WpLinuxDrmSyncobjTimelineV1);
++delegate_noop!(MyWorld: WpTearingControlManagerV1);
++delegate_noop!(MyWorld: WpTearingControlV1);
+
+ impl Dispatch<WlRegistry, GlobalListContents> for MyWorld {
+     fn event(
+--- a/src/server/dispatch.rs
++++ b/src/server/dispatch.rs
+@@ -30,6 +30,18 @@
+             server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as RelativePointerServer,
+         },
+         tablet::zv2::{client as c_tablet, server as s_tablet},
++        tearing_control::v1::{
++            client::{
++                wp_tearing_control_manager_v1::WpTearingControlManagerV1 as TearingManagerClient,
++                wp_tearing_control_v1::{self as c_tearing, WpTearingControlV1 as TearingClient},
++            },
++            server::{
++                wp_tearing_control_manager_v1::{
++                    self as s_tearing_manager, WpTearingControlManagerV1 as TearingManagerServer,
++                },
++                wp_tearing_control_v1::WpTearingControlV1 as TearingServer,
++            },
++        },
+         viewporter::client::wp_viewport::WpViewport,
+     },
+     xdg::xdg_output::zv1::{
+@@ -142,6 +154,10 @@
+                 }
+             }
+             Request::<WlSurface>::Destroy => {
++                if let Some(control) = data.get::<&TearingClient>() {
++                    control.destroy();
++                    cmd.remove_one::<TearingClient>(*entity);
++                }
+                 if !data.has::<x::Window>() {
+                     cmd.despawn(*entity);
+                 }
+@@ -1334,6 +1350,73 @@
+     }
+ }
+
++impl<S: X11Selection> Dispatch<TearingManagerServer, ClientGlobalWrapper<TearingManagerClient>>
++    for InnerServerState<S>
++{
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        manager: &TearingManagerServer,
++        request: Request<TearingManagerServer>,
++        client: &ClientGlobalWrapper<TearingManagerClient>,
++        _: &DisplayHandle,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        match request {
++            Request::<TearingManagerServer>::GetTearingControl { id, surface } => {
++                let entity: Entity = *surface.data().unwrap();
++                data_init.init(id, entity);
++                if state.world.get::<&TearingClient>(entity).is_ok() {
++                    manager.post_error(
++                        s_tearing_manager::Error::TearingControlExists,
++                        "wl_surface already has a tearing control",
++                    );
++                    return;
++                }
++                // The same surface receives Xwayland's buffers and commits, even
++                // when the X window has not yet acquired its xdg role.
++                let presenting_surface = state
++                    .world
++                    .get::<&client::wl_surface::WlSurface>(entity)
++                    .unwrap();
++                let control = client.get_tearing_control(&presenting_surface, &state.qh, ());
++                drop(presenting_surface);
++                state.world.insert_one(entity, control).unwrap();
++            }
++            Request::<TearingManagerServer>::Destroy => client.destroy(),
++            other => warn!("unhandled tearing control manager request: {other:?}"),
++        }
++    }
++}
++
++impl<S: X11Selection> Dispatch<TearingServer, Entity> for InnerServerState<S> {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &TearingServer,
++        request: Request<TearingServer>,
++        entity: &Entity,
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        match request {
++            Request::<TearingServer>::SetPresentationHint { hint } => {
++                if let Ok(control) = state.world.get::<&TearingClient>(*entity) {
++                    if let Ok(hint) = c_tearing::PresentationHint::try_from(u32::from(hint)) {
++                        control.set_presentation_hint(hint);
++                    }
++                }
++            }
++            Request::<TearingServer>::Destroy => {
++                if let Ok(control) = state.world.remove_one::<TearingClient>(*entity) {
++                    control.destroy();
++                }
++            }
++            other => warn!("unhandled tearing control request: {other:?}"),
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub(crate) struct ClientGlobalWrapper<T: Proxy>(Arc<OnceLock<T>>);
+ impl<T: Proxy> std::ops::Deref for ClientGlobalWrapper<T> {
+@@ -1420,6 +1503,7 @@
+ );
+ global_dispatch_no_events!(OutputManServer, OutputManClient);
+ global_dispatch_no_events!(PointerConstraintsServer, PointerConstraintsClient);
++global_dispatch_no_events!(TearingManagerServer, TearingManagerClient);
+ global_dispatch_no_events!(
+     s_tablet::zwp_tablet_manager_v2::ZwpTabletManagerV2,
+     c_tablet::zwp_tablet_manager_v2::ZwpTabletManagerV2
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -50,6 +50,7 @@
+             zwp_tablet_pad_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2,
+         },
+         tablet::zv2::server::zwp_tablet_manager_v2::ZwpTabletManagerV2,
++        tearing_control::v1::server::wp_tearing_control_manager_v1::WpTearingControlManagerV1,
+         viewporter::client::wp_viewporter::WpViewporter,
+     },
+     xdg::{
+@@ -387,7 +388,8 @@
+             ZxdgOutputManagerV1,
+             ZwpPointerConstraintsV1,
+             ZwpTabletManagerV2,
+-            WpLinuxDrmSyncobjManagerV1
++            WpLinuxDrmSyncobjManagerV1,
++            WpTearingControlManagerV1
+         ];
+     }
+ }
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -1059,6 +1059,156 @@
+ type Req<'a, T> = <T as Proxy>::Request<'a>;
+ type Ev<T> = <T as Proxy>::Event;
+
++mod tearing_control {
++    use super::*;
++    use wayland_protocols::wp::tearing_control::v1::{
++        client::{
++            wp_tearing_control_manager_v1::WpTearingControlManagerV1 as Manager,
++            wp_tearing_control_v1::{PresentationHint as Hint, WpTearingControlV1 as Control},
++        },
++        server::wp_tearing_control_v1::PresentationHint as Applied,
++    };
++
++    fn with_manager() -> (
++        TestFixture<FakeXConnection>,
++        Compositor,
++        TestObject<Manager>,
++    ) {
++        let mut f = TestFixture::new();
++        assert!(!f.registry.data.events.lock().unwrap().iter().any(
++        |event| matches!(event, Ev::<WlRegistry>::Global { interface, .. } if interface == Manager::interface().name)
++    ));
++        let comp = f.compositor();
++        f.testwl.enable_tearing_control();
++        f.run();
++        f.run();
++        let events = std::mem::take(&mut *f.registry.data.events.lock().unwrap());
++        let name = events
++            .iter()
++            .find_map(|event| match event {
++                Ev::<WlRegistry>::Global {
++                    name,
++                    interface,
++                    version: 1,
++                } if interface == Manager::interface().name => Some(*name),
++                _ => None,
++            })
++            .expect("missing tearing control v1 global");
++        let manager = TestObject::<Manager>::from_request(
++            &f.registry.obj,
++            Req::<WlRegistry>::Bind {
++                name,
++                id: (Manager::interface(), 1),
++            },
++        );
++        (f, comp, manager)
++    }
++
++    fn get_control(manager: &Manager, surface: &WlSurface) -> TestObject<Control> {
++        TestObject::<Control>::from_request(
++            manager,
++            Req::<Manager>::GetTearingControl {
++                surface: surface.clone(),
++            },
++        )
++    }
++
++    #[test]
++    fn follows_presenting_surface() {
++        let (mut f, comp, manager) = with_manager();
++        let window = Window::new(1);
++        let (surface, id) = f.create_toplevel(&comp, window);
++        let (other, other_id) = f.create_toplevel(&comp, Window::new(2));
++        let control = get_control(&manager, &surface);
++
++        // Xwayland's immediate flip, followed by a synchronized flip. Only
++        // commits on the presenting toplevel may latch its double-buffered hint.
++        for (hint, before, after) in [
++            (Hint::Async, Applied::Vsync, Applied::Async),
++            (Hint::Vsync, Applied::Async, Applied::Vsync),
++            (Hint::Async, Applied::Vsync, Applied::Async),
++        ] {
++            control.set_presentation_hint(hint);
++            other.commit();
++            f.run();
++            assert_eq!(
++                f.testwl.get_surface_data(id).unwrap().presentation_hint,
++                before
++            );
++            surface.commit();
++            f.run();
++            assert_eq!(
++                f.testwl.get_surface_data(id).unwrap().presentation_hint,
++                after
++            );
++            assert_eq!(
++                f.testwl
++                    .get_surface_data(other_id)
++                    .unwrap()
++                    .presentation_hint,
++                Applied::Vsync
++            );
++        }
++        control.destroy();
++        f.run();
++        let data = f.testwl.get_surface_data(id).unwrap();
++        assert!(data.tearing_control.is_none());
++        assert_eq!(data.presentation_hint, Applied::Async);
++        surface.commit();
++        f.run();
++        assert_eq!(
++            f.testwl.get_surface_data(id).unwrap().presentation_hint,
++            Applied::Vsync
++        );
++
++        let replacement = get_control(&manager, &surface);
++        manager.destroy();
++        replacement.set_presentation_hint(Hint::Async);
++        surface.commit();
++        f.run();
++        let data = f.testwl.get_surface_data(id).unwrap();
++        assert_eq!(data.presentation_hint, Applied::Async);
++        let upstream_control = data.tearing_control.clone().unwrap();
++        f.satellite.unmap_window(window);
++        f.satellite.destroy_window(window);
++        surface.destroy();
++        f.run();
++        assert!(!upstream_control.is_alive());
++        replacement.set_presentation_hint(Hint::Async);
++        replacement.destroy();
++        f.run();
++        assert_eq!(
++            f.testwl
++                .get_surface_data(other_id)
++                .unwrap()
++                .presentation_hint,
++            Applied::Vsync
++        );
++    }
++
++    #[test]
++    fn duplicate_control_is_an_inner_protocol_error() {
++        let (mut f, comp, manager) = with_manager();
++        let (surface, _) = f.create_toplevel(&comp, Window::new(1));
++        get_control(&manager, &surface);
++        f.run();
++        get_control(&manager, &surface);
++        f.xwls_connection.flush().unwrap();
++        f.xwls_display.dispatch_clients(&mut *f.satellite).unwrap();
++        f.xwls_display.flush_clients().unwrap();
++        let _ = f.xwls_connection.prepare_read().unwrap().read();
++        let error = f
++            .xwls_connection
++            .protocol_error()
++            .expect("inner client must be disconnected");
++        assert_eq!(error.object_id, manager.id().protocol_id());
++        assert_eq!(error.code, u32::from(wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::Error::TearingControlExists));
++        // testwl rejects duplicate upstream controls.
++        f.satellite.run();
++        f.testwl.dispatch();
++    }
++}
++
+ // Matches Xwayland flow.
+ #[test]
+ fn toplevel_flow() {
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -37,6 +37,10 @@
+             wp_viewport::{self, WpViewport},
+             wp_viewporter::{self, WpViewporter},
+         },
++        tearing_control::v1::server::{
++            wp_tearing_control_manager_v1::WpTearingControlManagerV1,
++            wp_tearing_control_v1::{PresentationHint, WpTearingControlV1},
++        },
+     },
+     xdg::{
+         activation::v1::server::{
+@@ -108,6 +112,9 @@
+ #[derive(Debug, PartialEq, Eq)]
+ pub struct SurfaceData {
+     pub surface: WlSurface,
++    pub tearing_control: Option<WpTearingControlV1>,
++    pub presentation_hint: PresentationHint,
++    pending_hint: PresentationHint,
+     pub buffer: Option<WlBuffer>,
+     pub last_damage: Option<BufferDamage>,
+     pub role: Option<SurfaceRole>,
+@@ -442,6 +449,12 @@
+ impl<T> SendDataForMimeFn for T where T: FnMut(&str, &mut Server) -> bool {}
+
+ impl Server {
++    pub fn enable_tearing_control(&mut self) {
++        self.dh
++            .create_global::<State, WpTearingControlManagerV1, _>(1, ());
++        self.display.flush_clients().unwrap();
++    }
++
+     pub fn new(noops: bool) -> Self {
+         let display = Display::new().unwrap();
+         let dh = display.handle();
+@@ -1019,6 +1032,7 @@
+ simple_global_dispatch!(ZwpTabletManagerV2);
+ simple_global_dispatch!(ZxdgDecorationManagerV1);
+ simple_global_dispatch!(WpViewporter);
++simple_global_dispatch!(WpTearingControlManagerV1);
+ simple_global_dispatch!(WpFractionalScaleManagerV1);
+ simple_global_dispatch!(ZwpPointerConstraintsV1);
+
+@@ -1957,6 +1971,9 @@
+                     SurfaceId(id),
+                     SurfaceData {
+                         surface,
++                        tearing_control: None,
++                        presentation_hint: PresentationHint::Vsync,
++                        pending_hint: PresentationHint::Vsync,
+                         buffer: None,
+                         last_damage: None,
+                         role: None,
+@@ -2045,7 +2062,7 @@
+                     height,
+                 });
+             }
+-            Commit => {}
++            Commit => data.presentation_hint = data.pending_hint,
+             Destroy => {
+                 let id = SurfaceId(resource.id().protocol_id());
+                 if let Some(kb) = state
+@@ -2064,6 +2081,57 @@
+         }
+     }
+ }
++
++impl Dispatch<WpTearingControlManagerV1, ()> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &WpTearingControlManagerV1,
++        request: <WpTearingControlManagerV1 as Resource>::Request,
++        _: &(),
++        _: &DisplayHandle,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        use wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_manager_v1::Request;
++        match request {
++            Request::GetTearingControl { id, surface } => {
++                let data = state.surfaces.get_mut(&SurfaceId::from(&surface)).unwrap();
++                assert!(data.tearing_control.is_none());
++                data.tearing_control = Some(data_init.init(id, surface));
++            }
++            Request::Destroy => {}
++            _ => unreachable!(),
++        }
++    }
++}
++
++impl Dispatch<WpTearingControlV1, WlSurface> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &WpTearingControlV1,
++        request: <WpTearingControlV1 as Resource>::Request,
++        surface: &WlSurface,
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        use wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::Request;
++        if !surface.is_alive() {
++            return;
++        }
++        let data = state.surfaces.get_mut(&SurfaceId::from(surface)).unwrap();
++        match request {
++            Request::SetPresentationHint { hint } => {
++                data.pending_hint = hint.into_result().unwrap()
++            }
++            Request::Destroy => {
++                data.tearing_control = None;
++                data.pending_hint = PresentationHint::Vsync;
++            }
++            _ => unreachable!(),
++        }
++    }
++}
+
+ impl Dispatch<WlSubsurface, SurfaceId> for State {
+     fn request(
