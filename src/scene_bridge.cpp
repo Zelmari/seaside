@@ -2568,8 +2568,9 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
      * behind any letterboxing, pillarboxing or transparent content. */
     if (placement->fullscreen && !view->fullscreen_background) {
         const float black[4] = {0, 0, 0, 1};
-        view->fullscreen_background =
-            wlr_scene_rect_create(view->tree, box.width, box.height, black);
+        // New children start at the top. Give the backdrop its area only
+        // after lowering it so it never hides the client during creation.
+        view->fullscreen_background = wlr_scene_rect_create(view->tree, 0, 0, black);
         if (!view->fullscreen_background) {
             scene->snapshot.failed = true;
         } else {

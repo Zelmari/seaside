@@ -3244,16 +3244,30 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     REQUIRE(connection.attach(game, ordinary_width, ordinary_height));
     xdg_toplevel_set_maximized(game.toplevel);
     REQUIRE(connection.wait(game, [&] { return game.configured.maximized; }));
+    const auto presented = [&](wlr_output *output, std::string_view path) {
+        return connection.wait(
+            game, [&] { return fixture.scene.render_status(output).presentation_mode == path; });
+    };
+    const auto hint = [&](wl_output_transform transform) {
+        return connection.wait(game, [&] {
+            return !game.transform_hints.empty() && game.transform_hints.back() == transform;
+        });
+    };
+    if (version >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION) {
+        REQUIRE(connection.paint_corners(game, false) && hint(WL_OUTPUT_TRANSFORM_90));
+        REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+    }
+    const auto maximized_hints = game.transform_hints;
     xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
     REQUIRE(connection.wait(game, [&] {
         return game.configured.fullscreen && game.configured.width == 90 &&
                game.configured.height == 160;
     }));
-    const auto presented = [&](wlr_output *output, std::string_view path) {
-        return connection.wait(
-            game, [&] { return fixture.scene.render_status(output).presentation_mode == path; });
-    };
+    // The first creation of the fullscreen backdrop must not generate even
+    // a transient NORMAL on the wire while the maximized buffer is visible.
+    REQUIRE(game.transform_hints == maximized_hints);
     REQUIRE(connection.paint_corners(game, false));
+    REQUIRE(game.transform_hints == maximized_hints);
     REQUIRE(presented(portrait, "composed"));
     REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
     REQUIRE(wait_pixel(connection, game, left.get(), 157, 86, blue));
@@ -3261,11 +3275,6 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
         REQUIRE(game.transform_hints.empty());
         return true;
     }
-    const auto hint = [&](wl_output_transform transform) {
-        return connection.wait(game, [&] {
-            return !game.transform_hints.empty() && game.transform_hints.back() == transform;
-        });
-    };
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_90));
     // Stay composed across the wlroots feedback debounce while ignoring the
     // hint, then honor exactly the event the client received.
