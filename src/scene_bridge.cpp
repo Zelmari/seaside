@@ -10,6 +10,7 @@
 #include "wlr_scene_compat.hpp"
 #include "workspace_launch.hpp"
 
+#include <algorithm>
 #include <drm_fourcc.h>
 #include <glib.h>
 #include <limits.h>
@@ -38,6 +39,7 @@ extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
@@ -173,6 +175,76 @@ static_assert(std::is_standard_layout_v<scene_popup>);
 
 enum class LutRequest { clean, pending, retry };
 
+// A parent commit applies position and stacking for its direct subsurfaces,
+// even with no buffer, damage, or commit on any of those children. Snapshot
+// the applied layout only for ancestors of actual blockers on this output.
+struct blur_parent_layout {
+    struct child_state {
+        wlr_surface *surface;
+        int x, y;
+        bool above;
+        bool operator==(const child_state &) const = default;
+    };
+    wlr_surface *parent;
+    std::vector<child_state> children;
+
+    template <typename Visit> bool visit_children(Visit visit) const {
+        for (bool above : {false, true}) {
+            auto *list =
+                above ? &parent->current.subsurfaces_above : &parent->current.subsurfaces_below;
+            wlr_subsurface *sub;
+            wl_list_for_each(sub, list, current.link) {
+                if (!visit(child_state{sub->surface, sub->current.x, sub->current.y, above})) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    explicit blur_parent_layout(wlr_surface *parent) : parent(parent) {
+        visit_children([&](child_state child) {
+            children.push_back(child);
+            return true;
+        });
+    }
+
+    bool changed() const {
+        size_t i = 0;
+        return !visit_children([&](child_state child) {
+            return i < children.size() && children[i++] == child;
+        }) || i != children.size();
+    }
+};
+
+struct blocked_blur {
+    std::vector<wlr_surface *> sources;
+    std::vector<blur_parent_layout> parents;
+    bool incomplete{};
+
+    void clear() {
+        sources.clear();
+        parents.clear();
+        incomplete = false;
+    }
+
+    void add(wlr_surface *source) {
+        try {
+            sources.push_back(source);
+            for (auto *sub = wlr_subsurface_try_from_wlr_surface(source); sub && sub->parent;
+                 sub = wlr_subsurface_try_from_wlr_surface(sub->parent)) {
+                if (std::ranges::find(parents, sub->parent, &blur_parent_layout::parent) !=
+                    parents.end()) {
+                    break; // Its ancestors were recorded with it.
+                }
+                parents.emplace_back(sub->parent);
+            }
+        } catch (const std::bad_alloc &) {
+            incomplete = true;
+        }
+    }
+};
+
 struct scene_output {
     struct seaside_scene_bridge *owner;
     struct wlr_scene_output *viewport;
@@ -196,8 +268,7 @@ struct scene_output {
     bool scanout_tearing_rejected, composed_tearing_rejected;
     bool retry_composed, retry_frame;
     bool blur_active;
-    std::vector<wlr_surface *> blocked_blur_sources;
-    bool retry_any_blur_source;
+    blocked_blur blocked;
     LutRequest lut_request;
 };
 static_assert(std::is_standard_layout_v<scene_output>);
@@ -227,7 +298,7 @@ static_assert(std::is_standard_layout_v<scene_image>);
 struct blur_surface {
     struct seaside_scene_bridge *scene;
     struct wl_list link;
-    struct wl_listener commit, destroy;
+    struct wl_listener commit, unmap, destroy;
 };
 static_assert(std::is_standard_layout_v<blur_surface>);
 
@@ -239,21 +310,39 @@ static bool implicit_buffer_commit(wlr_surface *source) {
     return !sync || !sync->acquire_timeline;
 }
 
+static bool retry_blocked_blur(blocked_blur &blocked, wlr_surface *source, bool removed) {
+    if (!source) {
+        return !blocked.sources.empty() || !blocked.parents.empty() || blocked.incomplete;
+    }
+    // Erase on unmap/destroy before either the role or the wl_surface can be
+    // reused. A later frame records any dependencies that are still relevant.
+    const auto layout_changed =
+        std::erase_if(blocked.parents, [&](const blur_parent_layout &layout) {
+            return layout.parent == source && (removed || layout.changed());
+        });
+    if (blocked.sources.empty() && !blocked.incomplete) {
+        return layout_changed;
+    }
+    if (removed || implicit_buffer_commit(source)) {
+        return std::erase(blocked.sources, source) || layout_changed || blocked.incomplete;
+    }
+    // If allocating the snapshot failed, a parent with children may have
+    // applied new positions on this commit. Unchanged explicit leaf buffers
+    // still don't trigger a retry.
+    return layout_changed ||
+           (blocked.incomplete && (!wl_list_empty(&source->current.subsurfaces_above) ||
+                                   !wl_list_empty(&source->current.subsurfaces_below)));
+}
+
 static void invalidate_blur(struct seaside_scene_bridge *scene, wlr_surface *source = nullptr,
-                            bool destroyed = false) {
+                            bool removed = false) {
     if (scene->blur_strength > 0) {
         struct scene_output *output;
         wl_list_for_each(output, &scene->outputs, link) {
             // A cull-hidden replacement/destroy, or a change of stacking, can
             // make the last blocked patch sampleable. A blocked patch never
             // forces composition or schedules another attempt on its own.
-            bool retry_blocked =
-                !output->blocked_blur_sources.empty() || output->retry_any_blur_source;
-            if (source && retry_blocked) {
-                retry_blocked = (destroyed || implicit_buffer_commit(source)) &&
-                                (std::erase(output->blocked_blur_sources, source) ||
-                                 output->retry_any_blur_source);
-            }
+            const bool retry_blocked = retry_blocked_blur(output->blocked, source, removed);
             if ((output->blur_active || retry_blocked) && output->viewport->output->enabled) {
                 // wlroots may cull pixels hidden directly by an opaque node,
                 // but they can still contribute to a neighboring blur sample.
@@ -268,9 +357,15 @@ static void blur_surface_commit(struct wl_listener *listener, void *data) noexce
     invalidate_blur(surface->scene, static_cast<wlr_surface *>(data));
 }
 
+static void blur_surface_unmap(struct wl_listener *listener, void *data) noexcept {
+    struct blur_surface *surface = wl_container_of(listener, surface, unmap);
+    invalidate_blur(surface->scene, static_cast<wlr_surface *>(data), true);
+}
+
 static void remove_blur_surface(struct blur_surface *surface) {
     wl_list_remove(&surface->link);
     wl_list_remove(&surface->commit.link);
+    wl_list_remove(&surface->unmap.link);
     wl_list_remove(&surface->destroy.link);
     free(surface);
 }
@@ -290,9 +385,11 @@ static void blur_new_surface(struct wl_listener *listener, void *data) noexcept 
     }
     watched->scene = scene;
     watched->commit.notify = blur_surface_commit;
+    watched->unmap.notify = blur_surface_unmap;
     watched->destroy.notify = blur_surface_destroy;
     wl_list_insert(&scene->blur_surfaces, &watched->link);
     wl_signal_add(&surface->events.commit, &watched->commit);
+    wl_signal_add(&surface->events.unmap, &watched->unmap);
     wl_signal_add(&surface->events.destroy, &watched->destroy);
 }
 
@@ -1616,8 +1713,7 @@ static void update_output_appearance(struct scene_output *view) {
 }
 
 static void clear_output_blur(struct scene_output *output) {
-    output->blocked_blur_sources.clear();
-    output->retry_any_blur_source = false;
+    output->blocked.clear();
     if (output->blur_active) {
         struct scene_view *view;
         wl_list_for_each(view, &output->owner->views, link) {
@@ -1783,8 +1879,7 @@ static bool prepare_night_light(struct scene_output *view, struct wlr_output_sta
 
 static bool prepare_blur(struct scene_output *output) {
     struct seaside_scene_bridge *scene = output->owner;
-    output->blocked_blur_sources.clear();
-    output->retry_any_blur_source = false;
+    output->blocked.clear();
     if (scene->blur_strength <= 0) {
         return false;
     }
@@ -1807,11 +1902,7 @@ static bool prepare_blur(struct scene_output *output) {
                                              view->xdg_tree, output->viewport->output, &viewport,
                                              scene->blur_strength, scene->blur_passes, &blocked);
         if (blocked) {
-            try {
-                output->blocked_blur_sources.push_back(blocked);
-            } catch (const std::bad_alloc &) {
-                output->retry_any_blur_source = true;
-            }
+            output->blocked.add(blocked);
         }
     }
     return applied;
@@ -2185,8 +2276,7 @@ void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, do
     }
     struct scene_output *output;
     wl_list_for_each(output, &scene->outputs, link) {
-        output->blocked_blur_sources.clear();
-        output->retry_any_blur_source = false;
+        output->blocked.clear();
         wlr_output_schedule_frame(output->viewport->output);
     }
 }

@@ -1056,6 +1056,61 @@ static bool check_blur_recovery(CaptureFixture *fixture) {
     attach(lower.surface, reused);
     CHECK(pump_for(fixture, 80) && output.pixels == red);
 
+    // A covered child can leave the sample without committing or destroying
+    // its wl_surface. Fix the XDG geometry so moving the child does not also
+    // move the toplevel and cause ordinary visible damage.
+    xdg_surface_set_window_geometry(lower.xdg, 0, 0, 20, 14);
+    auto *child = wl_compositor_create_surface(fixture->compositor);
+    CHECK(child);
+    auto *role = wl_subcompositor_get_subsurface(fixture->subcompositor, child, lower.surface);
+    CHECK(role);
+    const ScopeExit close_child{[&] noexcept {
+        if (role) {
+            wl_subsurface_destroy(role);
+        }
+        wl_surface_destroy(child);
+    }};
+    wl_subsurface_set_desync(role);
+    wl_subsurface_set_position(role, 2, 2);
+    CHECK(paint(fixture, child, 8, 8, SECOND_RGB));
+    wl_surface_commit(lower.surface);
+    CHECK(pump_for(fixture, 80));
+    auto *resource = wl_client_get_object(wl_resource_get_client(source->resource),
+                                          wl_proxy_get_id(reinterpret_cast<wl_proxy *>(child)));
+    CHECK(resource);
+    auto *child_surface = wlr_surface_from_resource(resource);
+    CHECK(child_surface->mapped);
+    capture_test_set_explicit_surface(child_surface);
+    CHECK(paint(fixture, child, 8, 8, SECOND_RGB) && pump_for(fixture, 80) &&
+          output.pixels == blocked);
+    // commit_seq also counts commits with no new buffer. Don't mistake an
+    // unchanged picture for an idle scheduler.
+    auto before = fixture->output->commit_seq;
+    wl_surface_commit(lower.surface); // unchanged subsurface layout
+    CHECK(pump_for(fixture, 80) && fixture->output->commit_seq == before);
+    wl_subsurface_place_below(role, lower.surface);
+    wl_surface_commit(lower.surface); // stacking changed, child still blocks
+    CHECK(pump_for(fixture, 80) && output.pixels == blocked &&
+          fixture->output->commit_seq == before + 1);
+    before = fixture->output->commit_seq;
+    wl_surface_commit(lower.surface);
+    CHECK(pump_for(fixture, 80) && fixture->output->commit_seq == before);
+    wl_subsurface_set_position(role, -80, 2);
+    wl_surface_commit(lower.surface); // no attachment, child commit or frame request
+    CHECK(pump_for(fixture, 80) && output.valid && output.pixels == red &&
+          fixture->output->commit_seq == before + 1);
+    CHECK(pump_for(fixture, 80) && fixture->output->commit_seq == before + 1);
+
+    wl_subsurface_set_position(role, 2, 2);
+    wl_surface_commit(lower.surface);
+    CHECK(pump_for(fixture, 80) && output.pixels == blocked);
+    before = fixture->output->commit_seq;
+    wl_subsurface_destroy(role);
+    role = nullptr;
+    CHECK(pump_for(fixture, 80) && !child_surface->mapped && output.valid && output.pixels == red &&
+          fixture->output->commit_seq == before + 1);
+    CHECK(pump_for(fixture, 80) && fixture->output->commit_seq == before + 1);
+
     capture_test_set_explicit_surface(source);
     CHECK(paint(fixture, lower.surface, 20, 14, CURSOR_RGB) && pump_for(fixture, 80));
     CHECK(output.pixels == blocked);
