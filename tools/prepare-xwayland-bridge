@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the private X11 bridge from the pinned upstream release and Seaside backport."""
+"""Prepare the private X11 bridge from the pinned upstream release and Seaside patches."""
 
 import argparse
 import fcntl
@@ -19,7 +19,8 @@ VERSION = "0.8.3"
 REVISION = "b83eab900644e4c7c77982ce3d44cb490f0c5e1d"
 URL = f"https://codeload.github.com/Supreeeme/xwayland-satellite/tar.gz/{REVISION}"
 SHA256 = "45f06d0c7017d793fa20c85a6fa7e8b26ad3c681c579d455f697faddf3c57bdf"
-PATCH = Path(__file__).resolve().parents[1] / "packaging/xwayland-bridge/data-control.patch"
+PATCH_DIR = Path(__file__).resolve().parents[1] / "packaging/xwayland-bridge"
+PATCHES = (PATCH_DIR / "data-control.patch", PATCH_DIR / "tearing-control.patch")
 BINARY = "seaside-xwayland-satellite"
 
 
@@ -50,7 +51,8 @@ def prepare(directory, archive, environment):
             with tarfile.open(tarball, "r:gz") as upstream:
                 upstream.extractall(stage, filter="data")
             checkout = stage / f"xwayland-satellite-{REVISION}"
-            run(["patch", "--batch", "--fuzz=0", "-p1", "--input", PATCH], cwd=checkout)
+            for patch in PATCHES:
+                run(["patch", "--batch", "--fuzz=0", "-p1", "--input", patch], cwd=checkout)
 
         # Use the same work directory during makepkg prepare() and build().
         run(["cargo", "fetch", "--locked"], cwd=checkout, env=environment)
@@ -98,11 +100,12 @@ def main():
     mode.add_argument("--prepare", action="store_true",
                       help="verify and patch the source, then fetch locked Cargo dependencies")
     mode.add_argument("--build", action="store_true", help="build the prepared source offline")
+    mode.add_argument("--check", action="store_true", help="run the prepared bridge's offline protocol tests")
     parser.add_argument("--archive", type=Path, help="use a local copy of the pinned release archive")
     parser.add_argument("--work-dir", type=Path, help="directory for the source, crate cache and builds")
     parser.add_argument("--output", type=Path, help="atomically install the --build result at this path")
     args = parser.parse_args()
-    if args.archive and (args.locate or args.build):
+    if args.archive and (args.locate or args.build or args.check):
         parser.error("--archive applies only to preparation")
     if args.output and not args.build:
         parser.error("--output requires --build")
@@ -111,7 +114,7 @@ def main():
     if not cache.is_absolute():
         cache = Path.home() / ".cache"
     work = (args.work_dir or cache / "seaside/xwayland-bridge").resolve()
-    patch_hash = digest(PATCH)[:12]
+    patch_hash = ".".join(digest(patch)[:12] for patch in PATCHES)
     version = f"{VERSION}+seaside.{patch_hash}"
     directory = work / f"{VERSION}-{patch_hash}-{platform.machine()}"
     binary = directory / BINARY
@@ -128,6 +131,9 @@ def main():
                            CARGO_TARGET_DIR=str(directory / "target"), VERGEN_GIT_DESCRIBE=version)
         if args.prepare:
             prepare(directory, args.archive, environment)
+        elif args.check:
+            run(["cargo", "test", "--frozen", "--release", "--features", "systemd", "--lib"],
+                cwd=directory / "source", env=environment)
         elif args.build:
             output = args.output.absolute() if args.output else binary
             build(directory, output, environment, version)

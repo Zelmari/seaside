@@ -5,9 +5,9 @@ build. Work from the root of a Git checkout. The package recipe declares the
 runtime libraries and commands, build dependencies, and test dependencies.
 The [package build instructions](USER_GUIDE.md#build-and-install-from-source)
 prepare those dependencies on Arch. A development build also uses the
-private X11 clipboard bridge. The preparation command below downloads the
+private X11 bridge. The preparation command below downloads the
 pinned upstream source and locked Rust dependencies, applies Seaside’s
-backport, and caches the executable for use across build directories.
+clipboard and tearing-control patches, and caches the executable for use across build directories.
 Install `rust`, `clang`, `patch`, `libxcb` and `xcb-util-cursor` to build it.
 GDB is useful for interactive debugging.
 
@@ -15,6 +15,7 @@ GDB is useful for interactive debugging.
 
 ```sh
 tools/prepare-xwayland-bridge
+tools/prepare-xwayland-bridge --check
 meson setup build --buildtype=debug
 meson compile -C build
 meson test -C build --print-errorlogs

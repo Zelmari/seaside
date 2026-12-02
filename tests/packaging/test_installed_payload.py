@@ -2,6 +2,7 @@
 """Exercise the production install target from a private staging directory."""
 
 import configparser
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,8 @@ def installed_payload(source, build, stage):
     data = {
         destination("datadir", "doc/seaside/xwayland-bridge/data-control.patch"):
             "packaging/xwayland-bridge/data-control.patch",
+        destination("datadir", "doc/seaside/xwayland-bridge/tearing-control.patch"):
+            "packaging/xwayland-bridge/tearing-control.patch",
         destination("datadir", "doc/seaside/config.example.toml"):
             "Specification/SEASIDE_CONFIG_EXAMPLE.toml",
         destination("datadir", "licenses/seaside/LICENSE"): "LICENSE",
@@ -70,7 +73,10 @@ def installed_payload(source, build, stage):
     assert not private.is_symlink() and os.access(private, os.X_OK), bridge
     assert private.read_bytes() == (build / private.name).read_bytes(), bridge
     build_version = run(build / private.name, "-version", check=True).stdout.strip()
-    assert "+seaside." in build_version, build_version
+    patches = (source / "packaging/xwayland-bridge" / f"{name}.patch"
+               for name in ("data-control", "tearing-control"))
+    hashes = ".".join(hashlib.sha256(patch.read_bytes()).hexdigest()[:12] for patch in patches)
+    assert build_version == f"0.8.3+seaside.{hashes}", build_version
     assert run(private, "-version", check=True).stdout.strip() == build_version
     for target, original in data.items():
         installed = stage / target
