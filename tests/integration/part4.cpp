@@ -2907,6 +2907,59 @@ struct RelativeEvents {
     double dx = 0, dy = 0, raw_x = 0, raw_y = 0;
 };
 
+bool run_ordinary_focus_placement(const Fixture &fixture) {
+    auto output = fixture.output();
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client first, dialog, second, third;
+    REQUIRE(connection.connect(first) && connection.open(first));
+    REQUIRE(connection.attach(first, 100, 60, true, red));
+    const auto a = desktop.keyboard_window();
+    REQUIRE(connection.connect_sibling(dialog, first) && connection.open(dialog));
+    xdg_toplevel_set_parent(dialog.toplevel, first.toplevel);
+    REQUIRE(connection.attach(dialog, 20, 10, true, blue));
+    const auto child = desktop.keyboard_window();
+    REQUIRE(a && child && a != child);
+    const auto child_box = desktop.windows().view(*child).geometry;
+    REQUIRE(connection.connect(second) && connection.open(second));
+    REQUIRE(connection.attach(second, 100, 60, true, green));
+    const auto b = desktop.keyboard_window();
+    REQUIRE(connection.connect(third) && connection.open(third));
+    REQUIRE(connection.attach(third, 100, 60, true, red));
+    const auto c = desktop.keyboard_window();
+    REQUIRE(b && c && b != c);
+
+    seat.x = child_box.x + 3;
+    seat.y = child_box.y + 3;
+    seat.input->refresh_pointer();
+    REQUIRE(connection.wait(third, [&] { return third.pointer_surface == third.surface; }));
+    auto placed = scene.snapshot().window_placements;
+    REQUIRE(desktop.dispatch(action(ActionKind::cycle_focus_mru)).value_or(false));
+    REQUIRE(scene.snapshot().window_placements - placed == 2 && desktop.keyboard_window() == b);
+    REQUIRE(connection.wait(second, [&] {
+        return second.pointer_surface == second.surface &&
+               second.keyboard_surface == second.surface;
+    }));
+    REQUIRE(wait_pixel(connection, second, output.get(), seat.x, seat.y, green));
+
+    const auto parent_box = desktop.windows().view(*a).geometry;
+    placed = scene.snapshot().window_placements;
+    seat.click(parent_box.x + 3, parent_box.y + 3);
+    REQUIRE(scene.snapshot().window_placements - placed == 4 && desktop.keyboard_window() == a);
+    REQUIRE(hit(scene, child_box, *child));
+    REQUIRE(wait_pixel(connection, dialog, output.get(), child_box.x + 3, child_box.y + 3, blue));
+    placed = scene.snapshot().window_placements;
+    REQUIRE(
+        desktop.dispatch(directional_action(ActionKind::focus, Direction::right)).value_or(false));
+    REQUIRE(scene.snapshot().window_placements - placed == 4 && desktop.keyboard_window() == b);
+    REQUIRE(wait_pixel(connection, second, output.get(), child_box.x + 3, child_box.y + 3, green));
+    return true;
+}
+
 bool run_window_stacking(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -4280,7 +4333,8 @@ int main(int argc, char **argv) {
         config.window.border_width = 0;
         auto scrolling = config;
         scrolling.window.layout = seaside::Layout::scrolling;
-        return run_fixture(config, run_window_stacking) &&
+        return run_fixture(config, run_ordinary_focus_placement) &&
+                       run_fixture(config, run_window_stacking) &&
                        run_fixture(scrolling, run_window_stacking)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;

@@ -105,6 +105,7 @@ class TtyInput final {
     void set_focus_cycle(bool active, bool committed = false) noexcept;
     void set_focus(wlr_surface *surface) noexcept;
     wlr_seat *seat() const noexcept;
+    bool has_focus_grab() const noexcept;
     void refresh_pointer() noexcept;
     void cursor_presented(wlr_output *output, const timespec *when) noexcept;
     // Take over a live client grab and return its initiating button, or zero.

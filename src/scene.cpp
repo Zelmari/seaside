@@ -377,6 +377,10 @@ std::uint32_t Scene::window_commit_serial(std::uint64_t id) const noexcept {
     return seaside_scene_window_commit_serial(bridge_.get(), id);
 }
 
+bool Scene::settled_floating_window(std::uint64_t id) const noexcept {
+    return seaside_scene_settled_floating_window(bridge_.get(), id);
+}
+
 seaside_scene_rect Scene::window_content_geometry(std::uint64_t id) const noexcept {
     return seaside_scene_window_content_geometry(bridge_.get(), id);
 }

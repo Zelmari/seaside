@@ -260,9 +260,20 @@ void Desktop::on_layer_changed(void *self) noexcept {
     }
 }
 
-void Desktop::project(WindowId resize, WindowId family) {
+void Desktop::project_focus(std::optional<WindowId> previous) {
+    if (previous && previous == keyboard_window_ && !drag_ && opening_.empty() &&
+        fitting_.empty() && !(input_ && input_->has_focus_grab()) &&
+        windows_.ordinary_focus_pair(*previous) && scene_.settled_floating_window(*previous) &&
+        scene_.settled_floating_window(*windows_.focused_window())) {
+        project(0, *windows_.focused_window(), *previous);
+    } else {
+        project();
+    }
+}
+
+void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
     if (!opening_.empty()) {
-        family = 0;
+        root = 0;
         opening_.clear();
         wl_event_source_timer_update(opening_deadline_, 0);
     }
@@ -270,7 +281,7 @@ void Desktop::project(WindowId resize, WindowId family) {
         const auto view = windows_.view(drag_->window);
         if (!view.visible || view.maximized || view.fullscreen || (drag_->client && view.tiled) ||
             (drag_->resize && drag_->tiled != view.tile_layout)) {
-            family = 0;
+            root = 0;
             discard_drag();
         }
     }
@@ -282,7 +293,7 @@ void Desktop::project(WindowId resize, WindowId family) {
         const auto work = from_scene(
             scene_.layer_work_area(handle, to_scene(*bounds), windows_.has_fullscreen(record.id)));
         if (record.work != work) {
-            family = 0;
+            root = 0;
             discard_drag();
             if (!windows_.update_output(record.id, *bounds, work)) {
                 failed_ = true;
@@ -363,12 +374,16 @@ void Desktop::project(WindowId resize, WindowId family) {
             fitting_.erase(id);
         }
     };
-    if (family && !(resize && windows_.view(resize).tiled)) {
-        // Descendants follow the moving geometry, including nested dialogs. They share the
-        // parent's home workspace even when the family is displayed on a pinned workspace.
-        const auto home = windows_.state().window(family)->home_workspace;
+    if (root && previous_focus && !layer_focus) {
+        const auto [first, second] = std::minmax(root, previous_focus);
+        place(*windows_.state().window(first));
+        place(*windows_.state().window(second));
+    } else if (root && !previous_focus && !(resize && windows_.view(resize).tiled)) {
+        // Visit the affected subtrees in the same order as a full placement. Dialogs
+        // share their parent's home even when the family is pinned on another workspace.
+        const auto home = windows_.state().window(root)->home_workspace;
         for (const auto id : windows_.state().workspace(home)->windows) {
-            if (id == family || windows_.is_descendant(id, family)) {
+            if (id == root || windows_.is_descendant(id, root)) {
                 place(*windows_.state().window(id));
             }
         }
@@ -908,7 +923,12 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     if (focus_changed) {
         scene_.select_layer(nullptr);
     }
-    project(resized, !had_drag && !focus_changed ? resized : 0);
+    if (!had_drag &&
+        (action.kind == ActionKind::focus || action.kind == ActionKind::cycle_focus_mru)) {
+        project_focus(focused);
+    } else {
+        project(resized, !had_drag && !focus_changed ? resized : 0);
+    }
     return changed;
 } catch (...) {
     failed_ = true;
@@ -977,6 +997,7 @@ bool Desktop::button(WindowId id, std::uint32_t button, bool pressed, std::uint8
     if (drag_) {
         return false;
     }
+    const auto previous = windows_.focused_window();
     if (id) {
         scene_.select_layer(nullptr);
         windows_.click(id);
@@ -1019,7 +1040,11 @@ bool Desktop::button(WindowId id, std::uint32_t button, bool pressed, std::uint8
     }
     // Focusing by click or arming a drag must not publish an unfinished tiled opening.
     if (opening_.empty()) {
-        project();
+        if (id) {
+            project_focus(previous);
+        } else {
+            project();
+        }
     } else {
         auto *layer_focus = scene_.layer_keyboard_focus(focused_output_handle());
         const auto focused = windows_.focused_window().value_or(0);

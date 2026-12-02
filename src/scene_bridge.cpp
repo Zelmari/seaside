@@ -2635,6 +2635,13 @@ uint32_t seaside_scene_window_commit_serial(const struct seaside_scene_bridge *s
     return view ? view->toplevel->base->current.configure_serial : 0;
 }
 
+bool seaside_scene_settled_floating_window(const struct seaside_scene_bridge *scene, uint64_t id) {
+    const auto *view = find_view(scene, id);
+    return view && view->mapped && view->placement.visible && !view->restore_serial &&
+           !view->placement.unconstrained_restore && !view->placement.fit_resize_buffer &&
+           !view->placement.interactive_resize && ordinary_buffer(view);
+}
+
 struct seaside_scene_rect
 seaside_scene_window_content_geometry(const struct seaside_scene_bridge *scene, uint64_t id) {
     const struct scene_view *view = find_view(scene, id);

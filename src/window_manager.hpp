@@ -74,6 +74,7 @@ class WindowManager final {
     WindowId transient_root(WindowId id) const;
 
     std::optional<WindowId> focused_window() const noexcept { return focused_window_; }
+    bool ordinary_focus_pair(WindowId previous) const;
     bool click(WindowId id);
     bool focus_direction(Direction direction);
     bool cycle_focus(bool held);

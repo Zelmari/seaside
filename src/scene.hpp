@@ -64,6 +64,7 @@ class Scene final {
     void place_window(std::uint64_t id, const seaside_scene_window_placement &placement) noexcept;
     std::uint32_t configure_tiled_window(std::uint64_t id, seaside_scene_rect geometry) noexcept;
     std::uint32_t window_commit_serial(std::uint64_t id) const noexcept;
+    bool settled_floating_window(std::uint64_t id) const noexcept;
     seaside_scene_rect window_content_geometry(std::uint64_t id) const noexcept;
     void set_fit_resize_buffer(std::uint64_t id, bool fit) noexcept;
     wlr_surface *window_surface(std::uint64_t id) noexcept;
