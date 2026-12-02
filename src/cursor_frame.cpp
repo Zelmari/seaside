@@ -2,6 +2,8 @@
 #include "wlr_compat.hpp"
 
 #include <cmath>
+#include <cstring>
+#include <new>
 #include <wayland-server-protocol.h>
 
 extern "C" {
@@ -11,6 +13,41 @@ extern "C" {
 }
 
 namespace seaside {
+
+namespace {
+struct CallbackBatch {
+    wl_listener destroy;
+    int size;
+};
+
+void destroy_batch(wl_listener *listener, void *) noexcept {
+    CallbackBatch *batch = wl_container_of(listener, batch, destroy);
+    wl_list_remove(&batch->destroy.link);
+    delete batch;
+}
+} // namespace
+
+void CursorFrame::record_callback_batch(wlr_surface *surface) noexcept {
+    auto *list = &surface->pending.frame_callback_list;
+    if (list->next == list->prev ||
+        (surface->role && std::strcmp(surface->role->name, "wl_pointer-cursor") != 0)) {
+        return;
+    }
+    // wlroots prepends whole batches on commit, including cached commits. Tag
+    // multi-request batches before that boundary disappears. Roleless surfaces
+    // can already have callbacks when first selected as the cursor.
+    auto *first = wl_resource_from_link(list->next);
+    if (wl_resource_get_destroy_listener(first, destroy_batch)) {
+        return;
+    }
+    auto *batch = new (std::nothrow) CallbackBatch{{}, wl_list_length(list)};
+    if (!batch) {
+        wl_resource_post_no_memory(surface->resource);
+        return;
+    }
+    batch->destroy.notify = destroy_batch;
+    wl_resource_add_destroy_listener(first, &batch->destroy);
+}
 
 void CursorFrame::callback_destroy(wl_listener *listener, void *) noexcept {
     Callback *watch = wl_container_of(listener, watch, destroy);
@@ -56,13 +93,21 @@ void CursorFrame::submit(const wlr_output_cursor &cursor, bool showing,
     surface_ = surface;
     destroy_.notify = surface_destroy;
     wl_signal_add(&surface->events.destroy, &destroy_);
-    auto watch = callbacks_.begin();
-    wl_resource *resource;
-    wl_resource_for_each(resource, list) {
-        watch->destroy.notify = callback_destroy;
-        watch->resource = resource;
-        wl_resource_add_destroy_listener(resource, &watch->destroy);
-        ++watch;
+    // Place newest batches at the end, preserving request order inside each.
+    // Submissions include complete commits, so competing flips can retire a
+    // whole batch, never only part of one.
+    auto end = callbacks_.end();
+    for (auto *link = list->next; link != list;) {
+        auto *tag = wl_resource_get_destroy_listener(wl_resource_from_link(link), destroy_batch);
+        CallbackBatch *batch = tag ? wl_container_of(tag, batch, destroy) : nullptr;
+        auto begin = end - (batch ? batch->size : 1);
+        for (auto watch = begin; watch != end; ++watch) {
+            watch->destroy.notify = callback_destroy;
+            watch->resource = wl_resource_from_link(link);
+            wl_resource_add_destroy_listener(watch->resource, &watch->destroy);
+            link = link->next;
+        }
+        end = begin;
     }
 }
 

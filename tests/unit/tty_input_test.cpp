@@ -1019,6 +1019,8 @@ static void create_pointer_seat(struct wl_display *server, struct wlr_backend *b
 struct FrameReceipt {
     unsigned count = 0;
     uint32_t msec = 0;
+    std::string *delivery = nullptr;
+    char label = 0;
 
     wl_callback *request(wl_surface *surface) {
         static const wl_callback_listener listener{
@@ -1026,6 +1028,9 @@ struct FrameReceipt {
                 auto *receipt = static_cast<FrameReceipt *>(data);
                 ++receipt->count;
                 receipt->msec = msec;
+                if (receipt->delivery) {
+                    receipt->delivery->push_back(receipt->label);
+                }
                 wl_callback_destroy(callback);
             }};
         auto *callback = wl_surface_frame(surface);
@@ -1072,6 +1077,35 @@ static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_su
     round_trip(server, client);
     check(receipts[8].count == 1 && receipts[8].msec == 2000,
           "discard or competing output presentation lost or duplicated a cursor callback");
+    for (bool newer_first : {false, true}) {
+        std::string order;
+        FrameReceipt batches[5];
+        char label = 'a';
+        for (auto &receipt : batches) {
+            receipt.delivery = &order;
+            receipt.label = label++;
+        }
+        batches[0].request(cursor);
+        batches[1].request(cursor);
+        wl_surface_commit(cursor);
+        round_trip(server, client);
+        frame.submit(plane, true, input.cursor_frame_surface());
+        batches[2].request(cursor);
+        wl_surface_commit(cursor);
+        batches[3].request(cursor);
+        batches[4].request(cursor);
+        wl_surface_commit(cursor);
+        round_trip(server, client);
+        other_output.submit(plane, true, input.cursor_frame_surface());
+        auto &first = newer_first ? other_output : frame;
+        auto &second = newer_first ? frame : other_output;
+        first.present(output, input.cursor_frame_surface(), {4, 0});
+        round_trip(server, client);
+        check(order == (newer_first ? "abcde" : "ab"), "first flip reordered cursor callbacks");
+        second.present(output, input.cursor_frame_surface(), {5, 0});
+        round_trip(server, client);
+        check(order == "abcde", "competing flips reordered or duplicated cursor callbacks");
+    }
     wlr_backend_destroy(backend);
 }
 

@@ -18,6 +18,7 @@ class CursorFrame {
     CursorFrame(const CursorFrame &) = delete;
     CursorFrame &operator=(const CursorFrame &) = delete;
 
+    static void record_callback_batch(wlr_surface *surface) noexcept;
     void submit(const wlr_output_cursor &cursor, bool showing, wlr_surface *surface) noexcept;
     bool visible_motion() const noexcept;
     void present(wlr_output *output, wlr_surface *current_surface, const timespec &when) noexcept;

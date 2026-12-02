@@ -1,4 +1,5 @@
 #include "tty_input.hpp"
+#include "cursor_frame.hpp"
 #include "text_input.hpp"
 #include "wl_array_span.hpp"
 #include "wlr_input_method_compat.hpp"
@@ -80,7 +81,7 @@ struct TtyInputState {
     struct wlr_pointer_constraints_v1 *constraints;
     struct wlr_pointer_constraint_v1 *constraint;
     struct wlr_pointer_constraint_v1 *restore_fullscreen_lock;
-    struct wl_protocol_logger *constraint_logger;
+    struct wl_protocol_logger *request_logger;
     struct {
         struct wl_client *client;
         uint32_t id;
@@ -496,8 +497,8 @@ static bool is_explicitly_empty(const union wl_argument &argument) {
     return region && !pixman_region32_not_empty(wlr_region_from_resource(region));
 }
 
-static void track_constraint_region(void *data, enum wl_protocol_logger_type direction,
-                                    const struct wl_protocol_logger_message *message) noexcept {
+static void track_input_request(void *data, enum wl_protocol_logger_type direction,
+                                const struct wl_protocol_logger_message *message) noexcept {
     if (direction != WL_PROTOCOL_LOGGER_REQUEST) {
         return;
     }
@@ -507,6 +508,11 @@ static void track_constraint_region(void *data, enum wl_protocol_logger_type dir
     // regions with an empty region. Record that distinction before dispatch.
     struct wl_resource *resource = message->resource;
     const char *protocol = wl_resource_get_class(resource);
+    if (input->options.client_cursor && message->arguments_count == 0 &&
+        strcmp(message->message->name, "commit") == 0 && strcmp(protocol, "wl_surface") == 0) {
+        CursorFrame::record_callback_batch(wlr_surface_from_resource(resource));
+        return;
+    }
     if (message->arguments_count == 5 &&
         wl_resource_get_user_data(resource) == input->constraints &&
         strcmp(protocol, "zwp_pointer_constraints_v1") == 0 &&
@@ -737,8 +743,6 @@ static void handle_new_constraint(struct wl_listener *listener, void *data) noex
 }
 
 static void forget_constraint_protocol(TtyInputState *input) {
-    wl_protocol_logger_destroy(input->constraint_logger);
-    input->constraint_logger = nullptr;
     wl_list_remove(&input->constraints_destroy.link);
     wl_list_remove(&input->new_constraint.link);
     input->constraints = nullptr;
@@ -1712,6 +1716,10 @@ static const struct wlr_keyboard_impl client_keyboard_impl = {.name = "seaside-s
 static void handle_seat_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     TtyInputState *input = wl_container_of(listener, input, seat_destroy);
+    if (input->request_logger) {
+        wl_protocol_logger_destroy(input->request_logger);
+        input->request_logger = nullptr;
+    }
     seaside_text_input_destroy(input->text_input);
     input->text_input = nullptr;
     leave_constraint(input, false);
@@ -1769,30 +1777,30 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
              : nullptr;
     struct wlr_relative_pointer_manager_v1 *relative_pointer = nullptr;
     struct wlr_pointer_constraints_v1 *constraints = nullptr;
-    struct wl_protocol_logger *constraint_logger = nullptr;
+    struct wl_protocol_logger *request_logger = nullptr;
     struct wlr_cursor_shape_manager_v1 *cursor_shapes = nullptr;
     const bool needs_cursor = input->options.client_cursor;
     if (seat && input->options.pointer_targets) {
         relative_pointer = wlr_relative_pointer_manager_v1_create(display);
         constraints = wlr_pointer_constraints_v1_create(display);
-        if (constraints) {
-            constraint_logger =
-                wl_display_add_protocol_logger(display, track_constraint_region, input);
-        }
     }
     if (seat && needs_cursor) {
         cursor_shapes = wlr_cursor_shape_manager_v1_create(display, 1);
     }
+    if (constraints || cursor_shapes) {
+        request_logger = wl_display_add_protocol_logger(display, track_input_request, input);
+    }
     if (!seat || !text_input ||
         (input->options.pointer_targets &&
-         (!relative_pointer || !constraints || !constraint_logger)) ||
-        (needs_cursor && !cursor_shapes) || !wlr_data_device_manager_create(display) ||
+         (!relative_pointer || !constraints || !request_logger)) ||
+        (needs_cursor && (!cursor_shapes || !request_logger)) ||
+        !wlr_data_device_manager_create(display) ||
         !wlr_primary_selection_v1_device_manager_create(display) ||
         !wlr_ext_data_control_manager_v1_create(display, 1) ||
         !wlr_data_control_manager_v1_create(display)) {
         xkb_state_unref(shortcut_state);
-        if (constraint_logger) {
-            wl_protocol_logger_destroy(constraint_logger);
+        if (request_logger) {
+            wl_protocol_logger_destroy(request_logger);
         }
         seaside_text_input_destroy(text_input);
         wlr_seat_destroy(seat);
@@ -1804,6 +1812,7 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
     }
 
     input->seat = seat;
+    input->request_logger = request_logger;
     input->text_input = text_input;
     input->group = group;
     input->shortcut_state = shortcut_state;
@@ -1848,7 +1857,6 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
     if (relative_pointer && constraints) {
         input->relative_pointer = relative_pointer;
         input->constraints = constraints;
-        input->constraint_logger = constraint_logger;
         input->relative_pointer_destroy.notify = handle_relative_pointer_destroy;
         input->constraints_destroy.notify = handle_constraints_destroy;
         input->new_constraint.notify = handle_new_constraint;
