@@ -110,14 +110,14 @@ static const wlr_surface_synced_impl attachment_impl{.state_size = sizeof(SyncSt
                                                      .move_state = move_attachment,
                                                      .commit = nullptr};
 
-bool seaside_wlr_fractional_box(const struct wlr_fbox &box) {
+static bool fractional_box(const struct wlr_fbox &box) {
     return box.x != std::floor(box.x) || box.y != std::floor(box.y) ||
            box.width != std::floor(box.width) || box.height != std::floor(box.height);
 }
 
 static void preserve_viewport_damage(struct wlr_surface_state &pending) {
     if (!pixman_region32_not_empty(&pending.surface_damage) || !pending.viewport.has_src ||
-        !seaside_wlr_fractional_box(pending.viewport.src) || !pending.width || !pending.height) {
+        !fractional_box(pending.viewport.src) || !pending.width || !pending.height) {
         return;
     }
     const auto &src = pending.viewport.src;

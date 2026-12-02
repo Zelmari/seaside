@@ -57,6 +57,8 @@ per-output presentation state and frame counters.
   after a surface is mapped. A native window clip leaves 120 of 160 logical
   pixels visible from a one-texel source. Both destination-only and integral
   client viewports check the resulting fractional crop against a full repaint.
+  Pixman also checks the neighboring column of an integral stretched crop,
+  the last column of a 300-to-79 clip, and an uncropped three-pixel control.
 - `part8-projection-sync` models absent, submitted and signaled SHM acquire
   points, live-controller detach and two-output release. For opt-in host
   qualification, use a private `XDG_RUNTIME_DIR` and an accessible render node:

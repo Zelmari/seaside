@@ -3125,6 +3125,72 @@ bool run_viewport_checks(const seaside::Config &config, bool gpu, SceneSetup set
            run_fixture(config, run_native_clipped_viewport, gpu, setup);
 }
 
+bool run_native_crop_edges(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
+    Connection connection(fixture.display);
+    struct Edge {
+        int width, destination, visible, column;
+        unsigned max_damage;
+    };
+    // First damage a column just outside the crop, then the last column
+    // inside a crop. The final full-buffer source is an uncropped control.
+    for (auto [width, destination, visible, column, max_damage] :
+         {Edge{2, 160, 80, 1, 80 * 7}, Edge{300, 0, 79, 78, 3 * 7}, Edge{79, 0, 79, 78, 3}}) {
+        Client client;
+        REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
+        auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+        if (destination) {
+            wp_viewport_set_destination(viewport, destination, 32);
+        } else {
+            wp_viewport_set_source(viewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(32));
+        }
+        REQUIRE(connection.attach(client, width, 32, true, green));
+        const auto id = fixture.desktop.windows().focused_window().value();
+        seaside_scene_window_placement placement{};
+        placement.geometry = {0, 10, destination ? destination : width, 32};
+        placement.clip = {0, 10, visible, 32};
+        placement.output = {0, 0, 160, 90};
+        placement.visible = placement.tiled = true;
+        fixture.scene.place_window(id, placement);
+        REQUIRE(wait_pixel(connection, client, output.get(), visible, 22, 0));
+        REQUIRE(wait_pixel(connection, client, output.get(), visible - 1, 22, green));
+        REQUIRE(matches_full_repaint(connection, client, output.get()));
+
+        const auto before = part3_output_get_snapshot(output.get());
+        const auto frames = client.frames;
+        wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+        REQUIRE(connection.paint_patch(client, client.surface, width, 32, green, {column, 11, 1, 3},
+                                       red));
+        REQUIRE(connection.wait(client, [&] { return client.frames > frames; }));
+        const auto patch = part3_output_get_snapshot(output.get());
+        const auto edge = part3_output_get_pixel(output.get()).rgb;
+        const bool matches = matches_full_repaint(connection, client, output.get());
+        const auto full = part3_output_get_snapshot(output.get());
+        const auto pixels = patch.damaged_pixels - before.damaged_pixels;
+        const auto changed = patch.changed_pixels - before.changed_pixels;
+        std::printf("native width=%d destination=%d visible=%d column=%d: %u changed, %u damaged "
+                    "[%d,%d .. %d,%d), edge %06x; full adds %u changes, edge %06x\n",
+                    width, destination, visible, column, changed, pixels, patch.damage_left,
+                    patch.damage_top, patch.damage_right, patch.damage_bottom, edge,
+                    full.changed_pixels - patch.changed_pixels,
+                    part3_output_get_pixel(output.get()).rgb);
+        REQUIRE(matches && full.changed_pixels == patch.changed_pixels);
+        REQUIRE(patch.damaged_frames == before.damaged_frames + 1 && pixels <= max_damage);
+        REQUIRE(patch.damage_left >= 0 && patch.damage_right == visible && patch.damage_top >= 19 &&
+                patch.damage_bottom <= 26);
+        if (destination) {
+            REQUIRE(edge != red && edge != green && changed > 0 && changed <= 40 * 3);
+        } else {
+            REQUIRE(edge == red && changed == 3);
+        }
+        REQUIRE(wait_pixel(connection, client, output.get(), visible, 22, 0));
+        wp_viewport_destroy(viewport);
+    }
+    return true;
+}
+
 enum class SyncCase { applied, cached, live_detach };
 
 bool run_projection_sync(const Fixture &fixture, SyncCase scenario) {
@@ -4774,7 +4840,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && scenario == "native-viewport") {
         config.window.tiling = false;
-        return run_viewport_checks(config, false, SceneSetup::tty_order) &&
+        return run_fixture(config, run_native_crop_edges, false, SceneSetup::tty_order) &&
+                       run_viewport_checks(config, false, SceneSetup::tty_order) &&
                        run_fixture(config, run_fractional_viewport<true>, false,
                                    SceneSetup::watch_after_map)
                    ? EXIT_SUCCESS
