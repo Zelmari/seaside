@@ -1,0 +1,230 @@
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -24,11 +24,6 @@
+ 	exclude_files += 'backend/session.h'
+ endif
+ 
+-install_subdir('wlr',
+-	install_dir: get_option('includedir') / versioned_name,
+-	exclude_files: exclude_files,
+-)
+-
+ foreach name, have : internal_features
+ 	internal_config.set10('HAVE_' + name.underscorify().to_upper(), have)
+ endforeach
+--- a/include/wlr/meson.build
++++ b/include/wlr/meson.build
+@@ -21,5 +21,3 @@
+ 	output: 'version.h',
+ 	configuration: version_data,
+ )
+-
+-install_headers(conf_h, ver_h, subdir: versioned_name / 'wlr')
+--- a/meson.build
++++ b/meson.build
+@@ -148,11 +148,12 @@
+ 
+ symbols_file = 'wlroots.syms'
+ symbols_flag = '-Wl,--version-script,@0@/@1@'.format(meson.current_source_dir(), symbols_file)
+-lib_wlr = library(
+-	versioned_name, wlr_files,
++lib_wlr = shared_library(
++	'seaside-' + versioned_name, wlr_files,
+ 	dependencies: wlr_deps,
+ 	include_directories: [wlr_inc],
+ 	install: true,
++	install_dir: get_option('libdir') / 'seaside',
+ 	link_args: symbols_flag,
+ 	link_depends: symbols_file,
+ )
+@@ -178,12 +179,4 @@
+ 	subdir('tinywl')
+ endif
+ 
+-pkgconfig = import('pkgconfig')
+-pkgconfig.generate(
+-	lib_wlr,
+-	name: versioned_name,
+-	description: 'Wayland compositor library',
+-	subdirs: versioned_name,
+-	url: 'https://gitlab.freedesktop.org/wlroots/wlroots',
+-	variables: wlr_vars,
+-)
++install_data('LICENSE', install_dir: get_option('datadir') / 'licenses/seaside/wlroots')
+--- a/include/types/wlr_scene.h
++++ b/include/types/wlr_scene.h
+@@ -8,5 +8,7 @@
+ void scene_node_get_size(struct wlr_scene_node *node, int *width, int *height);
+ 
+ void scene_surface_set_clip(struct wlr_scene_surface *surface, struct wlr_box *clip);
++void scene_output_set_transform_surface(struct wlr_scene_output *output,
++	struct wlr_scene_surface *surface);
+ 
+ #endif
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -106,6 +106,9 @@
+ 	struct wlr_color_manager_v1 *color_manager_v1;
+ 
+ 	bool restack_xwayland_surfaces;
++	/* Opt a candidate surface into transform hints independent of DMA-BUF
++	 * format feedback. Called only for its primary scene output. */
++	bool (*prefer_scanout_transform)(struct wlr_surface *surface);
+ 
+ 	struct {
+ 		struct wl_listener linux_dmabuf_v1_destroy;
+@@ -127,6 +130,7 @@
+ 
+ 	struct {
+ 		struct wlr_box clip;
++		struct wlr_scene_output *transform_output;
+ 
+ 		struct wlr_addon addon;
+ 
+@@ -238,6 +242,7 @@
+ 
+ 	struct {
+ 		pixman_region32_t pending_commit_damage;
++		struct wlr_scene_surface *transform_surface;
+ 
+ 		uint8_t index;
+ 
+@@ -596,6 +601,8 @@
+ 	int lx, int ly);
+ 
+ struct wlr_scene_output_state_options {
++	/* A single forced composed retry shouldn't renegotiate client buffers. */
++	bool preserve_transform_hint;
+ 	struct wlr_scene_timer *timer;
+ 
+ 	/**
+--- a/types/scene/surface.c
++++ b/types/scene/surface.c
+@@ -90,12 +90,35 @@
+ 	};
+ }
+ 
++void scene_output_set_transform_surface(struct wlr_scene_output *output,
++		struct wlr_scene_surface *surface) {
++	if (output->transform_surface != surface) {
++		if (output->transform_surface) {
++			output->transform_surface->transform_output = NULL;
++			wlr_surface_set_preferred_buffer_transform(output->transform_surface->surface,
++				WL_OUTPUT_TRANSFORM_NORMAL);
++		}
++		output->transform_surface = surface;
++		if (surface) {
++			assert(!surface->transform_output);
++			surface->transform_output = output;
++		}
++	}
++	if (surface) {
++		// Re-evaluate even when the same output rotates in place.
++		wlr_surface_set_preferred_buffer_transform(surface->surface, output->output->transform);
++	}
++}
++
+ static void handle_scene_buffer_outputs_update(
+ 		struct wl_listener *listener, void *data) {
+ 	struct wlr_scene_surface *surface =
+ 		wl_container_of(listener, surface, outputs_update);
+ 	struct wlr_scene_outputs_update_event *event = data;
+ 	struct wlr_scene *scene = scene_node_get_root(&surface->buffer->node);
++	if (surface->transform_output && surface->transform_output != surface->buffer->primary_output) {
++		scene_output_set_transform_surface(surface->transform_output, NULL);
++	}
+ 
+ 	// If the surface is no longer visible on any output in the scene, keep the
+ 	// last sent preferred configuration to avoid unnecessary redraws
+@@ -391,6 +414,9 @@
+ 
+ static void surface_addon_destroy(struct wlr_addon *addon) {
+ 	struct wlr_scene_surface *surface = wl_container_of(addon, surface, addon);
++	if (surface->transform_output) {
++		scene_output_set_transform_surface(surface->transform_output, NULL);
++	}
+ 
+ 	scene_buffer_unmark_client_buffer(surface->buffer);
+ 
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -2017,7 +2017,9 @@
+ 
+ 	// TODO: also send wl_surface.preferred_buffer_transform when running with
+ 	// pure software rendering
+-	wlr_surface_set_preferred_buffer_transform(surface->surface, preferred_buffer_transform);
++	if (!surface->transform_output) {
++		wlr_surface_set_preferred_buffer_transform(surface->surface, preferred_buffer_transform);
++	}
+ 	wlr_linux_dmabuf_v1_set_surface_feedback(scene->linux_dmabuf_v1,
+ 		surface->surface, &feedback);
+ 
+@@ -2060,7 +2062,7 @@
+ 
+ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
+ 		struct render_list_entry *entry, struct wlr_output_state *state,
+-		const struct render_data *data) {
++		const struct render_data *data, struct wlr_scene_surface **transform_candidate) {
+ 	struct wlr_scene_output *scene_output = data->output;
+ 	struct wlr_scene_node *node = entry->node;
+ 
+@@ -2097,10 +2099,6 @@
+ 		.height = default_height,
+ 	};
+ 
+-	if (buffer->transform != data->transform) {
+-		return SCANOUT_INELIGIBLE;
+-	}
+-
+ 	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
+ 	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
+ 		return SCANOUT_INELIGIBLE;
+@@ -2112,6 +2110,21 @@
+ 			buffer->color_range == WLR_COLOR_RANGE_FULL;
+ 
+ 	if (!(is_color_repr_none || is_color_repr_identity_full)) {
++		return SCANOUT_INELIGIBLE;
++	}
++
++	// A transform-aware client can fix this mismatch, but only if it
++	// receives the hint before the scanout test. Keep DMA-BUF feedback's
++	// own debounce, format selection and backend acceptance independent.
++	if (data->transform != WL_OUTPUT_TRANSFORM_NORMAL &&
++			buffer->primary_output == scene_output && scene_output->scene->prefer_scanout_transform) {
++		struct wlr_scene_surface *surface = wlr_scene_surface_try_from_buffer(buffer);
++		if (surface && scene_output->scene->prefer_scanout_transform(surface->surface)) {
++			*transform_candidate = surface;
++			scene_output_set_transform_surface(scene_output, surface);
++		}
++	}
++	if (buffer->transform != data->transform) {
+ 		return SCANOUT_INELIGIBLE;
+ 	}
+ 
+@@ -2443,9 +2456,11 @@
+ 	// - There are no color transforms that need to be applied
+ 	// - Damage highlight debugging is not enabled
+ 	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
++	struct wlr_scene_surface *transform_candidate = NULL;
+ 	if (options->color_transform == NULL && !render_gamma_lut && list_len == 1
+ 			&& debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
+-		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data);
++		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data,
++			&transform_candidate);
+ 	}
+ 
+ 	if (scanout_result == SCANOUT_INELIGIBLE) {
+@@ -2457,6 +2472,13 @@
+ 		// We either want to scan out or successfully scanned out, so count up towards sending
+ 		// scanout dmabuf feedback
+ 		scene_output->dmabuf_feedback_debounce++;
++	}
++
++	// Also reset on direct scanout (e.g. a window leaving fullscreen that
++	// still fills the output). Loss of visibility/primary is handled by
++	// the scene surface's outputs_update listener.
++	if (!transform_candidate && scene_output->transform_surface && !options->preserve_transform_hint) {
++		scene_output_set_transform_surface(scene_output, NULL);
+ 	}
+ 
+ 	bool scanout = scanout_result == SCANOUT_SUCCESS;

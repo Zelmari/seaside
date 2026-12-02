@@ -38,7 +38,13 @@ endif
 
 add_project_arguments('-DWLR_USE_UNSTABLE', language: ['c', 'cpp'])
 
-wlroots = dependency('wlroots-0.20', version: ['>=0.20.2', '<0.21.0'], include_type: 'system')
+# The private scene implementation separates transform and DMA-BUF feedback.
+# Both the installed compositor and its headless fixtures use this dependency.
+private_wlroots = subproject('wlroots', default_options: [
+  'examples=false', 'backends=drm,libinput,x11', 'renderers=gles2,vulkan',
+  'xwayland=enabled', 'session=enabled', 'color-management=enabled', 'libliftoff=enabled',
+])
+wlroots = private_wlroots.get_variable('wlroots').as_system('system')
 wayland_server = dependency('wayland-server')
 wayland_client = dependency('wayland-client')
 wayland_protocols = dependency('wayland-protocols')
@@ -621,6 +627,8 @@ seaside = executable(
               desktop_foundation, ipc_foundation, idle_foundation, trace_foundation,
               automation_foundation],
   link_depends: bridge_binary,
+  install_rpath: '$ORIGIN' / fs.relative_to(get_option('prefix') / get_option('libdir') / 'seaside',
+                                           get_option('prefix') / get_option('bindir')),
   install: true,
 )
 install_data('packaging/seaside-portals.conf', install_dir: get_option('datadir') / 'xdg-desktop-portal')
@@ -732,13 +740,13 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
 
 part4_fixture = executable(
   'seaside-part4-fixture',
-  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'src/window_screenshot.cpp',
+  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
-  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
+  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update', '-Wl,--wrap=wlr_output_commit_state'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation], install: false,
 )
@@ -775,6 +783,10 @@ test('part6-headless-attention', part4_fixture, args: ['attention'], suite: ['in
 test('part8-fullscreen-aspect', part4_fixture, args: ['fullscreen-aspect'],
   suite: ['integration', 'part8'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
+)
+test('part8-scanout-transform', part4_fixture, args: ['scanout-transform'],
+  suite: ['integration', 'part8'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.2,7.2,12.2b'},
 )
 test('part12-fullscreen-confinement', part4_fixture, args: ['fullscreen-confinement'],
   suite: ['integration', 'part12'], timeout: 30,

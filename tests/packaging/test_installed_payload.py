@@ -19,7 +19,7 @@ def run(*argv, **kwargs):
 def installed_payload(source, build, stage):
     options = json.loads((build / "meson-info/intro-buildoptions.json").read_text())
     paths = {row["name"]: Path(row["value"]) for row in options
-             if row["name"] in {"prefix", "bindir", "libexecdir", "datadir", "sysconfdir"}}
+             if row["name"] in {"prefix", "bindir", "libdir", "libexecdir", "datadir", "sysconfdir"}}
 
     def destination(option, filename):
         return (paths["prefix"] / paths[option] / filename).relative_to("/")
@@ -27,12 +27,15 @@ def installed_payload(source, build, stage):
     binaries = {name: destination("bindir", name) for name in ("seaside", "seasidectl")}
     screenshot = destination("bindir", "seaside-screenshot")
     bridge = destination("libexecdir", "seaside/seaside-xwayland-satellite")
+    wlroots = destination("libdir", "seaside/libseaside-wlroots-0.20.so")
     data = {
         destination("datadir", "doc/seaside/xwayland-bridge/data-control.patch"):
             "packaging/xwayland-bridge/data-control.patch",
         destination("datadir", "doc/seaside/config.example.toml"):
             "Specification/SEASIDE_CONFIG_EXAMPLE.toml",
         destination("datadir", "licenses/seaside/LICENSE"): "LICENSE",
+        destination("datadir", "licenses/seaside/wlroots/LICENSE"):
+            "subprojects/wlroots-0.20.2/LICENSE",
         destination("datadir", "seaside/wallpapers/black.png"): "packaging/black.png",
         destination("datadir", "xdg-desktop-portal/seaside-portals.conf"):
             "packaging/seaside-portals.conf",
@@ -61,8 +64,14 @@ def installed_payload(source, build, stage):
     assert result.returncode == 0, result.stderr or result.stdout
     actual = {path.relative_to(stage) for path in stage.rglob("*")
               if path.is_file() or path.is_symlink()}
-    expected = set(data) | set(binaries.values()) | {bridge, screenshot}
+    expected = set(data) | set(binaries.values()) | {bridge, screenshot, wlroots}
     assert actual == expected, f"Missing {expected - actual}; unexpected {actual - expected}"
+    installed_env = os.environ.copy()
+    installed_env.pop("LD_LIBRARY_PATH", None)  # Meson sets this to the build's wlroots.
+    linked = run("ldd", stage / binaries["seaside"], env=installed_env, check=True).stdout
+    assert any("libseaside-wlroots-0.20.so =>" in line
+               and Path(line.split("=>")[1].split()[0]).resolve() == stage / wlroots
+               for line in linked.splitlines()), linked
     installed_screenshot = stage / screenshot
     assert not installed_screenshot.is_symlink() and os.access(installed_screenshot, os.X_OK)
     assert installed_screenshot.read_bytes() == (source / "tools/seaside-screenshot").read_bytes()
@@ -102,6 +111,7 @@ def check_entrypoints(binaries, home, source, build):
         assert os.access(binary, os.X_OK), binary
     environment = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
                        XDG_STATE_HOME=str(home / "state"))
+    environment.pop("LD_LIBRARY_PATH", None)
     options = json.loads((build / "meson-info/intro-buildoptions.json").read_text())
     package_version = next(row["value"] for row in options if row["name"] == "package_version")
     project = json.loads((build / "meson-info/intro-projectinfo.json").read_text())

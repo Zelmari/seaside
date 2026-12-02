@@ -30,6 +30,12 @@ locally and uses `wrap_mode=nodownload`. The installed session workflow starts
 from the Arch package so it can use the package-owned wallpaper and portal
 configuration. [Install and run](USER_GUIDE.md#install-on-arch)
 
+The compositor and its fixtures link a private wlroots 0.20.2 with the scene
+transform-feedback patch in `subprojects/packagefiles`. Meson verifies and
+unpacks the bundled source archive offline. Its library installs under
+`lib/seaside/`; system wlroots packages and headers remain independently usable.
+The Arch build needs `glslang`, `vulkan-headers` and `hwdata` for this library.
+
 Handwritten sources use C++23. Meson also compiles Wayland scanner output as C.
 The `wlr_*_compat.hpp` headers adapt wlroots and generated layer-shell headers
 for C++ consumers. Keep the compatibility macros scoped to those includes.

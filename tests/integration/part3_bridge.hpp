@@ -26,6 +26,7 @@ struct part3_output_pixel {
 
 struct wlr_backend *part3_headless_backend_create(struct wl_display *display);
 struct wlr_renderer *part3_pixman_renderer_create(void);
+struct wlr_renderer *part3_render_node_renderer(const char *path);
 struct part3_output *part3_output_create(struct wl_display *display, struct wlr_backend *backend,
                                          struct wlr_allocator *allocator,
                                          struct wlr_renderer *renderer);

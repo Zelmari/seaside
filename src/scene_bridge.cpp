@@ -1232,6 +1232,7 @@ static void view_set_parent(struct wl_listener *listener, void *data) noexcept {
 }
 
 static void destroy_view(struct scene_view *view) {
+    view->toplevel->base->data = nullptr;
     seaside_scene_blur_destroy(&view->blur);
     if (view->pending_icon) {
         wlr_xdg_toplevel_icon_v1_unref(view->pending_icon);
@@ -1300,6 +1301,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
         return;
     }
     view->tree->node.data = view;
+    toplevel->base->data = view;
     wlr_scene_node_set_enabled(&view->tree->node, false);
     view->commit.notify = view_commit;
     view->map.notify = view_map;
@@ -1799,7 +1801,9 @@ static bool commit_frame(struct scene_output *view) {
     if (compose) {
         wlr_output_lock_attach_render(output, true);
     }
-    bool built = wlr_scene_output_build_state(scene_output, &state, nullptr);
+    wlr_scene_output_state_options options{};
+    options.preserve_transform_hint = view->retry_composed || retry_lut;
+    bool built = wlr_scene_output_build_state(scene_output, &state, &options);
     if (compose) {
         wlr_output_lock_attach_render(output, false);
     }
@@ -1987,6 +1991,14 @@ static void activation_destroy(struct wl_listener *listener, void *data) noexcep
     scene->activation = nullptr;
 }
 
+static bool prefer_scanout_transform(struct wlr_surface *surface) noexcept {
+    auto *root = wlr_surface_get_root_surface(surface);
+    auto *toplevel = root ? wlr_xdg_toplevel_try_from_wlr_surface(root) : nullptr;
+    const auto *view = toplevel ? static_cast<scene_view *>(toplevel->base->data) : nullptr;
+    return view && view->owner->direct_scanout && view->mapped && view->placement.visible &&
+           view->placement.fullscreen;
+}
+
 static void request_activation(struct wl_listener *listener, void *data) noexcept {
     auto *scene = SceneListener::owner(listener);
     const struct wlr_xdg_activation_v1_request_activate_event *request =
@@ -2029,6 +2041,7 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
     if (!scene->scene) {
         return nullptr;
     }
+    scene->scene->prefer_scanout_transform = prefer_scanout_transform;
     scene->backgrounds = wlr_scene_tree_create(&scene->scene->tree);
     scene->windows = wlr_scene_tree_create(&scene->scene->tree);
     scene->drag_icons = wlr_scene_tree_create(&scene->scene->tree);

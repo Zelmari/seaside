@@ -33,6 +33,7 @@
 #include <memory>
 #include <png.h>
 #include <poll.h>
+#include <span>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -189,6 +190,8 @@ struct Client {
     bool owns_display = true;
     wl_registry *registry = nullptr;
     wl_compositor *compositor = nullptr;
+    unsigned compositor_version = 4;
+    std::vector<wl_output_transform> transform_hints;
     wl_subcompositor *subcompositor = nullptr;
     wl_shm *shm = nullptr;
     xdg_wm_base *shell = nullptr;
@@ -224,6 +227,7 @@ struct Client {
     Configure pending;
     Configure configured;
     std::uint32_t serial = 0;
+    std::uint32_t acked_serial = 0;
     unsigned configures = 0;
     unsigned frames = 0;
     bool close_requested = false;
@@ -420,7 +424,8 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     auto &client = *static_cast<Client *>(data);
     if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
         client.compositor = static_cast<wl_compositor *>(
-            wl_registry_bind(registry, name, &wl_compositor_interface, 4));
+            wl_registry_bind(registry, name, &wl_compositor_interface,
+                             std::min(version, client.compositor_version)));
     } else if (std::strcmp(interface, wl_subcompositor_interface.name) == 0) {
         client.subcompositor = static_cast<wl_subcompositor *>(
             wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
@@ -532,6 +537,20 @@ void frame_done(void *data, wl_callback *callback, std::uint32_t) {
 }
 const wl_callback_listener frame_listener{.done = frame_done};
 
+void watch_transforms(wl_surface *surface, std::vector<wl_output_transform> &events) {
+    static const wl_surface_listener hints{
+        .enter = [](void *, wl_surface *, wl_output *) {},
+        .leave = [](void *, wl_surface *, wl_output *) {},
+        .preferred_buffer_scale = [](void *, wl_surface *, int32_t) {},
+        .preferred_buffer_transform =
+            [](void *data, wl_surface *, uint32_t transform) {
+                static_cast<std::vector<wl_output_transform> *>(data)->push_back(
+                    static_cast<wl_output_transform>(transform));
+            },
+    };
+    wl_surface_add_listener(surface, &hints, &events);
+}
+
 class Connection {
   public:
     explicit Connection(wl_display *server) : server_(server) {}
@@ -617,6 +636,7 @@ class Connection {
 
     bool open(Client &client, int minimum_width = 0, bool negotiate_decoration = false) {
         client.surface = wl_compositor_create_surface(client.compositor);
+        watch_transforms(client.surface, client.transform_hints);
         client.xdg = xdg_wm_base_get_xdg_surface(client.shell, client.surface);
         xdg_surface_add_listener(client.xdg, &surface_listener, &client);
         client.toplevel = xdg_surface_get_toplevel(client.xdg);
@@ -655,6 +675,40 @@ class Connection {
 
     bool attach_configured(Client &client, std::uint32_t rgb = 0) {
         return attach(client, client.configured.width, client.configured.height, true, rgb);
+    }
+
+    // Four distinct logical corners let the output observer catch a missing
+    // or reversed rotation. Buffer dimensions are physical; configures aren't.
+    bool paint_corners(Client &client, bool obey_hint) {
+        const auto transform = obey_hint && !client.transform_hints.empty()
+                                   ? client.transform_hints.back()
+                                   : WL_OUTPUT_TRANSFORM_NORMAL;
+        const int width = client.configured.width, height = client.configured.height;
+        const bool rotated =
+            transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270;
+        const int stride = rotated ? height : width;
+        std::vector<uint32_t> pixels(width * height);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                int bx = x, by = y;
+                if (transform == WL_OUTPUT_TRANSFORM_90) {
+                    bx = y;
+                    by = width - 1 - x;
+                } else if (transform == WL_OUTPUT_TRANSFORM_270) {
+                    bx = height - 1 - y;
+                    by = x;
+                }
+                pixels[by * stride + bx] = y < height / 2 ? (x < width / 2 ? red : green)
+                                                          : (x < width / 2 ? blue : 0xffffff);
+            }
+        }
+        wl_surface_set_buffer_transform(client.surface, transform);
+        const auto frames = client.frames;
+        wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+        const auto serial = client.serial == client.acked_serial ? 0 : client.serial;
+        return queue_buffer(client, client.surface, client.xdg, serial, stride,
+                            rotated ? width : height, 0, pixels) &&
+               wait(client, [&] { return client.frames > frames; });
     }
 
     bool attach_subsurface(Client &client, Subsurface &subsurface, int width, int height,
@@ -709,7 +763,8 @@ class Connection {
     }
 
     bool queue_buffer(Client &client, wl_surface *surface, xdg_surface *xdg, std::uint32_t serial,
-                      int width, int height, std::uint32_t rgb) {
+                      int width, int height, std::uint32_t rgb,
+                      std::span<const std::uint32_t> pixels = {}) {
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
             return false;
         }
@@ -723,14 +778,18 @@ class Connection {
             close(fd);
             return false;
         }
-        if (rgb) {
+        if (rgb || !pixels.empty()) {
             void *data =
                 mmap(nullptr, static_cast<std::size_t>(length), PROT_WRITE, MAP_SHARED, fd, 0);
             if (data == MAP_FAILED) {
                 close(fd);
                 return false;
             }
-            std::fill_n(static_cast<std::uint32_t *>(data), width * height, rgb);
+            if (pixels.empty()) {
+                std::fill_n(static_cast<std::uint32_t *>(data), width * height, rgb);
+            } else {
+                std::copy(pixels.begin(), pixels.end(), static_cast<std::uint32_t *>(data));
+            }
             munmap(data, static_cast<std::size_t>(length));
         }
         auto *pool = wl_shm_create_pool(client.shm, fd, length);
@@ -740,6 +799,9 @@ class Connection {
         close(fd);
         if (serial) {
             xdg_surface_ack_configure(xdg, serial);
+            if (surface == client.surface) {
+                client.acked_serial = serial;
+            }
         }
         wl_surface_attach(surface, buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, width, height);
@@ -786,14 +848,17 @@ struct Fixture {
     }
 };
 
-template <typename Scenario> bool run_fixture(const seaside::Config &config, Scenario scenario) {
+template <typename Scenario>
+bool run_fixture(const seaside::Config &config, Scenario scenario,
+                 const char *render_node = nullptr) {
     auto server = seaside::Server::create();
     REQUIRE(server);
     auto *display = (*server)->display();
     auto scene = seaside::Scene::create(display);
     REQUIRE(scene);
     auto *backend = part3_headless_backend_create(display);
-    auto *renderer = part3_pixman_renderer_create();
+    auto *renderer =
+        render_node ? part3_render_node_renderer(render_node) : part3_pixman_renderer_create();
     if (!backend || !renderer) {
         if (backend) {
             seaside_wlr_backend_destroy(backend);
@@ -804,6 +869,10 @@ template <typename Scenario> bool run_fixture(const seaside::Config &config, Sce
         return false;
     }
     REQUIRE((*server)->start(backend, renderer));
+    if (render_node) {
+        REQUIRE((*server)->dmabuf());
+        (*scene)->set_linux_dmabuf((*server)->dmabuf());
+    }
     seaside::Desktop desktop(**scene, config);
     return scenario({display, **scene, desktop, backend, (*server)->allocator(), renderer});
 }
@@ -3082,6 +3151,142 @@ bool run_window_stacking(const Fixture &fixture) {
     return true;
 }
 
+bool run_scanout_transform(const Fixture &fixture, unsigned version) {
+    auto left = fixture.output(), right = fixture.output();
+    REQUIRE(left && right);
+    auto *portrait = part3_output_handle(left.get());
+    auto *landscape = part3_output_handle(right.get());
+    auto &desktop = fixture.desktop;
+    const WindowRect rotated_bounds{0, 0, 90, 160};
+    REQUIRE(part3_output_set_transform(left.get(), WL_OUTPUT_TRANSFORM_90));
+    REQUIRE(desktop.add_output(portrait, "portrait", rotated_bounds));
+    REQUIRE(desktop.add_output(landscape, "landscape", {90, 0, 160, 90}));
+    part3_output_allow_scanout(left.get());
+    part3_output_allow_scanout(right.get());
+    Connection connection(fixture.display);
+    Client game;
+    game.compositor_version = version;
+    REQUIRE(connection.connect(game) && connection.open(game));
+    REQUIRE(wl_surface_get_version(game.surface) == version);
+    REQUIRE(connection.attach(game, ordinary_width, ordinary_height));
+    xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+    REQUIRE(connection.wait(game, [&] {
+        return game.configured.fullscreen && game.configured.width == 90 &&
+               game.configured.height == 160;
+    }));
+    const auto presented = [&](wlr_output *output, std::string_view path) {
+        return connection.wait(
+            game, [&] { return fixture.scene.render_status(output).presentation_mode == path; });
+    };
+    REQUIRE(connection.paint_corners(game, false));
+    REQUIRE(presented(portrait, "composed"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 86, blue));
+    if (version < WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION) {
+        REQUIRE(game.transform_hints.empty());
+        return true;
+    }
+    const auto hint = [&](wl_output_transform transform) {
+        return connection.wait(game, [&] {
+            return !game.transform_hints.empty() && game.transform_hints.back() == transform;
+        });
+    };
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_90));
+    // Stay composed across the wlroots feedback debounce while ignoring the
+    // hint, then honor exactly the event the client received.
+    const auto initial_hints = game.transform_hints.size();
+    for (int i = 0; i < 35; ++i) {
+        REQUIRE(connection.paint_corners(game, false));
+    }
+    REQUIRE(game.transform_hints.size() == initial_hints && presented(portrait, "composed"));
+    for (int i = 0; i < 35; ++i) {
+        REQUIRE(connection.paint_corners(game, true));
+    }
+    REQUIRE(game.transform_hints.size() == initial_hints && presented(portrait, "scanout"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 86, blue));
+    part8_reject_next_frame(portrait);
+    REQUIRE(connection.wait(game, [&] {
+        const auto status = fixture.scene.render_status(portrait);
+        return status.fallback_reason &&
+               std::string_view(status.fallback_reason) == "scanout commit rejected";
+    }));
+    REQUIRE(game.transform_hints.size() == initial_hints);
+    REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+
+    // Same output, same logical size, different buffer orientation.
+    REQUIRE(part3_output_set_transform(left.get(), WL_OUTPUT_TRANSFORM_270));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    const auto rotated_hints = game.transform_hints.size();
+    for (int i = 0; i < 35; ++i) {
+        REQUIRE(connection.paint_corners(game, false));
+    }
+    REQUIRE(game.transform_hints.size() == rotated_hints && presented(portrait, "composed"));
+    REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, blue));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 86, green));
+    Layer overlay;
+    overlay.create(game, game.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+                   ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 12, 12, 0);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        overlay.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    REQUIRE(map_layer(connection, game, overlay, 12, 12, 0xffffff));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL) && presented(portrait, "composed"));
+    REQUIRE(connection.paint_corners(game, true));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 3, 0xffffff));
+    overlay.destroy();
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 3, red));
+
+    // Give an opaque subsurface the entire output. The hint belongs to
+    // the scene buffer that can scan out, even when the XDG root is hidden.
+    {
+        std::vector<wl_output_transform> child_hints;
+        Subsurface child;
+        child.surface = wl_compositor_create_surface(game.compositor);
+        watch_transforms(child.surface, child_hints);
+        child.role =
+            wl_subcompositor_get_subsurface(game.subcompositor, child.surface, game.surface);
+        wl_subsurface_set_desync(child.role);
+        REQUIRE(connection.attach_subsurface(game, child, 90, 160, green));
+        wl_surface_commit(game.surface);
+        REQUIRE(connection.wait(game, [&] {
+            return !child_hints.empty() && child_hints.back() == WL_OUTPUT_TRANSFORM_270;
+        }));
+        REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+        wl_surface_set_buffer_transform(child.surface, child_hints.back());
+        REQUIRE(connection.attach_subsurface(game, child, 160, 90, green));
+        REQUIRE(presented(portrait, "scanout"));
+        REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
+    }
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+
+    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 6)));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    REQUIRE(connection.wait(game, [&] {
+        return game.configured.fullscreen && game.configured.width == 160 &&
+               game.configured.height == 90;
+    }));
+    REQUIRE(connection.paint_corners(game, true) && presented(landscape, "scanout"));
+    REQUIRE(wait_pixel(connection, game, right.get(), 2, 3, red));
+    REQUIRE(wait_pixel(connection, game, right.get(), 157, 86, 0xffffff));
+    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 1)));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    fixture.scene.set_render_policy(false, false, false, 4500);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    fixture.scene.set_render_policy(true, false, false, 4500);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    xdg_toplevel_unset_fullscreen(game.toplevel);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    desktop.remove_output(portrait);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
 std::optional<seaside::Resolution> read_solid_png(const std::filesystem::path &file,
                                                   std::uint32_t rgb) {
     png_image image{};
@@ -4151,6 +4356,21 @@ int main(int argc, char **argv) {
                    : EXIT_FAILURE;
     }
     const std::string_view scenario = argv[1];
+    if (argc == 3 && scenario == "scanout-transform-render-node") {
+        config.window.tiling = false;
+        return run_fixture(
+                   config, [](const Fixture &f) { return run_scanout_transform(f, 6); }, argv[2])
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "scanout-transform") {
+        config.window.tiling = false;
+        return run_fixture(config, [](const Fixture &f) { return run_scanout_transform(f, 6); }) &&
+                       run_fixture(config,
+                                   [](const Fixture &f) { return run_scanout_transform(f, 4); })
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
     if (argc == 2 && scenario == "background-acceptance") {
         config.window.tiling = false;
         return run_fixture(config, run_background_acceptance) ? EXIT_SUCCESS : EXIT_FAILURE;
