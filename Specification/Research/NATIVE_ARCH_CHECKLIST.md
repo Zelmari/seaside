@@ -36,9 +36,12 @@ and the AMD display checks below remain open on physical hardware. [Hardening re
   `seasidectl events` and query `seasidectl focus` from a separate shell.
   Check that a typed key and the close shortcut reach the window visibly
   focused at the time of each action. Repeat with openings on two outputs,
-  alternating which client redraws first. Both outputs should keep their
-  previous pixels and pointer targets until the remaining client redraws
-  or the opening deadline expires.
+  alternating which newcomer supplies its configured size first. Each ready
+  tile should appear with the neighbor's current buffer fitted to its new
+  bounds, even while the other output still shows its previous layout. Check
+  pointer coordinates before and after the neighbor redraws. A wrong-size
+  newcomer may retain the previous layout until it redraws or the bounded
+  opening deadline expires.
 - [ ] Resize a floating window with a child dialog. Drag to its size limit
   and reverse direction. Verify the window responds as soon as the requested
   size moves back within bounds, the dialog stays aligned and clickable, and

@@ -2654,6 +2654,17 @@ void seaside_scene_set_fit_resize_buffer(struct seaside_scene_bridge *scene, uin
     }
 }
 
+void seaside_scene_set_window_activated(struct seaside_scene_bridge *scene, uint64_t id,
+                                        bool activated) {
+    auto *view = find_view(scene, id);
+    if (view && view->mapped && view->placement.activated != activated) {
+        view->placement.activated = activated;
+        place_popup_tree(view);
+        project_borders(view);
+        wlr_xdg_toplevel_set_activated(view->toplevel, activated);
+    }
+}
+
 struct wlr_surface *seaside_scene_window_surface(struct seaside_scene_bridge *scene, uint64_t id) {
     struct scene_view *view = find_view(scene, id);
     return view && view->mapped ? view->toplevel->base->surface : nullptr;

@@ -66,6 +66,7 @@ class Scene final {
     std::uint32_t window_commit_serial(std::uint64_t id) const noexcept;
     seaside_scene_rect window_content_geometry(std::uint64_t id) const noexcept;
     void set_fit_resize_buffer(std::uint64_t id, bool fit) noexcept;
+    void set_window_activated(std::uint64_t id, bool activated) noexcept;
     wlr_surface *window_surface(std::uint64_t id) noexcept;
     bool close_window(std::uint64_t id) noexcept;
     seaside_scene_size_limits window_size_limits(std::uint64_t id) noexcept;

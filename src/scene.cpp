@@ -385,6 +385,10 @@ void Scene::set_fit_resize_buffer(std::uint64_t id, bool fit) noexcept {
     seaside_scene_set_fit_resize_buffer(bridge_.get(), id, fit);
 }
 
+void Scene::set_window_activated(std::uint64_t id, bool activated) noexcept {
+    seaside_scene_set_window_activated(bridge_.get(), id, activated);
+}
+
 wlr_surface *Scene::window_surface(std::uint64_t id) noexcept {
     return seaside_scene_window_surface(bridge_.get(), id);
 }
