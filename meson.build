@@ -794,6 +794,10 @@ test('part8-fullscreen-aspect', part4_fixture, args: ['fullscreen-aspect'],
   suite: ['integration', 'part8'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
 )
+test('part8-native-viewport', part4_fixture, args: ['native-viewport'],
+  suite: ['integration', 'part8'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
+)
 test('part12-fullscreen-confinement', part4_fixture, args: ['fullscreen-confinement'],
   suite: ['integration', 'part12'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '12', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},

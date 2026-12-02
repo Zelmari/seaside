@@ -286,9 +286,7 @@ static void blur_surface_destroy(struct wl_listener *listener, void *data) noexc
     remove_blur_surface(surface);
 }
 
-static void blur_new_surface(struct wl_listener *listener, void *data) noexcept {
-    auto *scene = SceneListener::owner(listener);
-    struct wlr_surface *surface = static_cast<wlr_surface *>(data);
+static void watch_surface(struct seaside_scene_bridge *scene, struct wlr_surface *surface) {
     struct blur_surface *watched = static_cast<blur_surface *>(calloc(1, sizeof(*watched)));
     if (!watched) {
         wl_resource_post_no_memory(surface->resource);
@@ -300,6 +298,10 @@ static void blur_new_surface(struct wl_listener *listener, void *data) noexcept 
     wl_list_insert(&scene->blur_surfaces, &watched->link);
     wl_signal_add(&surface->events.commit, &watched->commit);
     wl_signal_add(&surface->events.destroy, &watched->destroy);
+}
+
+static void blur_new_surface(struct wl_listener *listener, void *data) noexcept {
+    watch_surface(SceneListener::owner(listener), static_cast<wlr_surface *>(data));
 }
 
 static void remove_blur_watches(struct seaside_scene_bridge *scene) {
@@ -2626,11 +2628,33 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
 
 void seaside_scene_watch_surfaces(struct seaside_scene_bridge *scene,
                                   struct wlr_compositor *compositor) {
-    if (compositor && wl_list_empty(&scene->blur_new_surface.listener.link)) {
-
-        scene->blur_new_surface.connect(compositor->events.new_surface, *scene, blur_new_surface);
-        scene->blur_compositor_destroy.connect(compositor->events.destroy, *scene,
-                                               blur_compositor_destroy);
+    if (!compositor || !wl_list_empty(&scene->blur_new_surface.listener.link)) {
+        return;
+    }
+    scene->blur_new_surface.connect(compositor->events.new_surface, *scene, blur_new_surface);
+    scene->blur_compositor_destroy.connect(compositor->events.destroy, *scene,
+                                           blur_compositor_destroy);
+    // The compositor can already have surfaces, including ones without a
+    // role or scene node. Attach those too, once, on the display thread.
+    struct Existing {
+        seaside_scene_bridge *scene;
+        wlr_compositor *compositor;
+    } existing{scene, compositor};
+    wl_client *client;
+    wl_client_for_each(client, wl_display_get_client_list(scene->display)) {
+        wl_client_for_each_resource(
+            client,
+            [](wl_resource *resource, void *data) {
+                if (wl_resource_get_interface(resource) == &wl_surface_interface) {
+                    auto *surface = wlr_surface_from_resource(resource);
+                    auto &context = *static_cast<Existing *>(data);
+                    if (surface && surface->compositor == context.compositor) {
+                        watch_surface(context.scene, surface);
+                    }
+                }
+                return WL_ITERATOR_CONTINUE;
+            },
+            &existing);
     }
 }
 

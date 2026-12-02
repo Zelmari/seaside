@@ -844,12 +844,8 @@ struct Fixture {
     }
 };
 
-template <typename Scenario>
-bool run_fixture(const seaside::Config &config, Scenario scenario, bool gpu = false) {
-    auto server = seaside::Server::create();
-    REQUIRE(server);
-    auto *display = (*server)->display();
-    auto *backend = part3_headless_backend_create(display);
+bool start_fixture_server(seaside::Server &server, bool gpu) {
+    auto *backend = part3_headless_backend_create(server.display());
     auto *renderer =
         gpu && backend ? wlr_renderer_autocreate(backend) : part3_pixman_renderer_create();
     if (!backend || !renderer) {
@@ -861,11 +857,31 @@ bool run_fixture(const seaside::Config &config, Scenario scenario, bool gpu = fa
         }
         return false;
     }
-    REQUIRE((*server)->start(backend, renderer));
+    return server.start(backend, renderer).has_value();
+}
+
+enum class SceneSetup { server_first, tty_order, watch_after_map };
+
+template <typename Scenario>
+bool run_fixture(const seaside::Config &config, Scenario scenario, bool gpu = false,
+                 SceneSetup setup = SceneSetup::server_first) {
+    auto server = seaside::Server::create();
+    REQUIRE(server);
+    auto *display = (*server)->display();
+    if (setup == SceneSetup::server_first) {
+        REQUIRE(start_fixture_server(**server, gpu));
+    }
     auto scene = seaside::Scene::create(display, (*server)->compositor());
     REQUIRE(scene);
+    if (setup != SceneSetup::server_first) {
+        REQUIRE(start_fixture_server(**server, gpu));
+        if (setup == SceneSetup::tty_order) {
+            (*scene)->watch_surfaces((*server)->compositor());
+        }
+    }
     seaside::Desktop desktop(**scene, config);
-    return scenario({display, **scene, desktop, backend, (*server)->allocator(), renderer});
+    return scenario({display, **scene, desktop, (*server)->backend(), (*server)->allocator(),
+                     (*server)->renderer()});
 }
 
 bool run_workspace_launch(const Fixture &fixture) {
@@ -2997,7 +3013,7 @@ struct Confinement {
     unsigned exited = 0;
 };
 
-bool run_fractional_viewport(const Fixture &fixture) {
+template <bool watch_after_map = false> bool run_fractional_viewport(const Fixture &fixture) {
     auto output = fixture.output();
     REQUIRE(output &&
             fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
@@ -3007,6 +3023,9 @@ bool run_fractional_viewport(const Fixture &fixture) {
     REQUIRE(connection.attach(client, 48, 32, true, green));
     const auto id = fixture.desktop.windows().focused_window().value();
     auto *surface = fixture.scene.window_surface(id);
+    if constexpr (watch_after_map) {
+        fixture.scene.watch_surfaces(surface->compositor);
+    }
     auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
     wp_viewport_set_source(viewport, wl_fixed_from_double(240.25), wl_fixed_from_double(200.25),
                            wl_fixed_from_double(0.75), wl_fixed_from_int(32));
@@ -4677,7 +4696,8 @@ int main(int argc, char **argv) {
                        setenv("WLR_RENDERER", argv[3], 1) == 0 &&
                        run_fixture(config, run_fullscreen_aspect, true) &&
                        run_fixture(config, run_fitted_damage, true) &&
-                       run_fixture(config, run_fractional_viewport, true)
+                       run_fixture(config, run_fractional_viewport<>, true) &&
+                       run_fixture(config, run_fractional_viewport<>, true, SceneSetup::tty_order)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
@@ -4694,7 +4714,15 @@ int main(int argc, char **argv) {
         config.window.tiling = false;
         return run_fixture(config, run_fullscreen_aspect) &&
                        run_fixture(config, run_fitted_damage) &&
-                       run_fixture(config, run_fractional_viewport)
+                       run_fixture(config, run_fractional_viewport<>)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "native-viewport") {
+        config.window.tiling = false;
+        return run_fixture(config, run_fractional_viewport<>, false, SceneSetup::tty_order) &&
+                       run_fixture(config, run_fractional_viewport<true>, false,
+                                   SceneSetup::watch_after_map)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }

@@ -191,12 +191,16 @@ Scene::create(wl_display *display, wlr_compositor *compositor) noexcept {
         return std::unexpected(SceneError::allocation);
     }
     set_scene_appearance_observer(owner->bridge_.get(), owner->appearance_.get());
-    seaside_scene_watch_surfaces(owner->bridge_.get(), compositor);
+    owner->watch_surfaces(compositor);
     return owner;
 }
 
 Scene::~Scene() noexcept {
     set_scene_appearance_observer(bridge_.get(), nullptr);
+}
+
+void Scene::watch_surfaces(wlr_compositor *compositor) noexcept {
+    seaside_scene_watch_surfaces(bridge_.get(), compositor);
 }
 
 std::expected<void, SceneError> Scene::add_output(wlr_output *output) noexcept {

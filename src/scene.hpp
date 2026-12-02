@@ -27,6 +27,7 @@ class Scene final {
     Scene(const Scene &) = delete;
     Scene &operator=(const Scene &) = delete;
 
+    void watch_surfaces(wlr_compositor *compositor) noexcept;
     std::expected<void, SceneError> add_output(wlr_output *output) noexcept;
     bool place_output(wlr_output *output, int x, int y) noexcept;
     void remove_output(wlr_output *output) noexcept;
