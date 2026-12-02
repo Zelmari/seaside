@@ -1,6 +1,7 @@
 
 #include "tty_drm.hpp"
 #include "cursor_layout.hpp"
+#include "cursor_pacing.hpp"
 #include "wlr_compat.hpp"
 
 #include <atomic>
@@ -90,6 +91,7 @@ struct tty_output {
     struct wl_listener destroy;
     struct wl_listener commit;
     struct wl_listener present;
+    CursorPacing cursor_pacing;
     bool pending;
     bool parked;
     bool rejected;
@@ -344,6 +346,7 @@ static void on_session_active(struct wl_listener *listener, void *data) noexcept
          * handles on resume. Reverify the plane on the new presentation. */
         struct tty_output *view;
         wl_list_for_each(view, &drm->outputs, link) {
+            view->cursor_pacing.reset();
             view->commit_pending = false;
             view->cursor_presented = false;
             view->movement_verified = false;
@@ -376,6 +379,7 @@ static void observe_output(const struct tty_output *view, bool connected) {
 }
 
 static void remove_usable_output(struct tty_output *view) {
+    view->cursor_pacing.detach();
     TtyDrmState *drm = view->owner;
     const bool notify = view->usable;
     if (view->render_locked) {
@@ -519,6 +523,7 @@ static bool has_hardware_cursor(const struct tty_output *view) {
 }
 
 static void reject_output(struct tty_output *view, const char *reason) {
+    view->cursor_pacing.reset();
     fprintf(stderr, "TTY DRM: disabling output %s: %s\n", view->output->name, reason);
     if (view->owner->fixture_mode) {
         fail(view->owner, reason);
@@ -537,6 +542,7 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
     struct tty_output *view = wl_container_of(listener, view, commit);
     TtyDrmState *drm = view->owner;
     auto *event = static_cast<const wlr_output_event_commit *>(data);
+    view->cursor_pacing.committed(*event);
     if (drm->evidence.failed || !drm->evidence.active || view->rejected || view->sleeping ||
         !view->output->enabled || (event->state->committed & WLR_OUTPUT_STATE_BUFFER) == 0) {
         return;
@@ -1060,6 +1066,8 @@ static char *output_identity(const struct wlr_output *output) {
     return identity;
 }
 
+static void stage_pending_motion(void *data) noexcept;
+
 static bool enable_output(struct tty_output *view, struct wlr_allocator *allocator,
                           struct wlr_renderer *renderer) {
     TtyDrmState *drm = view->owner;
@@ -1098,6 +1106,9 @@ static bool enable_output(struct tty_output *view, struct wlr_allocator *allocat
     }
     view->usable = true;
     view->disabled_reason = nullptr;
+    if (!drm->fixture_mode) {
+        view->cursor_pacing.attach(*output, stage_pending_motion, view);
+    }
     wl_signal_add(&output->events.commit, &view->commit);
     wl_signal_add(&output->events.present, &view->present);
     if (drm->observer &&
@@ -1145,13 +1156,37 @@ static struct tty_output *nearest_output(const TtyDrmState *drm, double x, doubl
     return selected;
 }
 
-static bool move_cursor(TtyDrmState *drm, double x, double y, bool count_move) {
+static bool pixel_changed(const tty_output *view, double local_x, double local_y) {
+    const double scale = view->output->scale;
+    return (int)(local_x * scale) != (int)view->cursor->x ||
+           (int)(local_y * scale) != (int)view->cursor->y;
+}
+
+static void stage_pending_motion(void *data) noexcept {
+    auto *view = static_cast<tty_output *>(data);
+    const auto *drm = view->owner;
+    if (!drm->evidence.active || drm->pointer_output != view || !available(view) ||
+        view->sleeping) {
+        return;
+    }
+    const double x = drm->cursor_x - view->x, y = drm->cursor_y - view->y;
+    if ((pixel_changed(view, x, y) && !wlr_output_cursor_move(view->cursor, x, y)) ||
+        !has_hardware_cursor(view)) {
+        reject_output(view, "the backend rejected hardware cursor motion");
+    }
+}
+
+static bool move_cursor(TtyDrmState *drm, double x, double y, bool count_move,
+                        bool allow_defer = false) {
     double next_x = x, next_y = y;
     struct tty_output *target = nearest_output(drm, x, y, &next_x, &next_y);
     if (!target) {
         return false;
     }
     struct tty_output *previous = drm->pointer_output;
+    if (previous && previous != target) {
+        previous->cursor_pacing.cancel();
+    }
     if (previous != target && available(previous) && !previous->sleeping &&
         previous->cursor_visible && !load_cursor_image(previous, false)) {
         reject_output(previous, "could not hide hardware cursor while leaving output");
@@ -1160,15 +1195,27 @@ static bool move_cursor(TtyDrmState *drm, double x, double y, bool count_move) {
     if (!target->sleeping) {
         const double local_x = next_x - target->x;
         const double local_y = next_y - target->y;
-        const double scale = target->output->scale;
-        const bool pixel_changed = (int)(local_x * scale) != (int)target->cursor->x ||
-                                   (int)(local_y * scale) != (int)target->cursor->y;
         const bool visible = cursor_should_show(drm);
-        if ((pixel_changed && !wlr_output_cursor_move(target->cursor, local_x, local_y)) ||
+        const bool moved = pixel_changed(target, local_x, local_y);
+        const bool image_changed = target->cursor_visible != visible ||
+                                   (visible && target->cursor_generation != drm->cursor_generation);
+        // An out-of-image hotspot can move the whole plane out of view while
+        // its logical pointer is still inside this output.
+        const auto *cursor = target->cursor;
+        const bool defer =
+            allow_defer &&
+            target->output->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED &&
+            previous == target && visible && !image_changed && target->cursor_presented &&
+            target->movement_verified && cursor->visible && cursor->hotspot_x >= 0 &&
+            static_cast<uint32_t>(cursor->hotspot_x) < cursor->width && cursor->hotspot_y >= 0 &&
+            static_cast<uint32_t>(cursor->hotspot_y) < cursor->height &&
+            target->cursor_pacing.defer(moved);
+        if (!defer) {
+            target->cursor_pacing.cancel();
+        }
+        if ((!defer && moved && !wlr_output_cursor_move(target->cursor, local_x, local_y)) ||
             !has_hardware_cursor(target) ||
-            ((target->cursor_visible != visible ||
-              (visible && target->cursor_generation != drm->cursor_generation)) &&
-             !load_cursor_image(target, visible))) {
+            (image_changed && !load_cursor_image(target, visible))) {
             reject_output(target, "the backend rejected hardware cursor motion");
             return false;
         }
@@ -1321,7 +1368,8 @@ bool TtyDrm::apply_settings(wlr_output &output, const DrmOutputSettings &setting
     const bool geometry_changed =
         output.current_mode != settings.mode || output.scale != settings.scale ||
         output.transform != (enum wl_output_transform)(settings.rotation / 90);
-    if (!configure_output(&output, settings, false, false)) {
+    view->cursor_pacing.flush();
+    if (view->rejected || !configure_output(&output, settings, false, false)) {
         return false;
     }
     if (geometry_changed) {
@@ -1397,6 +1445,13 @@ void TtyDrm::set_direct_scanout(wlr_output &output, bool enabled) noexcept {
         wlr_output_lock_attach_render(&output, !enabled);
         view->render_locked = !enabled;
         wlr_output_schedule_frame(&output);
+    }
+}
+
+void TtyDrm::set_fullscreen(wlr_output &output, bool displayed) noexcept {
+    auto *view = find_output(state_.get(), &output);
+    if (available(view)) {
+        view->cursor_pacing.set_fullscreen(displayed);
     }
 }
 
@@ -1540,10 +1595,15 @@ static bool refresh_cursor_image(TtyDrmState *drm) {
     const bool visible = cursor_should_show(drm);
     if (drm->evidence.active && available(view) && !view->sleeping &&
         (view->cursor_visible != visible ||
-         (visible && view->cursor_generation != drm->cursor_generation)) &&
-        !load_cursor_image(view, visible)) {
-        reject_output(view, "could not update the hardware cursor");
-        return false;
+         (visible && view->cursor_generation != drm->cursor_generation))) {
+        view->cursor_pacing.flush();
+        if (view->rejected) {
+            return false;
+        }
+        if (!load_cursor_image(view, visible)) {
+            reject_output(view, "could not update the hardware cursor");
+            return false;
+        }
     }
     return true;
 }
@@ -1726,7 +1786,7 @@ bool TtyDrm::move(seaside_pointer_motion kind, double x, double y) noexcept {
     if (kind == SEASIDE_POINTER_RELATIVE) {
         target = route_relative_cursor(drm, target);
     }
-    return move_cursor(drm, target.x, target.y, true);
+    return move_cursor(drm, target.x, target.y, true, true);
 }
 
 bool TtyDrm::place_cursor(double x, double y) noexcept {

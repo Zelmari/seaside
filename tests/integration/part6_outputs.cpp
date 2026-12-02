@@ -29,6 +29,7 @@ namespace {
 // OutputConfig, the scene and IPC projection use production code. The test
 // controls DRM responses so it can exercise rollback and display admission.
 struct FixtureDrm final : DrmOutputControl {
+    void set_fullscreen(wlr_output &, bool) override {}
     std::map<wlr_output *, DrmOutputDescription> descriptions;
     std::map<wlr_output *, DrmOutputStatus> state;
     std::vector<std::pair<wlr_output *, float>> commits;

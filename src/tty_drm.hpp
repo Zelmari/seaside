@@ -71,6 +71,7 @@ class DrmOutputControl {
     virtual bool check_settings(wlr_output &output, const DrmOutputSettings &settings) const = 0;
     virtual bool apply_settings(wlr_output &output, const DrmOutputSettings &settings) = 0;
     virtual void set_direct_scanout(wlr_output &output, bool enabled) = 0;
+    virtual void set_fullscreen(wlr_output &output, bool displayed) = 0;
     virtual void reject_unrestorable(wlr_output &output) = 0;
     virtual void reconcile_cursor() = 0;
 };
@@ -138,6 +139,7 @@ class TtyDrm final : public DrmOutputControl {
                         const DrmOutputSettings &settings) const noexcept override;
     bool apply_settings(wlr_output &output, const DrmOutputSettings &settings) noexcept override;
     void set_direct_scanout(wlr_output &output, bool enabled) noexcept override;
+    void set_fullscreen(wlr_output &output, bool displayed) noexcept override;
     void reject_unrestorable(wlr_output &output) noexcept override;
     void reconcile_cursor() noexcept override;
 

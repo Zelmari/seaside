@@ -389,6 +389,7 @@ std::expected<void, Diagnostic> OutputConfig::apply(const Config &config, bool p
         output.adaptive_sync_rejected = change.adaptive_sync_rejected;
         output.adaptive_sync_requested = change.adaptive_sync_requested;
         drm_.set_direct_scanout(*output.handle, config.render.direct_scanout);
+        drm_.set_fullscreen(*output.handle, desktop_.fullscreen_inhibits_idle(output.handle));
         const WindowRect bounds{status.settings.x, status.settings.y, status.logical_width,
                                 status.logical_height};
         if (project_geometry && bounds != desktop_.output_bounds(output.handle)) {
@@ -408,11 +409,12 @@ void OutputConfig::set_primary() {
 }
 
 void OutputConfig::sync_fullscreen(const Config &config) {
-    if (config.render.adaptive_sync != AdaptiveSync::fullscreen) {
-        return;
-    }
     for (auto &[id, output] : outputs_) {
         if (!output.enabled) {
+            continue;
+        }
+        drm_.set_fullscreen(*output.handle, desktop_.fullscreen_inhibits_idle(output.handle));
+        if (config.render.adaptive_sync != AdaptiveSync::fullscreen) {
             continue;
         }
         const bool desired = desktop_.windows().has_fullscreen(id);

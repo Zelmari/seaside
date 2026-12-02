@@ -292,7 +292,7 @@ endif
 tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon, glib,
                     cpp.find_library('m')]
 tty_foundation = static_library(
-  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp'],
+  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp', 'src/cursor_pacing.cpp'],
   include_directories: include_directories('src'),
   dependencies: tty_dependencies, link_with: core, install: false,
 )
@@ -326,6 +326,16 @@ drm_mode_tests = executable(
 )
 test('part8-drm-modes', drm_mode_tests, suite: ['unit', 'part8'], timeout: 10,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '5.2,8.2'},
+)
+
+cursor_pacing_tests = executable(
+  'seaside-cursor-pacing-tests', 'tests/unit/cursor_pacing_test.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [gtest, wlroots, wayland_server, pixman, libdrm],
+  link_args: ['-Wl,--wrap=wl_event_source_timer_update'], link_with: tty_foundation, install: false,
+)
+test('part8-cursor-pacing', cursor_pacing_tests, suite: ['unit', 'part8'], timeout: 10,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.2,8.2'},
 )
 
 tty_fixture = executable(
