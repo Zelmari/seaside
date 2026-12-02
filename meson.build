@@ -89,6 +89,7 @@ idle_inhibit_code = custom_target(
 display_protocols = {}
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
+                    'stable/linux-dmabuf/linux-dmabuf-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / (protocol + '.xml')
@@ -261,18 +262,19 @@ test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeou
 capture_test = executable(
   'seaside-output-capture-test',
   ['tests/integration/output_capture.cpp', 'tests/integration/capture_fence_fixture.cpp',
+   'tests/integration/capture_dmabuf_fixture.cpp', display_protocols['linux-dmabuf-v1'],
    'src/window_screenshot.cpp', capture_source_client, capture_copy_client, capture_copy_code,
    xdg_output_client, xdg_output_code, xdg_shell_client_header, xdg_shell_private_code,
    foreign_toplevel_client, legacy_capture_client, display_protocols['tearing-control-v1'], display_protocols['viewporter']],
   include_directories: include_directories('src'),
-  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads, dependency('gbm')],
   link_args: ['-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
               '-Wl,--wrap=wlr_linux_drm_syncobj_v1_state_add_release_point',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_create', '-Wl,--wrap=wlr_drm_syncobj_timeline_unref',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_init', '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_finish',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_check', '-Wl,--wrap=wlr_renderer_begin_buffer_pass',
               '-Wl,--wrap=wlr_render_pass_add_texture', '-Wl,--wrap=wlr_output_commit_state',
-              '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap'],
+              '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap', '-Wl,--wrap=wlr_texture_read_pixels'],
   link_with: [capture_foundation, core], install: false,
 )
 test('part3-output-capture', capture_test, suite: ['integration', 'part3'], timeout: 25,
@@ -281,6 +283,10 @@ test('part3-output-capture', capture_test, suite: ['integration', 'part3'], time
 test('part7-selected-capture', capture_test, args: ['part7'], suite: ['integration', 'part7'],
   timeout: 25, env: {'SEASIDE_TEST_PART': '7', 'SEASIDE_REQUIREMENTS': '7.2,11,12.2b'},
 )
+test('legacy-dmabuf-capture', capture_test, args: ['dmabuf'], suite: ['integration', 'part7'], timeout: 25)
+test('legacy-dmabuf-vulkan', capture_test, args: ['dmabuf-vulkan'], suite: ['integration', 'part7'], timeout: 25)
+test('legacy-dmabuf-no-timeline', capture_test, args: ['dmabuf'], suite: ['integration', 'part7'],
+  env: {'WLR_RENDER_NO_EXPLICIT_SYNC': '1'}, timeout: 25)
 grim = find_program('grim', required: false)
 if grim.found()
   test('part13-window-png', capture_test, args: ['part13'], suite: ['integration', 'part13'],
@@ -981,7 +987,7 @@ summary({
   'Wayland': wayland_server.version(),
   'Protocol XML package': wayland_protocols.version(),
   'libdrm': libdrm.version(),
-  'Fixture renderer': 'pixman, offscreen tests only',
+  'Fixture renderer': 'offscreen Pixman; guarded GLES2/Vulkan DMA-BUF capture',
   'Installed product targets': 'seaside TTY session, seasidectl',
   'C++ standard': 'C++23',
   'GoogleTest': gtest.version(),

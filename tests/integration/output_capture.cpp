@@ -1,5 +1,6 @@
 
 #include "output_capture.hpp"
+#include "capture_dmabuf_fixture.hpp"
 #include "capture_fence_fixture.hpp"
 #include "scene_bridge.hpp"
 #include "tearing-control-v1-client-protocol.h"
@@ -10,12 +11,14 @@
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
 #include <atomic>
 #include <chrono>
+#include <drm_fourcc.h>
 #include <errno.h>
 #include <filesystem>
 #include <memory>
@@ -43,6 +46,8 @@ extern "C" {
 #include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_ext_image_capture_source_v1.h>
+#include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
@@ -59,8 +64,15 @@ static const uint32_t SECOND_RGB = 0x0000ff;
 static struct wlr_output *tearing_output;
 static bool reject_tearing, count_flips;
 static unsigned async_flips, sync_flips;
+static unsigned texture_readbacks;
 
 extern "C" {
+bool __real_wlr_texture_read_pixels(wlr_texture *, const wlr_texture_read_pixels_options *);
+bool __wrap_wlr_texture_read_pixels(wlr_texture *texture,
+                                    const wlr_texture_read_pixels_options *options) {
+    ++texture_readbacks;
+    return __real_wlr_texture_read_pixels(texture, options);
+}
 bool __real_wlr_output_is_drm(struct wlr_output *output);
 bool __wrap_wlr_output_is_drm(struct wlr_output *output) {
     return (output && output == tearing_output) || __real_wlr_output_is_drm(output);
@@ -128,6 +140,9 @@ struct CaptureFixture {
     struct ext_output_image_capture_source_manager_v1 *output_manager;
     struct ext_image_copy_capture_manager_v1 *copy_manager;
     struct zwlr_screencopy_manager_v1 *legacy_manager;
+    uint32_t legacy_name;
+    struct zwp_linux_dmabuf_v1 *dmabuf;
+    DmaFeedback dma_feedback;
     struct ext_image_capture_source_v1 *source;
     uint32_t output_name;
     uint32_t other_name;
@@ -135,6 +150,7 @@ struct CaptureFixture {
     bool layout_named, layout_done;
     bool render_failed;
     bool blue_output;
+    bool patterned_output;
     bool empty_output_damage;
     struct listed_window windows[3];
 };
@@ -148,6 +164,7 @@ struct capture_client {
     uint32_t *pixels;
     size_t mapped;
     uint32_t width, height, format;
+    uint32_t dma_format;
     bool constrained, stopped, ready, failed, full_damage, timestamp;
 };
 
@@ -307,8 +324,12 @@ static void registry_add(void *data, struct wl_registry *registry, uint32_t name
         fixture->copy_manager = static_cast<ext_image_copy_capture_manager_v1 *>(
             wl_registry_bind(registry, name, &ext_image_copy_capture_manager_v1_interface, 1));
     } else if (strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
+        fixture->legacy_name = name;
         fixture->legacy_manager = static_cast<zwlr_screencopy_manager_v1 *>(
             wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface, 3));
+    } else if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0) {
+        fixture->dmabuf = static_cast<zwp_linux_dmabuf_v1 *>(
+            wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 4));
     } else if (strcmp(interface, wl_compositor_interface.name) == 0) {
         fixture->compositor = static_cast<wl_compositor *>(
             wl_registry_bind(registry, name, &wl_compositor_interface, 4));
@@ -447,6 +468,11 @@ static void render_output(struct wl_listener *listener, void *data) noexcept {
             options.color.g = 1;
         }
         wlr_render_pass_add_rect(pass, &options);
+        if (fixture->patterned_output) {
+            options.box = {6, 31, 3, 3};
+            options.color = {0, 0, 1, 1};
+            wlr_render_pass_add_rect(pass, &options);
+        }
         fixture->render_failed =
             !wlr_render_pass_submit(pass) || !wlr_output_commit_state(output, &state);
     }
@@ -964,11 +990,10 @@ static void legacy_damage(void *data, struct zwlr_screencopy_frame_v1 *frame, ui
 static void legacy_dmabuf(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_t format,
                           uint32_t width, uint32_t height) noexcept {
     (void)frame;
-    (void)format;
-    (void)width;
-    (void)height;
     auto *client = static_cast<capture_client *>(data);
-    client->failed = true;
+    client->failed |= client->dma_format || client->constrained || width != client->width ||
+                      height != client->height;
+    client->dma_format = format;
 }
 
 static void legacy_buffers_done(void *data, struct zwlr_screencopy_frame_v1 *frame) noexcept {
@@ -990,6 +1015,7 @@ static const struct zwlr_screencopy_frame_v1_listener legacy_listener = {
 static struct zwlr_screencopy_frame_v1 *legacy_region(CaptureFixture *fixture,
                                                       struct capture_client *client) noexcept {
     client->constrained = client->ready = client->failed = client->full_damage = false;
+    client->dma_format = DRM_FORMAT_INVALID;
     struct zwlr_screencopy_frame_v1 *frame = zwlr_screencopy_manager_v1_capture_output_region(
         fixture->legacy_manager, 1, fixture->client_output, 23, 28, 8, 8);
     if (frame) {
@@ -998,7 +1024,7 @@ static struct zwlr_screencopy_frame_v1 *legacy_region(CaptureFixture *fixture,
     return frame;
 }
 
-static bool check_legacy_capture(CaptureFixture *fixture) noexcept {
+static bool check_legacy_capture(CaptureFixture *fixture, bool expect_dmabuf = false) noexcept {
     struct capture_client buffer{};
     struct zwlr_screencopy_frame_v1 *frame = nullptr;
     const ScopeExit cleanup{[&] noexcept {
@@ -1013,8 +1039,8 @@ static bool check_legacy_capture(CaptureFixture *fixture) noexcept {
     fixture->empty_output_damage = true;
     frame = legacy_region(fixture, &buffer);
     CHECK(frame && pump_until(fixture, &buffer.constrained));
-    CHECK(!buffer.failed && buffer.width == 8 && buffer.height == 8 &&
-          create_buffer(fixture, &buffer));
+    CHECK(!buffer.failed && (buffer.dma_format != DRM_FORMAT_INVALID) == expect_dmabuf &&
+          buffer.width == 8 && buffer.height == 8 && create_buffer(fixture, &buffer));
     zwlr_screencopy_frame_v1_copy_with_damage(frame, buffer.buffer);
     CHECK(pump_until(fixture, &buffer.ready) && !buffer.failed && buffer.full_damage &&
           buffer.timestamp);
@@ -1044,6 +1070,158 @@ static bool check_legacy_capture(CaptureFixture *fixture) noexcept {
     zwlr_screencopy_frame_v1_destroy(frame);
     frame = nullptr;
     CHECK(sync_client(fixture) && fixture->output->attach_render_locks == 0 && !buffer.ready);
+    return true;
+}
+
+static bool check_legacy_versions(CaptureFixture *fixture) noexcept {
+    for (uint32_t version : {1u, 2u}) {
+        auto *manager = static_cast<zwlr_screencopy_manager_v1 *>(
+            wl_registry_bind(fixture->registry, fixture->legacy_name,
+                             &zwlr_screencopy_manager_v1_interface, version));
+        capture_client client{};
+        auto *frame = zwlr_screencopy_manager_v1_capture_output(manager, 0, fixture->client_output);
+        zwlr_screencopy_frame_v1_add_listener(frame, &legacy_listener, &client);
+        zwlr_screencopy_manager_v1_destroy(manager);
+        const ScopeExit cleanup{[&] noexcept {
+            zwlr_screencopy_frame_v1_destroy(frame);
+            release_buffer(&client);
+        }};
+        CHECK(sync_client(fixture) && !client.constrained && !client.dma_format &&
+              client.width == WIDTH && client.height == HEIGHT && create_buffer(fixture, &client));
+        zwlr_screencopy_frame_v1_copy(frame, client.buffer);
+        CHECK(pump_until(fixture, &client.ready) && !client.failed && client.timestamp &&
+              (client.pixels[0] & 0xffffff) == BACKGROUND_RGB);
+    }
+    return true;
+}
+
+static const wl_buffer_listener release_listener = {
+    .release = [](void *data, wl_buffer *) { *static_cast<bool *>(data) = true; },
+};
+
+static bool wait_dma_completion(CaptureFixture *fixture) noexcept {
+    for (unsigned i = 0; i < 400 && !capture_test_dma_completed(); ++i) {
+        CHECK(transfer_messages(fixture));
+    }
+    return capture_test_dma_completed();
+}
+
+static bool check_dma_capture(CaptureFixture *fixture) noexcept {
+    CHECK(wlr_output_cursor_move(fixture->cursor, 25, 30));
+    bool buffer_released = false;
+    capture_client client{};
+    DmaTarget target;
+    auto *frame = legacy_region(fixture, &client);
+    const ScopeExit cleanup{[&] noexcept {
+        fixture->empty_output_damage = false;
+        if (frame) {
+            zwlr_screencopy_frame_v1_destroy(frame);
+        }
+        release_buffer(&client);
+    }};
+    CHECK(pump_until(fixture, &client.constrained) && !client.failed && client.width == 8 &&
+          client.height == 8 && client.dma_format &&
+          target.allocate(fixture->dma_feedback, client.width, client.height, client.dma_format));
+    client.buffer = target.export_buffer(fixture->dmabuf, DRM_FORMAT_MOD_LINEAR);
+    CHECK(client.buffer);
+    wl_buffer_add_listener(client.buffer, &release_listener, &buffer_released);
+    const auto readbacks = texture_readbacks;
+    fixture->empty_output_damage = true;
+    capture_test_hold_dma_completion();
+    zwlr_screencopy_frame_v1_copy(frame, client.buffer);
+    CHECK(wait_dma_completion(fixture) && !client.ready && !buffer_released);
+    capture_test_deliver_dma_completion();
+    CHECK(pump_until(fixture, &client.ready) && !client.failed && client.timestamp &&
+          target.pixels_match(BACKGROUND_RGB, CURSOR_RGB, 1, 1, CURSOR_SIZE));
+    CHECK(pump_until(fixture, &buffer_released));
+    zwlr_screencopy_frame_v1_destroy(frame);
+
+    frame = legacy_region(fixture, &client);
+    CHECK(pump_until(fixture, &client.constrained));
+    zwlr_screencopy_frame_v1_copy_with_damage(frame, client.buffer);
+    CHECK(pump_for(fixture, 50) && !client.ready);
+    CHECK(wlr_output_cursor_move(fixture->cursor, 29, 33));
+    fixture->capture->cursor_changed();
+    CHECK(pump_until(fixture, &client.ready) && !client.failed && client.full_damage &&
+          target.pixels_match(BACKGROUND_RGB, CURSOR_RGB, 5, 4, CURSOR_SIZE));
+    zwlr_screencopy_frame_v1_destroy(frame);
+
+    frame = legacy_region(fixture, &client);
+    CHECK(pump_until(fixture, &client.constrained));
+    buffer_released = false;
+    capture_test_hold_dma_completion();
+    zwlr_screencopy_frame_v1_copy(frame, client.buffer);
+    CHECK(wait_dma_completion(fixture) && !client.ready);
+    zwlr_screencopy_frame_v1_destroy(frame);
+    frame = nullptr;
+    CHECK(sync_client(fixture) && fixture->output->attach_render_locks == 0 && !buffer_released);
+    capture_test_deliver_dma_completion();
+    CHECK(pump_until(fixture, &buffer_released) && !client.ready);
+
+    frame = legacy_region(fixture, &client);
+    CHECK(pump_until(fixture, &client.constrained));
+    buffer_released = false;
+    capture_test_fail_dma_pass();
+    zwlr_screencopy_frame_v1_copy(frame, client.buffer);
+    CHECK(pump_until(fixture, &client.ready) && client.failed && buffer_released &&
+          fixture->output->attach_render_locks == 0);
+    zwlr_screencopy_frame_v1_destroy(frame);
+
+    // Size and fourcc match, but this modifier was not renderable. Failure
+    // leaves the connection intact for a fresh SHM frame.
+    frame = legacy_region(fixture, &client);
+    CHECK(pump_until(fixture, &client.constrained));
+    auto *unsupported = target.export_buffer(fixture->dmabuf, UINT64_MAX);
+    CHECK(unsupported);
+    zwlr_screencopy_frame_v1_copy(frame, unsupported);
+    wl_buffer_destroy(unsupported);
+    CHECK(pump_until(fixture, &client.ready) && client.failed &&
+          fixture->output->attach_render_locks == 0 && texture_readbacks == readbacks);
+    return true;
+}
+
+static bool check_transformed_dma(CaptureFixture *fixture) noexcept {
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_transform(&state, WL_OUTPUT_TRANSFORM_90);
+    wlr_output_state_set_scale(&state, 2);
+    const bool committed = wlr_output_commit_state(fixture->output, &state);
+    wlr_output_state_finish(&state);
+    CHECK(committed);
+    fixture->patterned_output = true;
+    capture_client client{};
+    DmaTarget target;
+    auto *frame = zwlr_screencopy_manager_v1_capture_output_region(
+        fixture->legacy_manager, 0, fixture->client_output, -1, 2, 8, 5);
+    zwlr_screencopy_frame_v1_add_listener(frame, &legacy_listener, &client);
+    const ScopeExit cleanup{[&] noexcept {
+        zwlr_screencopy_frame_v1_destroy(frame);
+        release_buffer(&client);
+    }};
+    // Clipping then rotating/scaling maps the request to raw box (4,28 10x14).
+    CHECK(pump_until(fixture, &client.constrained) && client.width == 10 && client.height == 14 &&
+          target.allocate(fixture->dma_feedback, client.width, client.height, client.dma_format));
+    client.buffer = target.export_buffer(fixture->dmabuf, DRM_FORMAT_MOD_LINEAR);
+    CHECK(client.buffer);
+    zwlr_screencopy_frame_v1_copy(frame, client.buffer);
+    CHECK(pump_until(fixture, &client.ready) && !client.failed &&
+          target.pixels_match(BACKGROUND_RGB, SECOND_RGB, 2, 3, 3));
+    zwlr_screencopy_frame_v1_destroy(frame);
+    frame = zwlr_screencopy_manager_v1_capture_output_region(fixture->legacy_manager, 0,
+                                                             fixture->client_output, -1, 2, 8, 5);
+    client.ready = client.failed = client.constrained = false;
+    client.dma_format = DRM_FORMAT_INVALID;
+    zwlr_screencopy_frame_v1_add_listener(frame, &legacy_listener, &client);
+    CHECK(pump_until(fixture, &client.constrained));
+    bool released = false;
+    wl_buffer_add_listener(client.buffer, &release_listener, &released);
+    capture_test_hold_dma_completion();
+    zwlr_screencopy_frame_v1_copy(frame, client.buffer);
+    CHECK(wait_dma_completion(fixture));
+    remove_output(fixture);
+    CHECK(pump_until(fixture, &client.ready) && client.failed && !released);
+    capture_test_deliver_dma_completion();
+    CHECK(pump_until(fixture, &released));
     return true;
 }
 
@@ -1522,7 +1700,7 @@ static bool check_display_destroy() noexcept {
     return !capture.copy_manager() && !capture.client_ready(getpid(), getuid());
 }
 
-static bool run_capture(bool part7, bool screenshot) noexcept {
+static std::optional<bool> run_capture(bool part7, bool screenshot, const char *gpu) noexcept {
     CHECK(check_display_destroy());
     CaptureFixture fixture{};
     std::optional<seaside::OutputCapture> capture;
@@ -1543,6 +1721,9 @@ static bool run_capture(bool part7, bool screenshot) noexcept {
         }
         if (fixture.legacy_manager) {
             zwlr_screencopy_manager_v1_destroy(fixture.legacy_manager);
+        }
+        if (fixture.dmabuf) {
+            zwp_linux_dmabuf_v1_destroy(fixture.dmabuf);
         }
         if (fixture.output_manager) {
             ext_output_image_capture_source_manager_v1_destroy(fixture.output_manager);
@@ -1614,13 +1795,24 @@ static bool run_capture(bool part7, bool screenshot) noexcept {
     CHECK(fixture.server);
     fixture.backend = wlr_headless_backend_create(wl_display_get_event_loop(fixture.server));
     CHECK(fixture.backend);
-    fixture.renderer = wlr_pixman_renderer_create();
+    if (gpu) {
+        CHECK(setenv("WLR_RENDERER", gpu, 1) == 0);
+        fixture.renderer = wlr_renderer_autocreate(fixture.backend);
+        if (!fixture.renderer) {
+            printf("SKIP: no usable DRM render node for %s\n", gpu);
+            return std::nullopt;
+        }
+    } else {
+        fixture.renderer = wlr_pixman_renderer_create();
+    }
     CHECK(fixture.renderer);
     fixture.allocator = wlr_allocator_autocreate(fixture.backend, fixture.renderer);
     CHECK(fixture.allocator);
     CHECK(wlr_renderer_init_wl_shm(fixture.renderer, fixture.server));
+    CHECK(!gpu || wlr_linux_dmabuf_v1_create_with_renderer(fixture.server, 5, fixture.renderer));
     CHECK(wlr_backend_start(fixture.backend));
-    auto created_capture = seaside::OutputCapture::create(fixture.server);
+    auto created_capture =
+        seaside::OutputCapture::create(fixture.server, gpu ? fixture.renderer : nullptr);
     CHECK(created_capture);
     capture.emplace(std::move(*created_capture));
     fixture.capture = &*capture;
@@ -1653,6 +1845,41 @@ static bool run_capture(bool part7, bool screenshot) noexcept {
     CHECK(fixture.capture->client_ready(getpid(), getuid()));
     CHECK(!fixture.capture->client_ready(getpid(), getuid() + 1));
 
+    if (gpu) {
+        CHECK(fixture.dmabuf);
+        if (!fixture.renderer->features.timeline) {
+            CHECK(check_legacy_versions(&fixture) && check_legacy_capture(&fixture));
+            puts("no renderer timeline: SHM-only negotiation and capture passed");
+            return getenv("WLR_RENDER_NO_EXPLICIT_SYNC") ? std::optional(true) : std::nullopt;
+        }
+        auto *feedback = fixture.dma_feedback.request(fixture.dmabuf);
+        CHECK(pump_until(&fixture, &fixture.dma_feedback.done));
+        zwp_linux_dmabuf_feedback_v1_destroy(feedback);
+        // Probe the independent modern source and the client's feedback. A
+        // missing legacy event for an eligible renderer must fail, not skip.
+        fixture.source = ext_output_image_capture_source_manager_v1_create_source(
+            fixture.output_manager, fixture.client_output);
+        CHECK(sync_client(&fixture));
+        auto *source = wlr_ext_image_capture_source_v1_from_resource(wl_client_get_object(
+            server_client, wl_proxy_get_id(reinterpret_cast<wl_proxy *>(fixture.source))));
+        CHECK(source);
+        const auto supports_linear = [&](uint32_t format) {
+            return wlr_drm_format_set_has(&source->dmabuf_formats, format, DRM_FORMAT_MOD_LINEAR);
+        };
+        if (!(fixture.dma_feedback.xrgb_linear && supports_linear(DRM_FORMAT_XRGB8888)) &&
+            !(fixture.dma_feedback.argb_linear && supports_linear(DRM_FORMAT_ARGB8888))) {
+            CHECK(check_legacy_capture(&fixture));
+            puts("SKIP: no shared linear capture format; SHM fallback passed");
+            return std::nullopt;
+        }
+        CHECK(source->dmabuf_device == fixture.dma_feedback.main_device);
+        CHECK(check_dma_capture(&fixture) && check_legacy_versions(&fixture) &&
+              check_legacy_capture(&fixture, true) && check_transformed_dma(&fixture));
+        printf("legacy DMA-BUF PASS renderer=%s client=GBM readbacks=0 crop=scaled-rotated "
+               "cursor=embedded damage=reused delayed-ready=yes cancel=drained SHM=v1/v2/v3\n",
+               gpu);
+        return true;
+    }
     fixture.source = ext_output_image_capture_source_manager_v1_create_source(
         fixture.output_manager, fixture.client_output);
     CHECK(fixture.source);
@@ -1692,6 +1919,7 @@ static bool run_capture(bool part7, bool screenshot) noexcept {
     finish_session(&resumed);
     CHECK(sync_client(&fixture) && fixture.output->attach_render_locks == 0);
     CHECK(!part7 || check_legacy_capture(&fixture));
+    CHECK(!part7 || check_legacy_versions(&fixture));
     CHECK(!part7 || check_selected_window(&fixture, screenshot));
     puts("output capture PASS hidden=2 embedded=3 moved=yes reattached=yes layout=yes "
          "cursor-locks=0");
@@ -1704,7 +1932,14 @@ static bool run_capture(bool part7, bool screenshot) noexcept {
 }
 
 int main(int argc, char **argv) {
+    const char *gpu = nullptr;
+    if (argc == 2 && strcmp(argv[1], "dmabuf") == 0) {
+        gpu = "gles2";
+    } else if (argc == 2 && strcmp(argv[1], "dmabuf-vulkan") == 0) {
+        gpu = "vulkan";
+    }
     const bool screenshot = argc == 2 && strcmp(argv[1], "part13") == 0;
-    return run_capture(screenshot || (argc == 2 && strcmp(argv[1], "part7") == 0), screenshot) ? 0
-                                                                                               : 1;
+    auto result =
+        run_capture(screenshot || (argc == 2 && strcmp(argv[1], "part7") == 0), screenshot, gpu);
+    return !result ? 77 : *result ? 0 : 1;
 }

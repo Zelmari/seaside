@@ -20,6 +20,31 @@ static constinit wlr_linux_drm_syncobj_surface_v1_state surface_state = [] {
 static struct wlr_drm_syncobj_timeline_waiter *pending;
 static wlr_drm_syncobj_timeline_ready_callback completed;
 static bool enabled, signalled;
+static bool hold_dma, fail_dma;
+static struct wlr_drm_syncobj_timeline_waiter *held_dma;
+static wlr_drm_syncobj_timeline_ready_callback dma_callback;
+
+void capture_test_hold_dma_completion() {
+    hold_dma = true;
+}
+
+void capture_test_fail_dma_pass() {
+    fail_dma = true;
+}
+
+static void hold_dma_completion(struct wlr_drm_syncobj_timeline_waiter *waiter) noexcept {
+    held_dma = waiter;
+}
+
+bool capture_test_dma_completed() {
+    return held_dma != nullptr;
+}
+
+void capture_test_deliver_dma_completion() {
+    auto *waiter = held_dma;
+    held_dma = nullptr;
+    dma_callback(waiter);
+}
 
 static void require(bool condition) noexcept {
     if (!condition) {
@@ -60,9 +85,13 @@ bool __wrap_wlr_linux_drm_syncobj_v1_state_add_release_point(
     return enabled && state == &surface_state && timeline == &fence && point > 0 && loop;
 }
 
+struct wlr_drm_syncobj_timeline *__real_wlr_drm_syncobj_timeline_create(int fd);
 struct wlr_drm_syncobj_timeline *__wrap_wlr_drm_syncobj_timeline_create(int fd) {
-    require(enabled && fd == -1);
-    return &fence;
+    if (enabled) {
+        require(fd == -1);
+        return &fence;
+    }
+    return __real_wlr_drm_syncobj_timeline_create(fd);
 }
 
 void __real_wlr_drm_syncobj_timeline_unref(struct wlr_drm_syncobj_timeline *timeline);
@@ -72,26 +101,49 @@ void __wrap_wlr_drm_syncobj_timeline_unref(struct wlr_drm_syncobj_timeline *time
     }
 }
 
+bool __real_wlr_drm_syncobj_timeline_waiter_init(struct wlr_drm_syncobj_timeline_waiter *waiter,
+                                                 struct wlr_drm_syncobj_timeline *timeline,
+                                                 uint64_t point, uint32_t flags,
+                                                 struct wl_event_loop *loop,
+                                                 wlr_drm_syncobj_timeline_ready_callback callback);
 bool __wrap_wlr_drm_syncobj_timeline_waiter_init(struct wlr_drm_syncobj_timeline_waiter *waiter,
                                                  struct wlr_drm_syncobj_timeline *timeline,
                                                  uint64_t point, uint32_t flags,
                                                  struct wl_event_loop *loop,
                                                  wlr_drm_syncobj_timeline_ready_callback callback) {
-    require(enabled && timeline == &fence && point && flags == 0 && loop && !pending);
+    if (timeline != &fence) {
+        if (hold_dma) {
+            hold_dma = false;
+            dma_callback = callback;
+            callback = hold_dma_completion;
+        }
+        return __real_wlr_drm_syncobj_timeline_waiter_init(waiter, timeline, point, flags, loop,
+                                                           callback);
+    }
+    require(enabled && point && flags == 0 && loop && !pending);
     signalled = false;
     completed = callback;
     pending = waiter;
     return true;
 }
 
+void __real_wlr_drm_syncobj_timeline_waiter_finish(struct wlr_drm_syncobj_timeline_waiter *waiter);
 void __wrap_wlr_drm_syncobj_timeline_waiter_finish(struct wlr_drm_syncobj_timeline_waiter *waiter) {
-    require(waiter == pending);
-    pending = nullptr;
+    if (waiter == pending) {
+        pending = nullptr;
+    } else {
+        __real_wlr_drm_syncobj_timeline_waiter_finish(waiter);
+    }
 }
 
+bool __real_wlr_drm_syncobj_timeline_check(struct wlr_drm_syncobj_timeline *timeline,
+                                           uint64_t point, uint32_t flags, bool *result);
 bool __wrap_wlr_drm_syncobj_timeline_check(struct wlr_drm_syncobj_timeline *timeline,
                                            uint64_t point, uint32_t flags, bool *result) {
-    require(timeline == &fence && point && flags);
+    if (timeline != &fence) {
+        return __real_wlr_drm_syncobj_timeline_check(timeline, point, flags, result);
+    }
+    require(point && flags);
     *result = signalled;
     return true;
 }
@@ -102,6 +154,10 @@ __real_wlr_renderer_begin_buffer_pass(struct wlr_renderer *renderer, struct wlr_
 struct wlr_render_pass *
 __wrap_wlr_renderer_begin_buffer_pass(struct wlr_renderer *renderer, struct wlr_buffer *buffer,
                                       const struct wlr_buffer_pass_options *options) {
+    if (fail_dma && options && options->signal_timeline) {
+        fail_dma = false;
+        return nullptr;
+    }
     if (options && options->signal_timeline == &fence) {
         struct wlr_buffer_pass_options copy = *options;
         copy.signal_timeline = nullptr;
