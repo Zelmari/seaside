@@ -68,7 +68,9 @@ class TtyInputObserver {
     virtual void pointer_locked(bool) noexcept {}
     // A null shape restores the desktop arrow. A null cursor surface hides it.
     virtual void cursor_shape(const char *) noexcept {}
-    virtual void cursor_surface(wlr_surface *, std::int32_t, std::int32_t) noexcept {}
+    // unchanged_pixels is valid only for the continuously watched cursor surface.
+    virtual void cursor_surface(wlr_surface *, std::int32_t, std::int32_t,
+                                bool /* unchanged_pixels */) noexcept {}
     virtual void pointer_cancelled() noexcept {}
     virtual void drag_icon(wlr_drag_icon *) noexcept {}
     virtual void input_popup(wlr_input_popup_surface_v2 *, wlr_surface *,

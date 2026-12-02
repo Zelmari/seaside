@@ -2,6 +2,7 @@
 #include "tty_drm.hpp"
 #include "cursor_layout.hpp"
 #include "wlr_compat.hpp"
+#include "wlroots_bridge.hpp"
 
 #include <atomic>
 #include <drm_fourcc.h>
@@ -1667,8 +1668,8 @@ bool TtyDrm::set_cursor_shape(const char *shape) noexcept {
     return set_cursor_image(drm, nullptr, 0, 0, false);
 }
 
-bool TtyDrm::set_cursor_surface(wlr_surface *surface, int32_t hotspot_x,
-                                int32_t hotspot_y) noexcept {
+bool TtyDrm::set_cursor_surface(wlr_surface *surface, int32_t hotspot_x, int32_t hotspot_y,
+                                bool unchanged_pixels) noexcept {
     auto *drm = state_.get();
     if (drm->evidence.failed || drm->fixture_mode) {
         return false;
@@ -1677,8 +1678,21 @@ bool TtyDrm::set_cursor_surface(wlr_surface *surface, int32_t hotspot_x,
         return set_cursor_image(drm, nullptr, 0, 0, true);
     }
     if (hotspot_x < -MAX_CURSOR_IMAGE || hotspot_x > MAX_CURSOR_IMAGE ||
-        hotspot_y < -MAX_CURSOR_IMAGE || hotspot_y > MAX_CURSOR_IMAGE) {
+        hotspot_y < -MAX_CURSOR_IMAGE || hotspot_y > MAX_CURSOR_IMAGE ||
+        seaside_wlr_surface_waits_for_sync_replacement(surface)) {
         return set_cursor_shape(nullptr);
+    }
+    if (unchanged_pixels && drm->client_cursor &&
+        !wlr_linux_drm_syncobj_v1_get_surface_state(surface)) {
+        // Reuse our owned CPU copy, including for a hotspot-only request. A
+        // frame callback still needs a presentation even if no upload occurs.
+        const bool ok = set_cursor_image(drm, drm->client_cursor, hotspot_x, hotspot_y, false);
+        auto *view = drm->pointer_output;
+        if (ok && available(view) && drm->evidence.active && !view->sleeping &&
+            view->cursor_visible && !wl_list_empty(&surface->current.frame_callback_list)) {
+            wlr_output_schedule_frame(view->output);
+        }
+        return ok;
     }
     struct cursor_buffer *image = copy_cursor_surface(surface);
     if (!image) {

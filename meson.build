@@ -293,7 +293,7 @@ tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon
 tty_foundation = static_library(
   'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp'],
   include_directories: include_directories('src'),
-  dependencies: tty_dependencies, install: false,
+  dependencies: tty_dependencies, link_with: core, install: false,
 )
 
 # GCC's data-flow warnings differ between debug, -O2 and -O3. Exercise the DRM

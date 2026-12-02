@@ -667,8 +667,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
     }
 
-    void cursor_surface(wlr_surface *surface, std::int32_t x, std::int32_t y) noexcept override {
-        if (!stopping_ && drm_.set_cursor_surface(surface, x, y)) {
+    void cursor_surface(wlr_surface *surface, std::int32_t x, std::int32_t y,
+                        bool unchanged_pixels) noexcept override {
+        if (!stopping_ && drm_.set_cursor_surface(surface, x, y, unchanged_pixels)) {
             cursor_changed();
         }
     }

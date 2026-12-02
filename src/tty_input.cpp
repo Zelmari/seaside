@@ -558,7 +558,13 @@ static void handle_cursor_surface_commit(struct wl_listener *listener, void *dat
     struct wlr_surface *surface = input->cursor_surface;
     input->cursor_hotspot_x = offset_hotspot(input->cursor_hotspot_x, surface->current.dx);
     input->cursor_hotspot_y = offset_hotspot(input->cursor_hotspot_y, surface->current.dy);
-    input->observer->cursor_surface(surface, input->cursor_hotspot_x, input->cursor_hotspot_y);
+    // A new attachment can reuse the very same wl_buffer. Only known metadata
+    // fields leave the sampled pixels and their mapping unchanged.
+    constexpr uint32_t metadata = WLR_SURFACE_STATE_FRAME_CALLBACK_LIST |
+                                  WLR_SURFACE_STATE_INPUT_REGION | WLR_SURFACE_STATE_OPAQUE_REGION |
+                                  WLR_SURFACE_STATE_OFFSET;
+    input->observer->cursor_surface(surface, input->cursor_hotspot_x, input->cursor_hotspot_y,
+                                    (surface->current.committed & ~metadata) == 0);
 }
 
 static bool cursor_request_allowed(const TtyInputState *input, struct wlr_seat_client *client,
@@ -573,7 +579,8 @@ static void handle_cursor_surface_request(struct wl_listener *listener, void *da
     if (!cursor_request_allowed(input, event->seat_client, event->serial)) {
         return;
     }
-    if (input->cursor_surface != event->surface) {
+    const bool same_surface = input->cursor_surface == event->surface;
+    if (!same_surface) {
         leave_cursor_surface(input);
         input->cursor_surface = event->surface;
         if (event->surface) {
@@ -583,7 +590,8 @@ static void handle_cursor_surface_request(struct wl_listener *listener, void *da
     }
     input->cursor_hotspot_x = event->hotspot_x;
     input->cursor_hotspot_y = event->hotspot_y;
-    input->observer->cursor_surface(event->surface, event->hotspot_x, event->hotspot_y);
+    input->observer->cursor_surface(event->surface, event->hotspot_x, event->hotspot_y,
+                                    same_surface);
 }
 
 static void handle_cursor_shape_request(struct wl_listener *listener, void *data) noexcept {

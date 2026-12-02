@@ -750,6 +750,7 @@ struct pointer_scene : seaside::TtyInputObserver {
     const char *last_cursor_shape;
     struct wlr_surface *last_cursor_surface;
     unsigned cursor_requests;
+    bool unchanged_cursor_pixels;
     int32_t hotspot_x, hotspot_y;
 
     void motion(enum seaside_pointer_motion kind, double x, double y) noexcept override {
@@ -809,7 +810,9 @@ struct pointer_scene : seaside::TtyInputObserver {
         ++cursor_requests;
     }
 
-    void cursor_surface(struct wlr_surface *surface, int32_t x, int32_t y) noexcept override {
+    void cursor_surface(struct wlr_surface *surface, int32_t x, int32_t y,
+                        bool unchanged_pixels) noexcept override {
+        unchanged_cursor_pixels = unchanged_pixels;
         last_cursor_shape = nullptr;
         last_cursor_surface = surface;
         hotspot_x = x;
@@ -1032,15 +1035,35 @@ static void exercise_wayland_cursor(void) {
     struct wl_surface *cursor = wl_compositor_create_surface(left_seat->compositor);
     wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, cursor, 5, 6);
     round_trip(server, left.display);
-    check(scene.last_cursor_surface && scene.hotspot_x == 5 && scene.hotspot_y == 6,
+    check(scene.last_cursor_surface && !scene.unchanged_cursor_pixels && scene.hotspot_x == 5 &&
+              scene.hotspot_y == 6,
           "focused pointer did not accept a cursor surface");
     const unsigned first_cursor = scene.cursor_requests;
     wl_surface_attach(cursor, left.buffer, 2, 3);
     wl_surface_commit(cursor);
     round_trip(server, left.display);
     check(scene.cursor_requests == first_cursor + 1 && scene.last_cursor_surface &&
-              scene.hotspot_x == 3 && scene.hotspot_y == 3,
+              !scene.unchanged_cursor_pixels && scene.hotspot_x == 3 && scene.hotspot_y == 3,
           "cursor surface commit did not preserve its hotspot relative to the new image");
+
+    wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, cursor, 1, 2);
+    round_trip(server, left.display);
+    check(scene.unchanged_cursor_pixels && scene.hotspot_x == 1 && scene.hotspot_y == 2,
+          "hotspot-only request invalidated the cursor pixels");
+    auto *callback = wl_surface_frame(cursor);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(scene.unchanged_cursor_pixels && scene.hotspot_x == 1 && scene.hotspot_y == 2,
+          "callback-only commit invalidated the cursor pixels or moved its hotspot");
+    wl_callback_destroy(callback);
+    wl_surface_damage(cursor, 0, 0, 1, 1);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(!scene.unchanged_cursor_pixels, "damage-only cursor commit reused stale pixels");
+    wl_surface_attach(cursor, left.buffer, 0, 0);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(!scene.unchanged_cursor_pixels, "reattaching the cursor buffer reused stale pixels");
 
     const unsigned committed_cursor = scene.cursor_requests;
     wl_pointer_set_cursor(right_seat->pointer, left_seat->pointer_serial, nullptr, 0, 0);
