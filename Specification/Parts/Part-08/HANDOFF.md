@@ -15,6 +15,20 @@ where both the renderer and backend support timelines. Diagnostic queries show
 the observed presentation path and capabilities. A rejected scanout or async
 flip can fall back to composed or synchronized presentation.
 
+Fullscreen and fitted views use projected buffers when the destination size
+differs from the XDG window geometry. Buffer-local damage stays partial;
+`wl_surface.damage` on a fractional viewport source conservatively updates
+the buffer before texture upload. Mapped scanout omits the framebuffer damage
+hint when the source and output coordinates differ. Composed frames, including
+scanout retries, retain output-pixel damage.
+
+An explicit attachment keeps its acquire point and release merger across
+sync-object destruction and cached subsurface commits. Every output that
+samples it contributes a release point; the fastest non-suspended output
+paces frame callbacks and presentation. A backend without output timelines
+composes these frames, transferring the render fence to the destination
+DMA-BUF or waiting for completion when that transfer is unavailable.
+
 Night light uses a hardware gamma LUT and starts off at a 4500 K target. Use
 `seasidectl night-light on`, `off`, or `status`. The color ramp approximates
 black-body channel gains. An output without a usable hardware LUT keeps its

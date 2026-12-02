@@ -8,19 +8,23 @@
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
 #include "wlr_scene_compat.hpp"
+#include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
 
 #include <drm_fourcc.h>
 #include <glib.h>
 #include <limits.h>
+#include <linux/dma-buf.h>
 #include <math.h>
 #include <memory>
 #include <new>
 #include <png.h>
+#include <span>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <type_traits>
 #include <unordered_map>
@@ -37,6 +41,7 @@ extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
@@ -199,6 +204,8 @@ struct scene_output {
     const char *pending_mode, *pending_fallback;
     bool pending_tearing;
     struct wlr_drm_syncobj_timeline *unsubmitted_scanout;
+    struct wlr_drm_syncobj_timeline *composition_timeline;
+    struct wl_array frame_consumers;
     uint64_t unsubmitted_point;
     uint64_t tearing_window;
     bool scanout_tearing_rejected, composed_tearing_rejected;
@@ -525,7 +532,7 @@ struct projected_surface {
     struct wl_listener commit, destroy, display_destroy, outputs, sample, frame;
     struct wlr_output *feedback_output;
     bool sent_feedback;
-    struct wl_list link;
+    struct wl_list link, order;
 };
 static_assert(std::is_standard_layout_v<projected_surface>);
 
@@ -578,10 +585,27 @@ static void projected_surface_commit(struct wl_listener *listener, void *data) n
     project_view_surfaces(projected->view);
 }
 
+static void update_projected_feedback(struct projected_surface *p, struct wlr_scene_output *output,
+                                      bool direct_scanout);
+
 static void projected_outputs(struct wl_listener *listener, void *data) noexcept {
     struct projected_surface *p = wl_container_of(listener, p, outputs);
     wl_signal_emit_mutable(&p->scene_surface->buffer->events.outputs_update, data);
     p->sent_feedback = false;
+    if (p->feedback_output && (!p->display->primary_output ||
+                               p->display->primary_output->output != p->feedback_output)) {
+        auto *dmabuf = p->view->owner->scene->linux_dmabuf_v1;
+        if (dmabuf) {
+            wlr_linux_dmabuf_v1_set_surface_feedback(dmabuf, p->scene_surface->surface, nullptr);
+            wlr_surface_set_preferred_buffer_transform(p->scene_surface->surface,
+                                                       WL_OUTPUT_TRANSFORM_NORMAL);
+        }
+        p->feedback_output = nullptr;
+    }
+    auto *primary = p->display->primary_output;
+    if (primary && !primary->WLR_PRIVATE.dmabuf_feedback_debounce) {
+        update_projected_feedback(p, primary, false);
+    }
 }
 
 static bool send_buffer_feedback(struct projected_surface *p, struct wlr_renderer *renderer,
@@ -602,26 +626,50 @@ static bool send_buffer_feedback(struct projected_surface *p, struct wlr_rendere
     return sent;
 }
 
-static void projected_sample(struct wl_listener *listener, void *data) noexcept {
-    struct projected_surface *p = wl_container_of(listener, p, sample);
-    wl_signal_emit_mutable(&p->scene_surface->buffer->events.output_sample, data);
-    const auto *event = static_cast<wlr_scene_output_sample_event *>(data);
-    if (!p->view->owner->scene->linux_dmabuf_v1 || event->output != p->display->primary_output) {
+static void update_projected_feedback(struct projected_surface *p, struct wlr_scene_output *output,
+                                      bool direct_scanout) {
+    if (!p->view->owner->scene->linux_dmabuf_v1 || output != p->display->primary_output) {
         return;
     }
     // wlroots 0.20's scene learns candidate status even when the current
     // client format fails scanout. Use its settled recommendation so that
     // such a client can switch formats and transient overlays don't flap it.
     constexpr int settled_scanout_frames = 30;
-    const auto frames = event->output->WLR_PRIVATE.dmabuf_feedback_debounce;
-    if (frames < settled_scanout_frames && (frames > 0 || event->direct_scanout)) {
+    const auto frames = output->WLR_PRIVATE.dmabuf_feedback_debounce;
+    if (frames < settled_scanout_frames && (frames > 0 || direct_scanout)) {
         return;
     }
-    auto *scanout = frames >= settled_scanout_frames ? event->output->output : nullptr;
+    auto *scanout = frames >= settled_scanout_frames ? output->output : nullptr;
     if (!p->sent_feedback || p->feedback_output != scanout) {
-        p->sent_feedback = send_buffer_feedback(p, event->output->output->renderer, scanout);
+        p->sent_feedback = send_buffer_feedback(p, output->output->renderer, scanout);
         p->feedback_output = scanout;
     }
+}
+
+static struct wlr_output *pacing_output(struct wlr_surface *surface) {
+    struct wlr_output *fastest = nullptr;
+    wlr_surface_output *entered;
+    wl_list_for_each(entered, &surface->current_outputs, link) {
+        if (!entered->WLR_PRIVATE.suspended &&
+            (!fastest || entered->output->refresh > fastest->refresh)) {
+            fastest = entered->output;
+        }
+    }
+    return fastest;
+}
+
+static void projected_sample(struct wl_listener *listener, void *data) noexcept {
+    struct projected_surface *p = wl_container_of(listener, p, sample);
+    const auto *event = static_cast<wlr_scene_output_sample_event *>(data);
+    auto *surface = p->scene_surface->surface;
+    if (event->output->output == pacing_output(surface)) {
+        if (event->direct_scanout) {
+            wlr_presentation_surface_scanned_out_on_output(surface, event->output->output);
+        } else {
+            wlr_presentation_surface_textured_on_output(surface, event->output->output);
+        }
+    }
+    update_projected_feedback(p, event->output, event->direct_scanout);
 }
 
 static void restore_native_feedback(struct projected_surface *p) {
@@ -629,6 +677,7 @@ static void restore_native_feedback(struct projected_surface *p) {
     if (!scene->linux_dmabuf_v1) {
         return;
     }
+    p->feedback_output = nullptr;
     // The native node's feedback cache survived while it was hidden. Restore
     // what that cache represents before it resumes suppressing duplicates.
     const auto &cached = p->scene_surface->buffer->WLR_PRIVATE.prev_feedback_options;
@@ -667,6 +716,7 @@ static struct projected_surface *get_projected_surface(struct scene_view *view,
     }
     projected->view = view;
     projected->scene_surface = surface;
+    projected->feedback_output = buffer->WLR_PRIVATE.prev_feedback_options.scanout_primary_output;
     projected->commit_seq = surface->surface->current.seq - 1;
     projected->outputs.notify = projected_outputs;
     projected->sample.notify = projected_sample;
@@ -879,7 +929,7 @@ static void update_projected_buffer(struct projected_surface *p) {
                             &surface->buffer->base != buffer->buffer)) {
         wlr_scene_buffer_set_buffer_options options{};
         options.damage = &surface->buffer_damage;
-        if (auto *sync = wlr_linux_drm_syncobj_v1_get_surface_state(surface)) {
+        if (auto *sync = seaside_wlr_attachment_sync(surface)) {
             options.wait_timeline = sync->acquire_timeline;
             options.wait_point = sync->acquire_point;
         }
@@ -891,14 +941,7 @@ static void update_projected_buffer(struct projected_surface *p) {
 
     if (buffer->primary_output && !wl_list_empty(&surface->current.frame_callback_list)) {
         // Use the same pacing output as the scene-surface frame_done handler.
-        wlr_output *fastest = nullptr;
-        wlr_surface_output *entered;
-        wl_list_for_each(entered, &surface->current_outputs, link) {
-            if (!fastest || entered->output->refresh > fastest->refresh) {
-                fastest = entered->output;
-            }
-        }
-        if (fastest) {
+        if (auto *fastest = pacing_output(surface)) {
             wlr_output_schedule_frame(fastest);
         }
     }
@@ -910,7 +953,9 @@ struct projection_walk {
     struct wlr_box clip;
     const struct wlr_box *destination_clip;
     int64_t origin_x, origin_y;
-    struct wlr_scene_node *previous;
+    struct wl_list order;
+    struct wlr_surface *root;
+    struct projected_surface *anchor;
 };
 
 static void project_surface_tree(struct projection_walk &walk, struct wlr_scene_node *node,
@@ -920,12 +965,10 @@ static void project_surface_tree(struct projection_walk &walk, struct wlr_scene_
         auto *surface = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
         auto *p = get_projected_surface(walk.view, surface, walk.display);
         if (p) {
-            if (walk.previous) {
-                wlr_scene_node_place_above(&p->display->node, walk.previous);
-            } else {
-                wlr_scene_node_lower_to_bottom(&p->display->node);
+            wl_list_insert(walk.order.prev, &p->order);
+            if (surface->surface == walk.root) {
+                walk.anchor = p;
             }
-            walk.previous = &p->display->node;
             update_projected_geometry(p, walk.clip, walk.destination_clip, x, y, walk.origin_x,
                                       walk.origin_y, enabled);
             update_projected_buffer(p);
@@ -939,7 +982,8 @@ static void project_surface_tree(struct projection_walk &walk, struct wlr_scene_
 }
 
 static void project_tree(struct scene_view *view, struct projection_branches &branches,
-                         struct wlr_box clip, const struct wlr_box *destination_clip) {
+                         struct wlr_box clip, const struct wlr_box *destination_clip,
+                         struct wlr_surface *surface) {
     if (!is_projected(view)) {
         if (branches.display) {
             wlr_scene_node *child;
@@ -961,11 +1005,30 @@ static void project_tree(struct scene_view *view, struct projection_branches &br
         }
         wlr_scene_node_set_enabled(&branches.native->node, false);
     }
-    projection_walk walk{view, branches.display, clip, destination_clip, 0, 0, nullptr};
+    projection_walk walk{view, branches.display, clip,   destination_clip, 0, 0,
+                         {},   surface,          nullptr};
+    wl_list_init(&walk.order);
     source_node_position(view, &root->node, &walk.origin_x, &walk.origin_y);
     struct wlr_scene_node *child;
     wl_list_for_each(child, &branches.native->children, link) {
         project_surface_tree(walk, child, walk.origin_x, walk.origin_y, true);
+    }
+    // Keep the root fixed. Moving the root above a small child would damage
+    // the entire root when the client only restacked the child.
+    if (walk.anchor) {
+        auto *p = walk.anchor;
+        auto *neighbor = p;
+        for (auto *link = p->order.prev; link != &walk.order; link = link->prev) {
+            p = wl_container_of(link, p, order);
+            wlr_scene_node_place_below(&p->display->node, &neighbor->display->node);
+            neighbor = p;
+        }
+        p = neighbor = walk.anchor;
+        for (auto *link = p->order.next; link != &walk.order; link = link->next) {
+            p = wl_container_of(link, p, order);
+            wlr_scene_node_place_above(&p->display->node, &neighbor->display->node);
+            neighbor = p;
+        }
     }
 }
 
@@ -975,11 +1038,13 @@ static void project_view_surfaces(struct scene_view *view) {
     }
     const struct wlr_box *resize_clip =
         wlr_box_empty(&view->resize_clip) ? nullptr : &view->resize_clip;
-    project_tree(view, view->branches, view->source_clip, resize_clip);
+    project_tree(view, view->branches, view->source_clip, resize_clip,
+                 view->toplevel->base->surface);
     struct scene_popup *popup;
     wl_list_for_each(popup, &view->owner->popups, link) {
         if (popup->view == view) {
-            project_tree(view, popup->branches, popup->source_clip, nullptr);
+            project_tree(view, popup->branches, popup->source_clip, nullptr,
+                         popup->popup->base->surface);
         }
     }
 }
@@ -2028,6 +2093,102 @@ static bool prepare_blur(struct scene_output *output) {
     return applied;
 }
 
+// Sample listeners live for one synchronous scene build. Native nodes can
+// also sample an attachment after leaving projection, including after a
+// protocol-object destroy. Pacing is separate from release accounting.
+struct frame_consumer {
+    struct wl_listener sample;
+    struct wlr_scene_buffer *buffer;
+    struct wlr_linux_drm_syncobj_surface_v1_state *sync;
+    bool sampled;
+};
+
+struct frame_consumers {
+    struct wl_array *items;
+    bool failed;
+};
+
+static void mark_sampled(struct wl_listener *listener, void *) noexcept {
+    frame_consumer *item = wl_container_of(listener, item, sample);
+    item->sampled = true;
+}
+
+static void prepare_frame_consumer(struct wlr_scene_buffer *buffer, int, int, void *data) noexcept {
+    auto &consumers = *static_cast<frame_consumers *>(data);
+    auto *surface = seaside_scene_buffer_surface(buffer);
+    auto *sync = surface ? seaside_wlr_attachment_sync(surface) : nullptr;
+    if (!sync || !buffer->buffer) {
+        return;
+    }
+    if (!sync->WLR_PRIVATE.release_merger || !surface->buffer ||
+        buffer->buffer != &surface->buffer->base) {
+        consumers.failed = true;
+        return;
+    }
+    // wlroots may have reconfigured a native node from a newly created,
+    // empty syncobj object. Restore the attachment's actual acquire fence.
+    if (buffer->WLR_PRIVATE.wait_timeline != sync->acquire_timeline ||
+        buffer->WLR_PRIVATE.wait_point != sync->acquire_point) {
+        auto *wait = wlr_drm_syncobj_timeline_ref(sync->acquire_timeline);
+        wlr_drm_syncobj_timeline_unref(buffer->WLR_PRIVATE.wait_timeline);
+        buffer->WLR_PRIVATE.wait_timeline = wait;
+        buffer->WLR_PRIVATE.wait_point = sync->acquire_point;
+    }
+    auto *item =
+        static_cast<frame_consumer *>(wl_array_add(consumers.items, sizeof(frame_consumer)));
+    if (!item) {
+        consumers.failed = true;
+        return;
+    }
+    *item = {.sample = {.link = {}, .notify = mark_sampled},
+             .buffer = buffer,
+             .sync = sync,
+             .sampled = false};
+}
+
+static bool wait_for_render(struct wlr_drm_syncobj_timeline *timeline, uint64_t point) {
+    int result;
+    do {
+        result = drmSyncobjTimelineWait(timeline->drm_fd, &timeline->handle, &point, 1, INT64_MAX,
+                                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, nullptr);
+    } while (result == -EINTR);
+    return result == 0;
+}
+
+static bool fence_implicit_output(struct wlr_output_state *state) {
+    // The scene rendered with explicit synchronization into a compositor
+    // buffer. Hand the write fence to an implicit-only backend on every plane.
+    wlr_dmabuf_attributes attrs{};
+    auto *timeline = state->wait_timeline;
+    const auto point = state->wait_point;
+    bool imported = false;
+    if (wlr_buffer_get_dmabuf(state->buffer, &attrs)) {
+        int fd = wlr_drm_syncobj_timeline_export_sync_file(timeline, point);
+        if (fd >= 0) {
+            dma_buf_import_sync_file fence{DMA_BUF_SYNC_WRITE, fd};
+            imported = true;
+            for (int i = 0; i < attrs.n_planes; ++i) {
+                imported &= ioctl(attrs.fd[i], DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &fence) == 0;
+            }
+            close(fd);
+        }
+    }
+    const bool ready = imported || wait_for_render(timeline, point);
+    state->committed &= ~(WLR_OUTPUT_STATE_WAIT_TIMELINE | WLR_OUTPUT_STATE_SIGNAL_TIMELINE);
+    wlr_drm_syncobj_timeline_unref(state->wait_timeline);
+    wlr_drm_syncobj_timeline_unref(state->signal_timeline);
+    state->wait_timeline = state->signal_timeline = nullptr;
+    return ready;
+}
+
+static void refresh_composition_feedback(struct wlr_scene_buffer *buffer, int, int,
+                                         void *data) noexcept {
+    if (buffer->point_accepts_input == projected_point_accepts_input) {
+        update_projected_feedback(static_cast<projected_surface *>(buffer->node.data),
+                                  static_cast<wlr_scene_output *>(data), false);
+    }
+}
+
 static bool commit_frame(struct scene_output *view) {
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
@@ -2035,21 +2196,83 @@ static bool commit_frame(struct scene_output *view) {
         return true;
     }
 
+    view->frame_consumers.size = 0;
+    frame_consumers consumers{&view->frame_consumers, false};
+    if (seaside_wlr_has_explicit_attachments()) {
+        wlr_scene_output_for_each_buffer(scene_output, prepare_frame_consumer, &consumers);
+    }
+    std::span samples(static_cast<frame_consumer *>(view->frame_consumers.data),
+                      view->frame_consumers.size / sizeof(frame_consumer));
+    const bool implicit_output = !samples.empty() && !scene_output->WLR_PRIVATE.in_timeline;
+    if (implicit_output && !view->composition_timeline) {
+        view->composition_timeline =
+            wlr_drm_syncobj_timeline_create(wlr_renderer_get_drm_fd(output->renderer));
+    }
+    if (consumers.failed || (implicit_output && !view->composition_timeline)) {
+        return false;
+    }
     const bool blur = view->blur_active = prepare_blur(view);
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     const bool retry_lut = view->lut_request == LutRequest::retry;
-    const bool compose = view->retry_composed || retry_lut || blur;
+    const bool compose = view->retry_composed || retry_lut || blur || implicit_output;
     if (compose) {
         wlr_output_lock_attach_render(output, true);
     }
+    const auto debounce = scene_output->WLR_PRIVATE.dmabuf_feedback_debounce;
+    auto *backend_release = scene_output->WLR_PRIVATE.out_timeline;
+    if (implicit_output) {
+        // wlroots 0.20 supplies in_timeline to the render pass and expects
+        // an out_timeline alongside it. No backend signal is submitted here.
+        scene_output->WLR_PRIVATE.in_timeline = scene_output->WLR_PRIVATE.out_timeline =
+            view->composition_timeline;
+    }
+    for (auto &item : samples) {
+        wl_signal_add(&item.buffer->events.output_sample, &item.sample);
+    }
     bool built = wlr_scene_output_build_state(scene_output, &state, nullptr);
+    for (auto &item : samples) {
+        wl_list_remove(&item.sample.link);
+    }
+    if (implicit_output) {
+        scene_output->WLR_PRIVATE.in_timeline = nullptr;
+        scene_output->WLR_PRIVATE.out_timeline = backend_release;
+    }
     if (compose) {
         wlr_output_lock_attach_render(output, false);
     }
     const bool scanout =
         built && state.buffer &&
         (!output->swapchain || !wlr_swapchain_has_buffer(output->swapchain, state.buffer));
+    if (built && debounce && !scene_output->WLR_PRIVATE.dmabuf_feedback_debounce &&
+        view->owner->scene->linux_dmabuf_v1) {
+        wlr_scene_output_for_each_buffer(scene_output, refresh_composition_feedback, scene_output);
+    }
+    if (built && state.buffer && !samples.empty()) {
+        auto *release = scanout ? state.signal_timeline : state.wait_timeline;
+        const auto point = scanout ? state.signal_point : state.wait_point;
+        for (const auto &item : samples) {
+            if (item.sampled && (!release || !wlr_linux_drm_syncobj_v1_state_add_release_point(
+                                                 item.sync, release, point, output->event_loop))) {
+                // Scanout hasn't been submitted; composition already has.
+                built = !scanout && release && wait_for_render(release, point);
+                break;
+            }
+        }
+        if (implicit_output && built) {
+            built = fence_implicit_output(&state);
+        }
+    }
+    const wlr_box identity{0, 0, state.buffer ? state.buffer->width : 0,
+                           state.buffer ? state.buffer->height : 0};
+    if (scanout && (!wlr_fbox_empty(&state.buffer_src_box) ||
+                    (!wlr_box_empty(&state.buffer_dst_box) &&
+                     !wlr_box_equal(&state.buffer_dst_box, &identity)))) {
+        // Scene damage is in output pixels. KMS FB_DAMAGE_CLIPS is in source
+        // framebuffer pixels; omit the optional hint on a mapped scanout.
+        // Only change this submitted state, never the scene's damage history.
+        state.committed &= ~WLR_OUTPUT_STATE_DAMAGE;
+    }
     bool *tearing_rejected =
         scanout ? &view->scanout_tearing_rejected : &view->composed_tearing_rejected;
     bool async = false;
@@ -2170,6 +2393,8 @@ static void output_destroy(struct wl_listener *listener, void *data) noexcept {
     wlr_scene_node_destroy(&output->wallpaper->node);
     wlr_scene_node_destroy(&output->banner->node);
     wlr_drm_syncobj_timeline_unref(output->unsubmitted_scanout);
+    wlr_drm_syncobj_timeline_unref(output->composition_timeline);
+    wl_array_release(&output->frame_consumers);
     if (scene->appearance) {
         scene->appearance->viewport_changed(output->viewport->output, 0, 0);
     }
@@ -2482,6 +2707,7 @@ bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_out
     }
     view->owner = scene;
     view->viewport = wlr_scene_output_create(scene->scene, output);
+    wl_array_init(&view->frame_consumers);
     if (!view->viewport) {
         free(view);
         return false;
