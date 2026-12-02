@@ -645,6 +645,15 @@ install_data('packaging/xwayland-bridge/LICENSE', 'packaging/xwayland-bridge/OFL
 install_data(bridge_patch,
   install_dir: get_option('datadir') / 'doc' / 'seaside' / 'xwayland-bridge')
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses' / 'seaside')
+wlroots_license_dir = get_option('datadir') / 'licenses/seaside/wlroots'
+configure_file(
+  input: private_wlroots.get_variable('seaside_notice_sources'),
+  output: 'THIRD-PARTY.txt',
+  command: [python, files('packaging/wlroots/notices.py'), '@INPUT@'],
+  capture: true, install_dir: wlroots_license_dir,
+)
+install_data('packaging/wlroots/HWDATA.txt', 'packaging/wlroots/LGPL-2.1.txt',
+  install_dir: wlroots_license_dir)
 install_data('Specification/SEASIDE_CONFIG_EXAMPLE.toml',
   rename: 'config.example.toml', install_dir: get_option('datadir') / 'doc' / 'seaside',
 )

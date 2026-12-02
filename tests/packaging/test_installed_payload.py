@@ -47,6 +47,9 @@ def installed_payload(source, build, stage):
     for name in ("LICENSE", "OFL.txt", "NOTICE.md", "THIRD-PARTY.txt"):
         data[destination("datadir", f"licenses/seaside/xwayland-satellite/{name}")] = (
             f"packaging/xwayland-bridge/{name}")
+    for name in ("HWDATA.txt", "LGPL-2.1.txt"):
+        data[destination("datadir", f"licenses/seaside/wlroots/{name}")] = f"packaging/wlroots/{name}"
+    notices = destination("datadir", "licenses/seaside/wlroots/THIRD-PARTY.txt")
     # Even with DESTDIR, Meson replaces the build's install-log.txt. A real
     # system installation may own that log. Give the exact plan and its built
     # inputs a private working directory so this trial cannot overwrite it.
@@ -64,8 +67,15 @@ def installed_payload(source, build, stage):
     assert result.returncode == 0, result.stderr or result.stdout
     actual = {path.relative_to(stage) for path in stage.rglob("*")
               if path.is_file() or path.is_symlink()}
-    expected = set(data) | set(binaries.values()) | {bridge, screenshot, wlroots}
+    expected = set(data) | set(binaries.values()) | {bridge, screenshot, wlroots, notices}
     assert actual == expected, f"Missing {expected - actual}; unexpected {actual - expected}"
+    text = (stage / notices).read_text()
+    for cursor in ("xcursor/xcursor.c", "xcursor/wlr_xcursor.c", "include/xcursor/cursor_data.h"):
+        header = (source / "subprojects/wlroots-0.20.2" / cursor).read_text().split("*/", 1)[0]
+        assert header + "*/" in text, cursor
+    # Cover protocols from the archive and from the host's wayland-protocols.
+    for protocol in ("server-decoration.xml", "wlr-layer-shell-unstable-v1.xml", "xdg-shell.xml"):
+        assert protocol in text, protocol
     installed_env = os.environ.copy()
     installed_env.pop("LD_LIBRARY_PATH", None)  # Meson sets this to the build's wlroots.
     linked = run("ldd", stage / binaries["seaside"], env=installed_env, check=True).stdout

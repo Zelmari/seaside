@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc='TTY-launched Wayland compositor for Arch Linux'
 arch=('x86_64')
 url='https://github.com/Zelmari/seaside'
-license=('MIT' 'MPL-2.0' 'OFL-1.1')
+license=('MIT' 'MPL-2.0' 'OFL-1.1' 'HPND-sell-variant' 'LGPL-2.1-or-later' 'LicenseRef-XFree86-1.0')
 depends=(
   'bash' 'cairo' 'foot' 'glib2' 'glibc' 'grim' 'libdrm' 'libgcc' 'libinput'
   'libjpeg-turbo' 'libpipewire' 'libpng' 'libstdc++' 'libwebp' 'libxau' 'libxcb'
