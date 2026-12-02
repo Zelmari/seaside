@@ -186,7 +186,7 @@ void on_client_commit(wl_listener *listener, void *) {
     // A different client_commit listener (e.g. explicit sync) may cache a
     // setter too, even if it takes its lock after our listener.
     if (fifo->pending.locked || fifo->pending.set || !wl_list_empty(&surface->cached)) {
-        seal_subsurface_snapshot(surface);
+        seal_subsurface_snapshot(surface, fifo->pending.locked);
     }
 }
 

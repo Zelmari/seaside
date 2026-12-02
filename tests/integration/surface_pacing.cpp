@@ -110,6 +110,294 @@ struct Applied {
     }
 };
 
+void set_deadline(wp_commit_timer_v1 *timer, uint64_t ns) {
+    const auto seconds = ns / 1'000'000'000;
+    wp_commit_timer_v1_set_timestamp(timer, seconds >> 32, seconds, ns % 1'000'000'000);
+}
+
+void commit_scale(wl_surface *surface, int scale) {
+    wl_surface_set_buffer_scale(surface, scale);
+    wl_surface_commit(surface);
+}
+
+struct NestedTree {
+    Fixture &fixture;
+    wl_surface *root = wl_compositor_create_surface(fixture.compositor);
+    wl_surface *middle = wl_compositor_create_surface(fixture.compositor);
+    wl_surface *leaf = wl_compositor_create_surface(fixture.compositor);
+    wl_subsurface *outer = wl_subcompositor_get_subsurface(fixture.subcompositor, middle, root);
+    wl_subsurface *inner = wl_subcompositor_get_subsurface(fixture.subcompositor, leaf, middle);
+    Applied applied;
+
+    explicit NestedTree(Fixture &f) : fixture(f), applied{} {
+        wl_subsurface_set_desync(inner);
+        f.dispatch();
+        applied.child = f.lookup(leaf);
+        applied.listener.notify = Applied::record;
+        wl_signal_add(&f.lookup(root)->events.commit, &applied.listener);
+    }
+    ~NestedTree() {
+        wl_list_remove(&applied.listener.link);
+        if (inner) {
+            wl_subsurface_destroy(inner);
+        }
+        if (outer) {
+            wl_subsurface_destroy(outer);
+        }
+        wl_surface_destroy(leaf);
+        wl_surface_destroy(middle);
+        wl_surface_destroy(root);
+        fixture.dispatch();
+    }
+    void reach(size_t count) {
+        const auto limit = monotonic_ns() + 1'000'000'000;
+        while (monotonic_ns() < limit && applied.snapshots.size() < count) {
+            CHECK(wl_event_loop_dispatch(fixture.loop, 100) == 0);
+        }
+        CHECK(applied.snapshots.size() == count);
+    }
+};
+
+// Bind the root timer *after* the ordinary middle request. The only
+// difference between the two histories is on which side of that request the
+// leaf committed. A root cannot claim a future leaf through a cached middle.
+bool timed_root_snapshot(Fixture &f, bool late_leaf, bool fence) {
+    NestedTree tree(f);
+    const auto acquire = fence ? wlr_surface_lock_pending(tree.applied.child) : 0;
+    if (!late_leaf) {
+        commit_scale(tree.leaf, 2);
+    }
+    wl_surface_commit(tree.middle);
+    if (late_leaf) {
+        commit_scale(tree.leaf, 2);
+    }
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.root);
+    tree.applied.not_before = monotonic_ns() + 50'000'000;
+    set_deadline(timer, tree.applied.not_before);
+    commit_scale(tree.root, 2);
+    wl_surface_commit(tree.middle);
+    commit_scale(tree.root, 3);
+    wp_commit_timer_v1_destroy(timer);
+    f.dispatch();
+    CHECK(tree.applied.snapshots.empty());
+    if (fence) {
+        while (monotonic_ns() <= tree.applied.not_before + 15'000'000) {
+            CHECK(wl_event_loop_dispatch(f.loop, 10) == 0);
+        }
+        CHECK(tree.applied.snapshots.size() == (late_leaf ? 1U : 0U));
+        wlr_surface_unlock_cached(tree.applied.child, acquire);
+    }
+    tree.reach(2);
+    const int first = late_leaf ? 1 : 2;
+    const bool correct =
+        tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, first}, {3, 2}};
+    if (!correct) {
+        std::fprintf(stderr, "%s leaf: expected 2/%d 3/2; observed 2/%d 3/%d\n",
+                     late_leaf ? "late" : "early", first, tree.applied.snapshots[0].second,
+                     tree.applied.snapshots[1].second);
+    }
+    return correct;
+}
+
+void cached_root_predecessor(Fixture &f) {
+    NestedTree tree(f);
+    auto *root = f.lookup(tree.root);
+    const auto fence = wlr_surface_lock_pending(root);
+    wl_surface_commit(tree.middle); // no leaf in this generation
+    commit_scale(tree.root, 2);
+    commit_scale(tree.leaf, 2);
+    wl_surface_commit(tree.middle);
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.root);
+    set_deadline(timer, monotonic_ns() + 50'000'000);
+    commit_scale(tree.root, 3);
+    // Two generations share the same first excluded leaf.
+    wl_surface_commit(tree.middle);
+    commit_scale(tree.root, 4);
+    wp_commit_timer_v1_destroy(timer);
+    f.dispatch();
+    CHECK(tree.applied.snapshots.empty());
+    wlr_surface_unlock_cached(root, fence);
+    tree.reach(3);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 1}, {3, 2}, {4, 2}}));
+}
+
+void separately_fenced_successor(Fixture &f) {
+    NestedTree tree(f);
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.root);
+    tree.applied.not_before = monotonic_ns() + 65'000'000;
+    commit_scale(tree.leaf, 2);
+    wl_surface_commit(tree.middle);
+    set_deadline(timer, tree.applied.not_before);
+    commit_scale(tree.root, 2);
+    f.dispatch();
+    auto *root = f.lookup(tree.root);
+    const auto second_root = wlr_surface_lock_pending(root);
+    const auto second_leaf = wlr_surface_lock_pending(tree.applied.child);
+    commit_scale(tree.leaf, 3);
+    wl_surface_commit(tree.middle);
+    commit_scale(tree.root, 3);
+    wp_commit_timer_v1_destroy(timer);
+    f.dispatch();
+    // An independent parent fence can disappear while P1 still holds the queue.
+    // Releasing P1 must not drain P2 with an unready second leaf.
+    wlr_surface_unlock_cached(root, second_root);
+    while (monotonic_ns() < tree.applied.not_before + 15'000'000) {
+        CHECK(wl_event_loop_dispatch(f.loop, 10) == 0);
+    }
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}}));
+    wlr_surface_unlock_cached(tree.applied.child, second_leaf);
+    tree.reach(2);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}, {3, 3}}));
+}
+
+void unpaced_tree(Fixture &f) {
+    NestedTree tree(f);
+    wl_subsurface_set_sync(tree.inner);
+    commit_scale(tree.leaf, 2);
+    wl_surface_commit(tree.middle);
+    f.dispatch();
+    auto *middle = f.lookup(tree.middle);
+    for (auto *surface : {middle, tree.applied.child}) {
+        CHECK(wl_list_length(&surface->cached) == 1 && !surface->pending.cached_state_locks);
+        wlr_surface_state *head = wl_container_of(surface->cached.next, head, cached_state_link);
+        CHECK(head->cached_state_locks == 1);
+    }
+    commit_scale(tree.root, 2);
+    f.dispatch();
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}}));
+    CHECK(wl_list_empty(&middle->cached) && wl_list_empty(&tree.applied.child->cached));
+}
+
+void past_timestamp(Fixture &f) {
+    NestedTree tree(f);
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.leaf);
+    set_deadline(timer, 0);
+    commit_scale(tree.leaf, 2);
+    wl_surface_commit(tree.middle);
+    commit_scale(tree.root, 2);
+    wp_commit_timer_v1_destroy(timer);
+    f.dispatch();
+    tree.reach(1);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}}));
+}
+
+void captured_mode_change(Fixture &f, bool local_sync) {
+    NestedTree tree(f);
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.leaf);
+    tree.applied.not_before = monotonic_ns() + 50'000'000;
+    set_deadline(timer, tree.applied.not_before);
+    commit_scale(tree.leaf, 2);
+    wl_surface_commit(tree.middle);
+    commit_scale(tree.root, 2);
+    if (local_sync) {
+        wl_subsurface_set_sync(tree.inner); // stock parent apply owns this release
+    } else {
+        wl_subsurface_set_desync(tree.outer); // already claimed by the root
+    }
+    wp_commit_timer_v1_destroy(timer);
+    f.dispatch();
+    CHECK(tree.applied.snapshots.empty());
+    tree.reach(1);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}}));
+    CHECK(wl_list_empty(&tree.applied.child->cached));
+}
+
+void unclaimed_mode_change(Fixture &f) {
+    NestedTree tree(f);
+    auto *leaf_timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.leaf);
+    auto *root_timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.root);
+    const auto leaf_time = monotonic_ns() + 70'000'000;
+    const auto acquire = wlr_surface_lock_pending(tree.applied.child);
+    set_deadline(leaf_timer, leaf_time);
+    commit_scale(tree.leaf, 2);
+    // No middle request claimed this update. Losing effective sync makes it
+    // independent even if the client immediately restores the ancestor mode.
+    wl_subsurface_set_desync(tree.outer);
+    wl_subsurface_set_sync(tree.outer);
+    wl_surface_commit(tree.middle);
+    set_deadline(root_timer, monotonic_ns() + 15'000'000);
+    commit_scale(tree.root, 2);
+    wp_commit_timer_v1_destroy(leaf_timer);
+    wp_commit_timer_v1_destroy(root_timer);
+    f.dispatch();
+    tree.reach(1);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 1}}));
+    while (monotonic_ns() <= leaf_time + 10'000'000) {
+        CHECK(wl_event_loop_dispatch(f.loop, 15) == 0);
+    }
+    CHECK(tree.applied.child->current.scale == 1);
+    wlr_surface_unlock_cached(tree.applied.child, acquire);
+    f.dispatch();
+    CHECK(tree.applied.child->current.scale == 2 && wl_list_empty(&tree.applied.child->cached));
+}
+
+void sync_after_parent_request(Fixture &f) {
+    NestedTree tree(f);
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.root);
+    wl_subsurface_set_desync(tree.outer);
+    tree.applied.child = f.lookup(tree.middle);
+    tree.applied.not_before = monotonic_ns() + 50'000'000;
+    set_deadline(timer, tree.applied.not_before);
+    commit_scale(tree.root, 2);
+    commit_scale(tree.middle, 2); // independent; can apply before the timed root
+    wl_subsurface_set_sync(tree.outer);
+    commit_scale(tree.middle, 3); // must wait for a subsequent root request
+    f.dispatch();
+    CHECK(tree.applied.child->current.scale == 2);
+    tree.reach(1);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}}));
+    commit_scale(tree.root, 3);
+    f.dispatch();
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}, {3, 3}}));
+    wp_commit_timer_v1_destroy(timer);
+}
+
+void recreate_captured_role(Fixture &f) {
+    NestedTree tree(f);
+    auto *other = wl_compositor_create_surface(f.compositor);
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.leaf);
+    const auto leaf_time = monotonic_ns() + 50'000'000;
+    const auto acquire = wlr_surface_lock_pending(tree.applied.child);
+    set_deadline(timer, leaf_time);
+    commit_scale(tree.leaf, 2);
+    wl_surface_commit(tree.middle);
+    commit_scale(tree.root, 2);
+    wl_subsurface_destroy(tree.inner);
+    tree.inner = wl_subcompositor_get_subsurface(f.subcompositor, tree.leaf, other);
+    commit_scale(tree.leaf, 3);
+    wp_commit_timer_v1_destroy(timer);
+    f.dispatch();
+    tree.reach(1);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 1}}));
+    CHECK(!wl_list_empty(&tree.applied.child->cached));
+    while (monotonic_ns() <= leaf_time + 10'000'000) {
+        CHECK(wl_event_loop_dispatch(f.loop, 15) == 0);
+    }
+    wlr_surface_unlock_cached(tree.applied.child, acquire);
+    CHECK(tree.applied.child->current.scale == 2);
+    wl_surface_commit(other);
+    f.dispatch();
+    CHECK(tree.applied.child->current.scale == 3 && wl_list_empty(&tree.applied.child->cached));
+    wl_surface_destroy(other);
+}
+
+void retire_timed_role(Fixture &f, bool remove_ancestor) {
+    NestedTree tree(f);
+    auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, tree.leaf);
+    wp_commit_timer_v1_set_timestamp(timer, UINT32_MAX, UINT32_MAX, 999'999'999);
+    commit_scale(tree.leaf, 2);
+    wl_surface_commit(tree.middle);
+    commit_scale(tree.root, 2);
+    wp_commit_timer_v1_destroy(timer);
+    f.dispatch();
+    CHECK(tree.applied.snapshots.empty());
+    auto &removed = remove_ancestor ? tree.outer : tree.inner;
+    wl_subsurface_destroy(std::exchange(removed, nullptr));
+    f.dispatch();
+    tree.reach(1);
+    CHECK((tree.applied.snapshots == std::vector<std::pair<int, int>>{{2, 1}}));
+}
+
 void parent_snapshots(Fixture &f) {
     auto *parent = wl_compositor_create_surface(f.compositor);
     auto *child = wl_compositor_create_surface(f.compositor);
@@ -370,7 +658,25 @@ void desync_after_capture(Fixture &f, bool after_parent_apply) {
 int main(int argc, char **argv) {
     Fixture f;
     if (argc == 2 && std::strcmp(argv[1], "--qualify-commit-timing") == 0) {
-        return timed_subsurface(f, false, true, true) ? EXIT_SUCCESS : EXIT_FAILURE;
+        CHECK(timed_subsurface(f, false, true, true));
+        CHECK(timed_subsurface(f, true, true, true));
+        captured_mode_change(f, true);
+        captured_mode_change(f, false);
+        unclaimed_mode_change(f);
+        sync_after_parent_request(f);
+        recreate_captured_role(f);
+        retire_timed_role(f, false);
+        retire_timed_role(f, true);
+        cached_root_predecessor(f);
+        separately_fenced_successor(f);
+        unpaced_tree(f);
+        past_timestamp(f);
+        for (bool late : {false, true}) {
+            for (bool fence : {false, true}) {
+                CHECK(timed_root_snapshot(f, late, fence));
+            }
+        }
+        return EXIT_SUCCESS;
     }
     CHECK(argc == 1);
     for (bool set : {false, true}) {

@@ -275,6 +275,8 @@ pacing_test = executable('seaside-surface-pacing', ['tests/integration/surface_p
   include_directories: include_directories('src'), dependencies: [wlroots, wayland_client, wayland_server, pixman],
   link_with: core, install: false)
 test('surface-pacing', pacing_test, suite: 'integration', timeout: 10)
+test('commit-timing-generations', pacing_test, args: ['--qualify-commit-timing'],
+  suite: 'integration', timeout: 10)
 
 capture_test = executable(
   'seaside-output-capture-test',
