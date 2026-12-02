@@ -6,6 +6,7 @@
 #include <fstream>
 #include <semaphore>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <wayland-server-core.h>
 
@@ -92,10 +93,23 @@ TEST(WorkspaceRuntime, DestroyYieldsAndShutdownDrainsOnlyTheReservedDirectories)
     ASSERT_TRUE(std::ofstream(sibling / "keep"));
     fs::create_directory_symlink(sibling, queued / "app" / "link");
 
+    // Reach the per-display reservation limit with live clients. Closing just
+    // their remote fds does not destroy their wl_clients until dispatch.
+    for (int i = 3; i < 64; ++i) {
+        auto extra = connect();
+        ASSERT_TRUE(extra);
+        ASSERT_EQ(close(extra->child_fd), 0);
+    }
+    auto full = connect();
+    ASSERT_FALSE(full);
+    EXPECT_EQ(full.error(), EBUSY);
     wl_client_destroy(first->client);
     ASSERT_TRUE(gate.entered.try_acquire_for(2s));
     EXPECT_TRUE(gate.on_worker);
     wl_display_destroy_clients(display.get());
+    full = connect();
+    ASSERT_FALSE(full);
+    EXPECT_EQ(full.error(), EBUSY);
     const auto moved = base.path() / "moved";
     fs::rename(old_name, moved);
     ASSERT_TRUE(fs::create_directory(old_name));
@@ -119,6 +133,29 @@ TEST(WorkspaceRuntime, FailedConnectionReturnsItsPrivateDirectoryForCleanup) {
     auto connection = seaside::connect_workspace_client(display.get(), 2, base.path().string());
     ASSERT_FALSE(connection);
     EXPECT_EQ(connection.error(), EMFILE);
+    display.reset();
+    EXPECT_TRUE(fs::is_empty(base.path()));
+}
+
+TEST(WorkspaceRuntime, RestrictiveUmaskRollsBackTheNewDirectoryAndItsReservation) {
+    seaside::test::Directory base;
+    Display display(wl_display_create(), destroy_display);
+    ASSERT_TRUE(display);
+    {
+        struct RestoreUmask {
+            mode_t previous = umask(0777);
+            ~RestoreUmask() { umask(previous); }
+        } mask;
+        for (int i = 0; i < 65; ++i) {
+            auto denied = seaside::connect_workspace_client(display.get(), 2, base.path().string());
+            ASSERT_FALSE(denied);
+            ASSERT_EQ(denied.error(), EACCES);
+        }
+    }
+    EXPECT_TRUE(fs::is_empty(base.path()));
+    auto live = seaside::connect_workspace_client(display.get(), 2, base.path().string());
+    ASSERT_TRUE(live);
+    const seaside::StorageFd child(live->child_fd);
     display.reset();
     EXPECT_TRUE(fs::is_empty(base.path()));
 }

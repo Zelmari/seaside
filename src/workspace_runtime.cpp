@@ -12,6 +12,7 @@
 #include <linux/openat2.h>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <thread>
@@ -43,6 +44,8 @@ Directory open_directory(int parent, const char *name) noexcept {
 }
 
 bool still_named(int parent, const char *name, const struct stat &owned) noexcept {
+    // Linux has no unlink-by-inode operation. A concurrent rename can race the
+    // final empty-directory unlink, but traversal stays on pinned descriptors.
     struct stat current{};
     return fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
            current.st_dev == owned.st_dev && current.st_ino == owned.st_ino;
@@ -64,7 +67,7 @@ struct RuntimeDirectory {
     StorageFd parent;
     Directory root;
 
-    bool remove() {
+    bool remove() noexcept try {
         if (!still_named(parent.get(), path.c_str() + leaf, root.get())) {
             return false;
         }
@@ -110,6 +113,8 @@ struct RuntimeDirectory {
             stack.pop_back();
         }
         return true;
+    } catch (...) {
+        return false;
     }
 };
 
@@ -126,10 +131,18 @@ class RuntimeCleanup {
         return *cleanup;
     }
 
-    bool accepting() {
+    bool reserve() {
         std::lock_guard lock(mutex_);
-        // Existing live connections have already reserved their own nodes.
-        return pending_.size() < 64;
+        if (outstanding_ >= 64) {
+            return false;
+        }
+        ++outstanding_;
+        return true;
+    }
+
+    void release() noexcept {
+        std::lock_guard lock(mutex_);
+        --outstanding_;
     }
 
     void retire(std::list<RuntimeDirectory> &directory) noexcept {
@@ -163,23 +176,43 @@ class RuntimeCleanup {
                 }
                 next.splice(next.end(), pending_, pending_.begin());
             }
-            try {
-                if (next.front().remove()) {
-                    continue;
-                }
-            } catch (...) {
+            if (!next.front().remove()) {
+                std::fprintf(stderr, "seaside: could not remove private runtime %s\n",
+                             next.front().path.c_str());
             }
-            std::fprintf(stderr, "seaside: could not remove private runtime %s\n",
-                         next.front().path.c_str());
+            next.clear();
+            release();
         }
     }
 
     std::mutex mutex_;
     std::condition_variable_any ready_;
     std::list<RuntimeDirectory> pending_;
+    std::size_t outstanding_ = 0; // creation, live connections, queued and running cleanup
     // Display teardown follows wl_display_destroy_clients. jthread's stop
     // wakes the waiter, and run drains all accepted directories before join.
     std::jthread worker_{[this](std::stop_token stop) { run(stop); }};
+};
+
+struct CreationRollback {
+    RuntimeCleanup &cleanup;
+    RuntimeDirectory &directory;
+    std::optional<struct stat> identity;
+    bool committed = false;
+
+    ~CreationRollback() {
+        if (!committed) {
+            // No client has received this path. A single rmdir is sufficient,
+            // including when the umask prevents opening the new directory.
+            const char *name = directory.path.c_str() + directory.leaf;
+            if (identity && still_named(directory.parent.get(), name, *identity) &&
+                unlinkat(directory.parent.get(), name, AT_REMOVEDIR) < 0 && errno != ENOENT) {
+                std::fprintf(stderr, "seaside: could not roll back private runtime %s\n",
+                             directory.path.c_str());
+            }
+            cleanup.release();
+        }
+    }
 };
 } // namespace
 
@@ -191,9 +224,6 @@ struct WorkspaceRuntime::Entry {
 std::expected<WorkspaceRuntime, int> WorkspaceRuntime::create(wl_display *display,
                                                               std::string parent) {
     auto &cleanup = RuntimeCleanup::for_display(display);
-    if (!cleanup.accepting()) {
-        return std::unexpected(EBUSY);
-    }
     auto entry = std::make_unique<Entry>(cleanup, std::list<RuntimeDirectory>{});
     auto &directory = entry->directory.emplace_back(parent);
     const int parent_fd = directory.parent.get();
@@ -207,39 +237,48 @@ std::expected<WorkspaceRuntime, int> WorkspaceRuntime::create(wl_display *displa
     // Create relative to the pinned parent and expose the normal runtime
     // pathname to the child. Only the generated suffix is copied afterwards.
     auto pattern = "/proc/self/fd/" + std::to_string(parent_fd) + "/launch-XXXXXX";
+    if (!cleanup.reserve()) {
+        return std::unexpected(EBUSY);
+    }
+    CreationRollback rollback{cleanup, directory, std::nullopt};
     if (!mkdtemp(pattern.data())) {
         return std::unexpected(errno);
     }
     std::copy_n(pattern.end() - 6, 6, directory.path.end() - 6);
     const char *name = directory.path.c_str() + directory.leaf;
     struct stat created{};
-    if (fstatat(parent_fd, name, &created, AT_SYMLINK_NOFOLLOW) < 0) {
-        return std::unexpected(errno);
+    int result;
+    do {
+        result = fstatat(parent_fd, name, &created, AT_SYMLINK_NOFOLLOW);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        const int error = errno;
+        if (error != ENOENT) {
+            std::fprintf(stderr, "seaside: could not identify private runtime %s\n",
+                         directory.path.c_str());
+        }
+        return std::unexpected(error);
     }
-    if (!S_ISDIR(created.st_mode) || created.st_uid != getuid() ||
-        (created.st_mode & 0777) != 0700) {
+    if (!S_ISDIR(created.st_mode) || created.st_uid != getuid()) {
         return std::unexpected(ESTALE);
+    }
+    rollback.identity = created;
+    if ((created.st_mode & 0777) != 0700) {
+        return std::unexpected(EACCES);
     }
     directory.root = open_directory(parent_fd, name);
     if (!directory.root) {
-        // No client has received the path. Only remove the still-empty entry.
-        const int error = errno;
-        if (still_named(parent_fd, name, created)) {
-            unlinkat(parent_fd, name, AT_REMOVEDIR);
-        }
-        return std::unexpected(error);
+        return std::unexpected(errno);
     }
     struct stat pinned{};
     const int root_fd = dirfd(directory.root.get());
     if (root_fd < 0 || fstat(root_fd, &pinned) < 0 || pinned.st_dev != created.st_dev ||
-        pinned.st_ino != created.st_ino) {
+        pinned.st_ino != created.st_ino || !still_named(AT_FDCWD, directory.path.c_str(), pinned)) {
         return std::unexpected(ESTALE);
     }
     WorkspaceRuntime runtime;
+    rollback.committed = true;
     runtime.entry_.reset(entry.release());
-    if (!still_named(AT_FDCWD, directory.path.c_str(), pinned)) {
-        return std::unexpected(ESTALE);
-    }
     return runtime;
 }
 
