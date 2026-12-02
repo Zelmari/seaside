@@ -67,6 +67,7 @@ class IdlePower {
     bool active_ = false;
     bool check_queued_ = false;
     bool sleeping_ = false;
+    bool activity_needs_scan_ = false;
     bool inhibited_ = false;
 };
 
