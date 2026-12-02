@@ -53,6 +53,8 @@ extern "C" wl_event_source *__real_wl_event_loop_add_timer(wl_event_loop *loop,
                                                            wl_event_loop_timer_func_t callback,
                                                            void *data);
 extern "C" int __real_wl_event_source_timer_update(wl_event_source *source, int delay);
+struct wlr_scene_node;
+extern "C" void __real_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node, const wlr_box *box);
 
 namespace {
 
@@ -70,6 +72,15 @@ constexpr unsigned all_tiled_edges = 0xf;
 constexpr std::uint32_t red = 0xa03030;
 constexpr std::uint32_t green = 0x30a030;
 constexpr std::uint32_t blue = 0x3030a0;
+
+struct ClipTrace {
+    ClipTrace() { active = this; }
+    ~ClipTrace() { active = nullptr; }
+    ClipTrace(const ClipTrace &) = delete;
+    ClipTrace &operator=(const ClipTrace &) = delete;
+    inline static ClipTrace *active = nullptr;
+    std::vector<wlr_scene_node *> nodes;
+};
 
 #define REQUIRE(condition)                                                                         \
     do {                                                                                           \
@@ -667,16 +678,21 @@ class Connection {
         return attach(client, layer.surface, nullptr, 0, layer.width, layer.height, rgb);
     }
 
-    bool open_popup(Client &client, Popup &popup, Layer *layer = nullptr, std::uint32_t grab = 0,
-                    int anchor_x = 0, Popup *parent = nullptr) {
-        popup.surface = wl_compositor_create_surface(client.compositor);
-        popup.xdg = xdg_wm_base_get_xdg_surface(client.shell, popup.surface);
-        xdg_surface_add_listener(popup.xdg, &popup_surface_listener, &popup);
+    static xdg_positioner *popup_positioner(Client &client, int anchor_x) {
         auto *positioner = xdg_wm_base_create_positioner(client.shell);
         xdg_positioner_set_size(positioner, 12, 8);
         xdg_positioner_set_anchor_rect(positioner, anchor_x, 0, 10, 10);
         xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT);
         xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        return positioner;
+    }
+
+    bool open_popup(Client &client, Popup &popup, Layer *layer = nullptr, std::uint32_t grab = 0,
+                    int anchor_x = 0, Popup *parent = nullptr) {
+        popup.surface = wl_compositor_create_surface(client.compositor);
+        popup.xdg = xdg_wm_base_get_xdg_surface(client.shell, popup.surface);
+        xdg_surface_add_listener(popup.xdg, &popup_surface_listener, &popup);
+        auto *positioner = popup_positioner(client, anchor_x);
         popup.role = xdg_surface_get_popup(popup.xdg,
                                            layer    ? nullptr
                                            : parent ? parent->xdg
@@ -750,6 +766,12 @@ class Connection {
 
     wl_display *server_;
 };
+
+wlr_scene_node *committed_clip(Connection &connection, Client &client, wl_surface *surface) {
+    ClipTrace trace;
+    wl_surface_commit(surface);
+    return connection.roundtrip(client) && trace.nodes.size() == 1 ? trace.nodes.front() : nullptr;
+}
 
 bool hit(seaside::Scene &scene, WindowRect geometry, WindowId id) {
     seaside_scene_target target{};
@@ -1285,20 +1307,32 @@ bool run_edge_preview_family(const Fixture &fixture) {
     REQUIRE(connection.attach(nested, 10, 8, true, blue));
     const auto nested_id = desktop.keyboard_window();
     REQUIRE(nested_id && nested_id != parent_id);
+    auto *parent_tree = committed_clip(connection, parent, parent.surface);
+    auto *dialog_tree = committed_clip(connection, dialog, dialog.surface);
+    auto *nested_tree = committed_clip(connection, nested, nested.surface);
+    REQUIRE(parent_tree && dialog_tree && nested_tree);
 
     const auto parent_box = desktop.windows().view(*parent_id).geometry;
-    const double x = parent_box.x + 2, y = parent_box.y + 2;
+    const int x = parent_box.x + 2, y = parent_box.y + 2;
     REQUIRE(begin_drag(fixture, *parent_id, BTN_LEFT, x, y));
+    const auto start = fixture.scene.snapshot().window_placements;
     desktop.motion(172, y);
     const auto before = fixture.scene.snapshot().window_placements;
-    desktop.motion(200, y);
+    REQUIRE(before - start == 4);
+    {
+        ClipTrace motion;
+        desktop.motion(200, y);
+        REQUIRE((motion.nodes == std::vector{parent_tree, dialog_tree, nested_tree}));
+    }
     REQUIRE(fixture.scene.snapshot().window_placements - before == 3);
     const auto child_box = desktop.windows().view(*nested_id).geometry;
     REQUIRE(child_box.x > 200 && hit(fixture.scene, child_box, *nested_id));
-    REQUIRE(wait_pixel(connection, nested, right.get(), child_box.x - 160 + 2, child_box.y + 2,
-                       blue));
+    REQUIRE(
+        wait_pixel(connection, nested, right.get(), child_box.x - 160 + 2, child_box.y + 2, blue));
     REQUIRE(wait_pixel(connection, neighbor, right.get(), 15, y, green));
+    const auto before_cancel = fixture.scene.snapshot().window_placements;
     desktop.cancel_drag();
+    REQUIRE(fixture.scene.snapshot().window_placements - before_cancel == 4);
     REQUIRE(desktop.windows().view(*parent_id).geometry == parent_box);
     REQUIRE(wait_pixel(connection, neighbor, right.get(), child_box.x - 160 + 2, child_box.y + 2,
                        green));
@@ -2092,6 +2126,37 @@ template <bool outside_click> bool run_popup_shutdown(const Fixture &fixture) {
     return true;
 }
 
+bool check_popup_branch_clips(const Fixture &fixture, Connection &connection, Client &client,
+                              Layer *layer, int owner_x, int owner_y, WindowId id) {
+    Popup parent, submenu, sibling;
+    REQUIRE(connection.open_popup(client, parent, layer, 0, 136));
+    REQUIRE(connection.open_popup(client, submenu, nullptr, 0, 0, &parent));
+    REQUIRE(connection.open_popup(client, sibling, layer, 0, 20));
+    // Identify the exact surface tree clipped on each commit. In particular, an unchanged
+    // parent position must not reclip its submenu, even though both are live.
+    auto *leaf = committed_clip(connection, client, submenu.surface);
+    auto *root = committed_clip(connection, client, parent.surface);
+    auto *peer = committed_clip(connection, client, sibling.surface);
+    REQUIRE(leaf && root && peer && leaf != root && leaf != peer && root != peer);
+
+    const auto serial = parent.serial;
+    auto *positioner = Connection::popup_positioner(client, 110);
+    xdg_popup_reposition(parent.role, positioner, 1);
+    xdg_positioner_destroy(positioner);
+    REQUIRE(connection.wait(client, [&] { return parent.serial != serial; }));
+    xdg_surface_ack_configure(parent.xdg, parent.serial);
+    ClipTrace moved;
+    wl_surface_commit(parent.surface);
+    REQUIRE(connection.roundtrip(client));
+    REQUIRE((moved.nodes == std::vector{root, leaf}));
+    // The submenu's right side was outside the output. Moving its parent brings those
+    // pixels into the viewport without another submenu buffer or configure.
+    seaside_scene_target target{};
+    REQUIRE(fixture.scene.window_at(owner_x + 137, owner_y + 22, target) && target.id == id &&
+            target.sx == 7 && target.sy == 2);
+    return true;
+}
+
 bool run_tile_popup(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto output = fixture.output();
@@ -2107,6 +2172,7 @@ bool run_tile_popup(const Fixture &fixture) {
     seat.click(50, 10);
     REQUIRE(connection.wait(
         left, [&] { return left.keyboard_surface == left.surface && left.button_serial; }));
+    REQUIRE(check_popup_branch_clips(fixture, connection, left, nullptr, 0, 0, a));
     Popup menu;
     REQUIRE(connection.open_popup(left, menu, nullptr, left.button_serial, 66));
     seaside_scene_target target{};
@@ -2552,6 +2618,7 @@ bool run_layer_shell(const Fixture &fixture) {
     seat.click(4, 5);
     REQUIRE(connection.roundtrip(client) && client.pointer_surface == panel.surface &&
             client.keyboard_surface == client.surface && client.button_serial);
+    REQUIRE(check_popup_branch_clips(fixture, connection, client, &panel, 3, 4, 0));
     {
         Popup menu;
         REQUIRE(connection.open_popup(client, menu, &panel));
@@ -2937,14 +3004,21 @@ bool run_ordinary_focus_placement(const Fixture &fixture) {
     seat.y = child_box.y + 3;
     seat.input->refresh_pointer();
     REQUIRE(connection.wait(third, [&] { return third.pointer_surface == third.surface; }));
+    auto *b_tree = committed_clip(connection, second, second.surface);
+    auto *c_tree = committed_clip(connection, third, third.surface);
+    REQUIRE(b_tree && c_tree && b_tree != c_tree);
     auto placed = scene.snapshot().window_placements;
-    REQUIRE(desktop.dispatch(action(ActionKind::cycle_focus_mru)).value_or(false));
+    {
+        ClipTrace focus;
+        REQUIRE(desktop.dispatch(action(ActionKind::cycle_focus_mru)).value_or(false));
+        REQUIRE((focus.nodes == std::vector{b_tree, c_tree}));
+    }
     REQUIRE(scene.snapshot().window_placements - placed == 2 && desktop.keyboard_window() == b);
     REQUIRE(connection.wait(second, [&] {
         return second.pointer_surface == second.surface &&
                second.keyboard_surface == second.surface;
     }));
-    REQUIRE(wait_pixel(connection, second, output.get(), seat.x, seat.y, green));
+    REQUIRE(wait_pixel(connection, second, output.get(), child_box.x + 3, child_box.y + 3, green));
 
     const auto parent_box = desktop.windows().view(*a).geometry;
     placed = scene.snapshot().window_placements;
@@ -4212,6 +4286,14 @@ bool run_binding_reload(const Fixture &fixture) {
 }
 
 } // namespace
+
+extern "C" void __wrap_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node,
+                                                          const wlr_box *box) {
+    if (ClipTrace::active) {
+        ClipTrace::active->nodes.push_back(node);
+    }
+    __real_wlr_scene_subsurface_tree_set_clip(node, box);
+}
 
 extern "C" wl_event_source *__wrap_wl_event_loop_add_timer(wl_event_loop *loop,
                                                            wl_event_loop_timer_func_t callback,

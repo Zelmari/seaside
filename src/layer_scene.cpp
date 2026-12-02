@@ -1,5 +1,6 @@
 #include "layer_scene.hpp"
 #include "popup_grab.hpp"
+#include "popup_scene.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_layer_shell_compat.hpp"
 #include "wlr_scene_compat.hpp"
@@ -47,7 +48,7 @@ struct layer_surface {
     struct wlr_layer_surface_v1 *role;
     struct wlr_scene_tree *tree, *surface_tree;
     struct wl_listener commit, unmap, destroy, new_popup;
-    struct wl_list link;
+    struct wl_list link, popups;
     uint32_t width, height;
     bool configured, visible, mapped;
 };
@@ -59,7 +60,7 @@ struct layer_popup {
     struct seaside_popup_focus focus;
     struct wlr_scene_tree *tree, *surface_tree;
     struct wl_listener commit, reposition, destroy, tree_destroy;
-    struct wl_list link;
+    struct wl_list link, owner_link;
 };
 static_assert(std::is_standard_layout_v<layer_popup>);
 
@@ -101,10 +102,8 @@ static void hide_surface(struct layer_surface *surface) {
     if (layers->hidden) {
         layers->hidden(layers->data, surface->role->surface);
         struct layer_popup *popup;
-        wl_list_for_each(popup, &layers->popups, link) {
-            if (popup->layer == surface) {
-                layers->hidden(layers->data, popup->role->base->surface);
-            }
+        wl_list_for_each(popup, &surface->popups, owner_link) {
+            layers->hidden(layers->data, popup->role->base->surface);
         }
     }
     dismiss_popups(surface);
@@ -218,10 +217,8 @@ static void configure_surface(struct layer_surface *surface, struct seaside_scen
     wlr_scene_node_set_position(&surface->tree->node, box.x, box.y);
     clip_tree(surface->surface_tree, full);
     struct layer_popup *popup;
-    wl_list_for_each(popup, &surface->owner->popups, link) {
-        if (popup->layer == surface) {
-            clip_tree(popup->surface_tree, full);
-        }
+    wl_list_for_each(popup, &surface->popups, owner_link) {
+        clip_tree(popup->surface_tree, full);
     }
 
     if (!surface->configured || surface->width != (uint32_t)box.width ||
@@ -377,6 +374,7 @@ static void new_surface(struct wl_listener *listener, void *data) noexcept {
     surface->role = role;
     surface->owner = layers;
     surface->output = output;
+    wl_list_init(&surface->popups);
     wlr_scene_node_set_enabled(&surface->tree->node, false);
     surface->commit.notify = surface_commit;
     surface->unmap.notify = surface_unmap;
@@ -586,17 +584,9 @@ static void popup_commit(struct wl_listener *listener, void *data) noexcept {
         popup_unconstrain(popup);
         wlr_xdg_surface_schedule_configure(popup->role->base);
     }
-    const struct wlr_box position = popup->role->current.geometry;
-    const struct wlr_box geometry = popup->role->base->geometry;
-    wlr_scene_node_set_position(&popup->tree->node, position.x, position.y);
-    wlr_scene_node_set_position(&popup->surface_tree->node, coordinate(-(int64_t)geometry.x),
-                                coordinate(-(int64_t)geometry.y));
-    struct layer_popup *child;
-    wl_list_for_each(child, &popup->layer->owner->popups, link) {
-        if (child->layer == popup->layer) {
-            clip_tree(child->surface_tree, popup->layer->output->bounds);
-        }
-    }
+    seaside::place_committed_popup(popup, popup->role, popup->layer->popups, [](layer_popup *item) {
+        clip_tree(item->surface_tree, item->layer->output->bounds);
+    });
 }
 
 static void popup_reposition(struct wl_listener *listener, void *data) noexcept {
@@ -614,6 +604,7 @@ static void popup_tree_destroy(struct wl_listener *listener, void *data) noexcep
     wl_list_remove(&popup->destroy.link);
     wl_list_remove(&popup->tree_destroy.link);
     wl_list_remove(&popup->link);
+    wl_list_remove(&popup->owner_link);
     free(popup);
 }
 
@@ -659,6 +650,7 @@ bool seaside_layer_scene_add_popup(struct seaside_layer_scene *layers, struct wl
     popup->destroy.notify = popup_destroy;
     popup->tree_destroy.notify = popup_tree_destroy;
     wl_list_insert(&layers->popups, &popup->link);
+    wl_list_insert(&layer->popups, &popup->owner_link);
     wl_signal_add(&role->base->surface->events.commit, &popup->commit);
     wl_signal_add(&role->events.reposition, &popup->reposition);
     wl_signal_add(&role->events.destroy, &popup->destroy);
