@@ -1,13 +1,13 @@
 # Maintainer: Zelmari
 pkgname=seaside
-pkgver=1.2.0
+pkgver=1.3.0
 pkgrel=1
 pkgdesc='TTY-launched Wayland compositor for Arch Linux'
 arch=('x86_64')
 url='https://github.com/Zelmari/seaside'
 license=('MIT' 'MPL-2.0' 'OFL-1.1' 'HPND-sell-variant' 'LGPL-2.1-or-later' 'LicenseRef-XFree86-1.0')
 depends=(
-  'bash' 'cairo' 'foot' 'glib2' 'glibc' 'grim' 'libdrm' 'libgcc' 'libinput'
+  'bash' 'cairo' 'foot' 'glib2' 'glibc' 'grim' 'libdrm' 'libgcc' 'libglvnd' 'libinput'
   'libjpeg-turbo' 'libpipewire' 'libpng' 'libstdc++' 'libwebp' 'libxau' 'libxcb'
   'libxkbcommon' 'mesa' 'pango' 'pipewire' 'pipewire-audio' 'pipewire-pulse'
   'pixman' 'polkit' 'power-profiles-daemon' 'rtkit' 'slurp' 'systemd' 'systemd-libs' 'tomlplusplus>=3.4.0' 'libtomlplusplus.so'
@@ -24,7 +24,7 @@ optdepends=('firefox: default browser' 'wf-recorder: command-line recording of a
 backup=('etc/xdg/xdg-desktop-portal-wlr/Seaside')
 _bridge_commit=b83eab900644e4c7c77982ce3d44cb490f0c5e1d
 _bridge_archive=xwayland-satellite-$_bridge_commit.tar.gz
-_release_tag=v1.2.0
+_release_tag=v1.3.0
 source=("$pkgname-$pkgver::git+$url.git#tag=$_release_tag"
         "$_bridge_archive::https://codeload.github.com/Supreeeme/xwayland-satellite/tar.gz/$_bridge_commit")
 sha256sums=('SKIP'
@@ -48,6 +48,7 @@ build() {
 
 check() {
   cd "$srcdir/$pkgname-$pkgver"
+  CARGO_PROFILE_RELEASE_STRIP=none tools/prepare-xwayland-bridge --check --work-dir "$srcdir/bridge-build"
   # Check the staged payload here. The full harness has its own runtime
   # environment, and the installed TTY trial needs a real seat.
   meson test -C build --no-rebuild --print-errorlogs --suite part10
