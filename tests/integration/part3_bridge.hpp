@@ -21,6 +21,7 @@ struct part3_output_snapshot {
     unsigned damaged_pixels;
     int damage_left, damage_top, damage_right, damage_bottom;
     uint64_t pixel_hash;
+    unsigned changed_pixels;
     unsigned changes_outside_damage;
 };
 

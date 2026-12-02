@@ -921,23 +921,31 @@ static void damage_scene_crop(struct wlr_scene *scene, struct wlr_scene_buffer *
 }
 
 static void damage_native_viewport(struct wlr_scene *scene, struct wlr_surface *surface) {
-    if (!pixman_region32_not_empty(&surface->buffer_damage) ||
-        !seaside_wlr_fractional_viewport(surface->current)) {
+    if (!pixman_region32_not_empty(&surface->buffer_damage)) {
         return;
     }
-    // The native scene setter truncates fractional source extents, even to
-    // zero. Supplement its damage for a steady crop. Changes of geometry
-    // already invalidate the old and new node bounds in wlroots.
+    const auto &viewport = surface->current.viewport;
+    const bool fractional_source = viewport.has_src && seaside_wlr_fractional_box(viewport.src);
+    if (!fractional_source && !viewport.has_dst) {
+        return;
+    }
+    // A destination can stretch even one integral source texel over many
+    // logical pixels. A window clip then selects a fraction of that texel.
+    // Use the scene buffer's effective src_box in damage_scene_crop(), which
+    // skips empty/full-buffer sources. Changes to the box itself already
+    // invalidate both node bounds in wlroots; this covers a steady crop.
     struct Context {
         wlr_scene *scene;
         wlr_surface *surface;
-    } context{scene, surface};
+        bool fractional_source;
+    } context{scene, surface, fractional_source};
     wlr_scene_node_for_each_buffer(
         &scene->tree.node,
         [](wlr_scene_buffer *buffer, int, int, void *data) {
             const auto &ctx = *static_cast<Context *>(data);
             auto *native = wlr_scene_surface_try_from_buffer(buffer);
-            if (native && native->surface == ctx.surface) {
+            if (native && native->surface == ctx.surface &&
+                (ctx.fractional_source || seaside_wlr_fractional_box(buffer->src_box))) {
                 damage_scene_crop(ctx.scene, buffer, ctx.surface);
             }
         },

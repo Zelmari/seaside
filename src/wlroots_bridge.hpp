@@ -7,10 +7,10 @@ struct wl_display;
 struct wlr_allocator;
 struct wlr_backend;
 struct wlr_compositor;
+struct wlr_fbox;
 struct wlr_linux_dmabuf_v1;
 struct wlr_renderer;
 struct wlr_surface;
-struct wlr_surface_state;
 struct wlr_linux_drm_syncobj_surface_v1_state;
 
 // The server ownership test wraps these definitions at link time.
@@ -33,7 +33,7 @@ bool seaside_wlr_surface_waits_for_sync_replacement(struct wlr_surface *surface)
 struct wlr_linux_drm_syncobj_surface_v1_state *
 seaside_wlr_attachment_sync(struct wlr_surface *surface);
 bool seaside_wlr_has_explicit_attachments();
-bool seaside_wlr_fractional_viewport(const struct wlr_surface_state &state);
+bool seaside_wlr_fractional_box(const struct wlr_fbox &box);
 const char *seaside_wlr_renderer_name(struct wlr_renderer *renderer);
 
 #endif

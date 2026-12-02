@@ -108,10 +108,12 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                 memcpy(&pixel, (const unsigned char *)pixels + y * stride + x * sizeof(pixel),
                        sizeof(pixel));
                 pixel &= 0xFFFFFF;
-                if (observer->has_previous_pixels && pixel != observer->previous_pixels[y][x] &&
-                    (event->state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
-                    !pixman_region32_contains_point(&event->state->damage, x, y, nullptr)) {
-                    ++observer->snapshot.changes_outside_damage;
+                if (observer->has_previous_pixels && pixel != observer->previous_pixels[y][x]) {
+                    ++observer->snapshot.changed_pixels;
+                    if ((event->state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
+                        !pixman_region32_contains_point(&event->state->damage, x, y, nullptr)) {
+                        ++observer->snapshot.changes_outside_damage;
+                    }
                 }
                 observer->previous_pixels[y][x] = pixel;
                 hash = (hash ^ pixel) * 1099511628211ull;

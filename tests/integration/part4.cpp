@@ -3066,6 +3066,65 @@ template <bool watch_after_map = false> bool run_fractional_viewport(const Fixtu
     return true;
 }
 
+bool run_native_clipped_viewport(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
+    auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+    wp_viewport_set_destination(viewport, 160, 32);
+    for (const int width : {1, 3}) {
+        // Either stretch the entire one-column buffer, or select its
+        // equivalent integral column in a larger buffer. Only the compositor
+        // clip makes the native scene source fractional: 120 / 160 = 0.75.
+        if (width == 3)
+            wp_viewport_set_source(viewport, wl_fixed_from_int(1), 0, wl_fixed_from_int(1),
+                                   wl_fixed_from_int(32));
+        REQUIRE(connection.attach(client, width, 32, width == 1, green));
+        const auto id = fixture.desktop.windows().focused_window().value();
+        seaside_scene_window_placement placement{};
+        placement.geometry = {0, 10, 160, 32};
+        placement.clip = {0, 10, 120, 32};
+        placement.output = {0, 0, 160, 90};
+        placement.visible = placement.tiled = true;
+        fixture.scene.place_window(id, placement);
+        REQUIRE(wait_pixel(connection, client, output.get(), 119, 22, green));
+        REQUIRE(wait_pixel(connection, client, output.get(), 120, 22, 0));
+        REQUIRE(matches_full_repaint(connection, client, output.get()));
+        const auto before = part3_output_get_snapshot(output.get());
+        REQUIRE(connection.paint_patch(client, client.surface, width, 32, green, {0, 11, width, 3},
+                                       red));
+        REQUIRE(wait_pixel(connection, client, output.get(), 119, 22, red));
+        const auto patch = part3_output_get_snapshot(output.get());
+        const auto pixels = patch.damaged_pixels - before.damaged_pixels;
+        const auto changed = patch.changed_pixels - before.changed_pixels;
+        REQUIRE(changed == 120 * 3);
+        REQUIRE(patch.damaged_frames == before.damaged_frames + 1 &&
+                patch.pixel_hash != before.pixel_hash);
+        REQUIRE(patch.damage_left == 0 && patch.damage_right == 120 && patch.damage_top >= 19 &&
+                patch.damage_top <= 21 && patch.damage_bottom >= 24 && patch.damage_bottom <= 26);
+        REQUIRE(pixels >= 120 * 3 && pixels <= 120 * 7);
+        REQUIRE(wait_pixel(connection, client, output.get(), 0, 22, red));
+        REQUIRE(wait_pixel(connection, client, output.get(), 120, 22, 0));
+        REQUIRE(matches_full_repaint(connection, client, output.get()));
+        std::printf(
+            "native %s viewport clipped to 0.75 texel: %u changed, %u damaged [%d,%d .. %d,%d)\n",
+            width == 1 ? "destination-only" : "integral-source", changed, pixels, patch.damage_left,
+            patch.damage_top, patch.damage_right, patch.damage_bottom);
+    }
+    wp_viewport_destroy(viewport);
+    return true;
+}
+
+bool run_viewport_checks(const seaside::Config &config, bool gpu, SceneSetup setup) {
+    return run_fixture(config, run_fullscreen_aspect, gpu, setup) &&
+           run_fixture(config, run_fitted_damage, gpu, setup) &&
+           run_fixture(config, run_fractional_viewport<>, gpu, setup) &&
+           run_fixture(config, run_native_clipped_viewport, gpu, setup);
+}
+
 enum class SyncCase { applied, cached, live_detach };
 
 bool run_projection_sync(const Fixture &fixture, SyncCase scenario) {
@@ -4694,10 +4753,8 @@ int main(int argc, char **argv) {
         return (std::string_view(argv[3]) == "gles2" || std::string_view(argv[3]) == "vulkan") &&
                        setenv("WLR_RENDER_DRM_DEVICE", argv[2], 1) == 0 &&
                        setenv("WLR_RENDERER", argv[3], 1) == 0 &&
-                       run_fixture(config, run_fullscreen_aspect, true) &&
-                       run_fixture(config, run_fitted_damage, true) &&
-                       run_fixture(config, run_fractional_viewport<>, true) &&
-                       run_fixture(config, run_fractional_viewport<>, true, SceneSetup::tty_order)
+                       run_viewport_checks(config, true, SceneSetup::server_first) &&
+                       run_viewport_checks(config, true, SceneSetup::tty_order)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
@@ -4712,15 +4769,12 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && scenario == "fullscreen-aspect") {
         config.window.tiling = false;
-        return run_fixture(config, run_fullscreen_aspect) &&
-                       run_fixture(config, run_fitted_damage) &&
-                       run_fixture(config, run_fractional_viewport<>)
-                   ? EXIT_SUCCESS
-                   : EXIT_FAILURE;
+        return run_viewport_checks(config, false, SceneSetup::server_first) ? EXIT_SUCCESS
+                                                                            : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "native-viewport") {
         config.window.tiling = false;
-        return run_fixture(config, run_fractional_viewport<>, false, SceneSetup::tty_order) &&
+        return run_viewport_checks(config, false, SceneSetup::tty_order) &&
                        run_fixture(config, run_fractional_viewport<true>, false,
                                    SceneSetup::watch_after_map)
                    ? EXIT_SUCCESS
