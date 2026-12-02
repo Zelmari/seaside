@@ -739,7 +739,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             if (limits_changed) {
                 project_window(event.id);
             } else if (input_ && (current.fullscreen || was_fitting)) {
-                input_->refresh_pointer();
+                input_->refresh_pointer_after_commit(scene_.window_surface(event.id));
             }
             return 0;
         }

@@ -743,7 +743,7 @@ struct pointer_scene : seaside::TtyInputObserver {
     std::unique_ptr<seaside::TtyInput> input;
     struct wlr_surface *surfaces[2];
     double x, y;
-    unsigned move_calls, clicks, consumed_releases, cancelled;
+    unsigned move_calls, clicks, consumed_releases, cancelled, target_queries;
     enum seaside_pointer_motion motion_kind;
     unsigned drag_icons;
     bool locked;
@@ -766,6 +766,7 @@ struct pointer_scene : seaside::TtyInputObserver {
     }
 
     bool pointer_target(seaside::TtyPointerTarget &target) noexcept override {
+        ++target_queries;
         size_t slot;
         if (target.surface) {
             slot = target.surface == surfaces[0] ? 0 : 1;
@@ -1212,6 +1213,15 @@ static void exercise_wayland_pointer(void) {
               scene.consumed_releases == 1 && right.events.pointer_enters == 2,
           "a consumed pointer gesture leaked a button or failed to restore hover");
 
+    struct Projection {
+        wl_listener commit;
+        seaside::TtyInput *input;
+    } projection{{}, scene.input.get()};
+    projection.commit.notify = [](wl_listener *listener, void *surface) {
+        Projection *projection = wl_container_of(listener, projection, commit);
+        projection->input->refresh_pointer_after_commit(static_cast<wlr_surface *>(surface));
+    };
+    wl_signal_add(&scene.surfaces[1]->events.commit, &projection.commit);
     struct wl_region *region = wl_compositor_create_region(right.events.compositor);
     wl_region_add(region, 0, 0, 30, 100);
     struct zwp_confined_pointer_v1 *confine = zwp_pointer_constraints_v1_confine_pointer(
@@ -1221,6 +1231,23 @@ static void exercise_wayland_pointer(void) {
     wl_region_destroy(region);
     round_trip(server, right.display);
     check(right.events.confines == 1, "eligible confinement did not activate");
+    const unsigned before_commit = scene.target_queries;
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    check(scene.target_queries == before_commit + 1,
+          "fullscreen projection and the surface constraint repeated a stable hit-test");
+    wl_list_remove(&projection.commit.link);
+
+    const unsigned before_relative = right.events.relative_motions;
+    const unsigned before_frames = right.events.pointer_frames;
+    for (int i = 0; i < 128; ++i) {
+        relative(&pointer, i % 2 ? -1 : 1, i % 2 ? -2 : 2);
+    }
+    round_trip(server, right.display);
+    check(right.events.relative_motions == before_relative + 128 &&
+              right.events.pointer_frames == before_frames + 128 &&
+              right.events.relative_dx == -1 && right.events.unaccelerated_dx == -2,
+          "coalesced or altered input reports during a confined motion burst");
     relative(&pointer, 80, 80);
     check(scene.x > 125 && scene.x < 130 && scene.motion_kind == SEASIDE_POINTER_CONFINED,
           "relative motion escaped pointer confinement");
