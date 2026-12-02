@@ -64,10 +64,10 @@ static void client_unref(struct legacy_client *client) noexcept {
     }
 }
 
-static void frame_finish(struct legacy_frame *frame) noexcept {
+static void frame_finish(struct legacy_frame *frame, LegacyCopyEvent event) noexcept {
     if (frame->target) {
         LegacyCaptureState *capture = frame->client->capture;
-        capture->observer->legacy_capture_active(frame->output, false);
+        capture->observer->legacy_copy_event(frame->output, event);
         wlr_buffer_unlock(frame->target);
     }
     wl_list_remove(&frame->link);
@@ -78,7 +78,7 @@ static void frame_finish(struct legacy_frame *frame) noexcept {
 
 static void frame_fail(struct legacy_frame *frame) noexcept {
     zwlr_screencopy_frame_v1_send_failed(frame->resource);
-    frame_finish(frame);
+    frame_finish(frame, LegacyCopyEvent::cancelled);
 }
 
 static void request_destroy(struct wl_client *client, struct wl_resource *resource) noexcept {
@@ -89,7 +89,7 @@ static void request_destroy(struct wl_client *client, struct wl_resource *resour
 static void resource_destroy_frame(struct wl_resource *resource) noexcept {
     auto *frame = static_cast<legacy_frame *>(wl_resource_get_user_data(resource));
     if (frame) {
-        frame_finish(frame);
+        frame_finish(frame, LegacyCopyEvent::cancelled);
     }
 }
 
@@ -115,7 +115,7 @@ static void copy_request(struct wl_resource *resource, struct wl_resource *targe
     frame->target = buffer;
     frame->with_damage = with_damage;
     LegacyCaptureState *capture = frame->client->capture;
-    capture->observer->legacy_capture_active(frame->output, true);
+    capture->observer->legacy_copy_event(frame->output, LegacyCopyEvent::requested);
 }
 
 static void request_copy(struct wl_client *client, struct wl_resource *resource,
@@ -395,7 +395,7 @@ void legacy_capture_present(LegacyCaptureState *capture, struct wlr_output *outp
         }
         const uint64_t seconds = when.tv_sec;
         zwlr_screencopy_frame_v1_send_ready(frame->resource, seconds >> 32, seconds, when.tv_nsec);
-        frame_finish(frame);
+        frame_finish(frame, LegacyCopyEvent::ready);
     }
 }
 

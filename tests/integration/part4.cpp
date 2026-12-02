@@ -12,6 +12,7 @@
 #include "test_directory.hpp"
 #include "tty_input.hpp"
 #include "window_screenshot.hpp"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "wlr_layer_shell_client_compat.hpp"
 #include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
@@ -146,6 +147,9 @@ struct Client {
         if (capture_sessions) {
             ext_image_copy_capture_manager_v1_destroy(capture_sessions);
         }
+        if (screencopy) {
+            zwlr_screencopy_manager_v1_destroy(screencopy);
+        }
         if (data_devices) {
             wl_data_device_manager_destroy(data_devices);
         }
@@ -210,6 +214,7 @@ struct Client {
     zwlr_layer_shell_v1 *layers = nullptr;
     ext_output_image_capture_source_manager_v1 *capture_sources = nullptr;
     ext_image_copy_capture_manager_v1 *capture_sessions = nullptr;
+    zwlr_screencopy_manager_v1 *screencopy = nullptr;
     wl_data_device_manager *data_devices = nullptr;
     bool clipboard_control_available = false;
     wl_seat *seat = nullptr;
@@ -459,6 +464,9 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
         client.capture_sources =
             static_cast<ext_output_image_capture_source_manager_v1 *>(wl_registry_bind(
                 registry, name, &ext_output_image_capture_source_manager_v1_interface, 1));
+    } else if (std::strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
+        client.screencopy = static_cast<zwlr_screencopy_manager_v1 *>(
+            wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface, 1));
     } else if (std::strcmp(interface, ext_image_copy_capture_manager_v1_interface.name) == 0) {
         client.capture_sessions = static_cast<ext_image_copy_capture_manager_v1 *>(
             wl_registry_bind(registry, name, &ext_image_copy_capture_manager_v1_interface, 1));
@@ -3222,6 +3230,75 @@ bool map_overlay_on_scanout_retry(const Fixture &fixture, Connection &connection
     return true;
 }
 
+bool check_serial_screencopy(seaside::Scene &scene, Connection &connection, Client &game,
+                             part3_output *output) {
+    REQUIRE(game.screencopy && pump_frames(connection, game));
+    const seaside::StorageFd fd(memfd_create("screencopy-pixel", MFD_CLOEXEC));
+    REQUIRE(fd.get() >= 0 && ftruncate(fd.get(), 4) == 0);
+    auto *pool = wl_shm_create_pool(game.shm, fd.get(), 4);
+    const std::unique_ptr<wl_buffer, decltype(&wl_buffer_destroy)> pixel(
+        wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_XRGB8888), wl_buffer_destroy);
+    wl_shm_pool_destroy(pool);
+    struct Copy {
+        wl_buffer *pixel;
+        bool ready = false, failed = false;
+    };
+    static const zwlr_screencopy_frame_v1_listener listener{
+        .buffer =
+            [](void *data, auto *frame, uint32_t format, uint32_t width, uint32_t height,
+               uint32_t stride) {
+                auto &copy = *static_cast<Copy *>(data);
+                if (format == WL_SHM_FORMAT_XRGB8888 && width == 1 && height == 1 && stride == 4) {
+                    zwlr_screencopy_frame_v1_copy(frame, copy.pixel);
+                } else {
+                    copy.failed = true;
+                }
+            },
+        .flags = [](void *, auto *, uint32_t) {},
+        .ready = [](void *data, auto *, uint32_t, uint32_t,
+                    uint32_t) { static_cast<Copy *>(data)->ready = true; },
+        .failed = [](void *data, auto *) { static_cast<Copy *>(data)->failed = true; },
+        .damage = nullptr,
+        .linux_dmabuf = nullptr,
+        .buffer_done = nullptr,
+    };
+    const auto hints = game.transform_hints.size();
+    auto commits = part3_output_get_pixel(output).frames;
+    for (int i = 0; i < 8; ++i) {
+        Copy copy{pixel.get()};
+        const std::unique_ptr<zwlr_screencopy_frame_v1, decltype(&zwlr_screencopy_frame_v1_destroy)>
+            frame(zwlr_screencopy_manager_v1_capture_output_region(game.screencopy, 0,
+                                                                   game.outputs[0], 0, 0, 1, 1),
+                  zwlr_screencopy_frame_v1_destroy);
+        zwlr_screencopy_frame_v1_add_listener(frame.get(), &listener, &copy);
+        REQUIRE(connection.wait(game, [&] { return copy.ready || copy.failed; }) && copy.ready);
+        // Let several vblanks pass after ready before the next serial request.
+        REQUIRE(pump_frames(connection, game));
+        ++commits;
+        REQUIRE(part3_output_get_pixel(output).frames == commits);
+        if (i == 1) {
+            // A genuine redraw between copies must still compose.
+            scene.schedule_frame(part3_output_handle(output));
+            REQUIRE(pump_frames(connection, game));
+            ++commits;
+            REQUIRE(part3_output_get_pixel(output).frames == commits);
+            REQUIRE(std::string_view(
+                        scene.render_status(part3_output_handle(output)).presentation_mode) ==
+                    "composed");
+        }
+        REQUIRE(game.transform_hints.size() == hints + 1 &&
+                game.transform_hints.back() == WL_OUTPUT_TRANSFORM_NORMAL);
+    }
+    // The manager stays bound. Silence after the final ready is the only
+    // stop signal; the static game submits no more damage.
+    REQUIRE(connection.wait(game,
+                            [&] { return game.transform_hints.back() == WL_OUTPUT_TRANSFORM_90; }));
+    REQUIRE(pump_frames(connection, game));
+    REQUIRE(game.transform_hints.size() == hints + 2 &&
+            part3_output_get_pixel(output).frames == commits + 1);
+    return true;
+}
+
 bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     auto left = fixture.output(), right = fixture.output();
     REQUIRE(left && right);
@@ -3331,6 +3408,8 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_90) && presented(portrait, "scanout"));
     REQUIRE(pump_frames(connection, game));
     REQUIRE(part3_output_get_pixel(left.get()).frames == idle_frames + 1);
+    REQUIRE(check_serial_screencopy(fixture.scene, connection, game, left.get()) &&
+            presented(portrait, "scanout"));
 
     // Same output, same logical size, different buffer orientation.
     REQUIRE(part3_output_set_transform(left.get(), WL_OUTPUT_TRANSFORM_270));
