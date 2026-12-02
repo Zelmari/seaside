@@ -1008,7 +1008,8 @@ static bool check_blur_recovery(CaptureFixture *fixture, seaside::Scene &scene) 
     CHECK(wl_buffer_add_listener(reused.buffer, &listener, &released) == 0);
     auto attach = [](wl_surface *surface, const capture_client &shm) {
         wl_surface_attach(surface, shm.buffer, 0, 0);
-        wl_surface_damage_buffer(surface, 0, 0, shm.width, shm.height);
+        wl_surface_damage_buffer(surface, 0, 0, static_cast<int32_t>(shm.width),
+                                 static_cast<int32_t>(shm.height));
         wl_surface_commit(surface);
     };
     std::fill_n(reused.pixels, 20 * 14, CURSOR_RGB);

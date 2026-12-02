@@ -3,6 +3,7 @@
 #include "wlroots_fixture.hpp"
 
 #include <array>
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <string_view>
 #include <wayland-server-core.h>
@@ -33,14 +34,13 @@ class ServerTest : public testing::Test {
 extern "C" {
 wl_display *__real_wl_display_create();
 void __real_wl_display_destroy(wl_display *);
-wlr_allocator *__real_seaside_wlr_allocator_create(wlr_backend *, wlr_renderer *);
-bool __real_seaside_wlr_renderer_init_display(wlr_renderer *, wl_display *, wlr_backend *,
-                                              wlr_linux_dmabuf_v1 **);
-wlr_compositor *__real_seaside_wlr_compositor_create(wl_display *, wlr_renderer *);
-bool __real_seaside_wlr_backend_start(wlr_backend *);
-void __real_seaside_wlr_backend_destroy(wlr_backend *);
-void __real_seaside_wlr_allocator_destroy(wlr_allocator *);
-void __real_seaside_wlr_renderer_destroy(wlr_renderer *);
+wlr_allocator *__real_wlr_allocator_autocreate(wlr_backend *, wlr_renderer *);
+bool __real_wlr_renderer_init_wl_shm(wlr_renderer *, wl_display *);
+wlr_compositor *__real_wlr_compositor_create(wl_display *, std::uint32_t, wlr_renderer *);
+bool __real_wlr_backend_start(wlr_backend *);
+void __real_wlr_backend_destroy(wlr_backend *);
+void __real_wlr_allocator_destroy(wlr_allocator *);
+void __real_wlr_renderer_destroy(wlr_renderer *);
 
 wl_display *__wrap_wl_display_create() {
     return failure == Failure::display ? nullptr : __real_wl_display_create();
@@ -49,33 +49,33 @@ void __wrap_wl_display_destroy(wl_display *display) {
     record('D');
     __real_wl_display_destroy(display);
 }
-wlr_allocator *__wrap_seaside_wlr_allocator_create(wlr_backend *backend, wlr_renderer *renderer) {
+wlr_allocator *__wrap_wlr_allocator_autocreate(wlr_backend *backend, wlr_renderer *renderer) {
     return failure == Failure::allocator ? nullptr
-                                         : __real_seaside_wlr_allocator_create(backend, renderer);
+                                         : __real_wlr_allocator_autocreate(backend, renderer);
 }
-bool __wrap_seaside_wlr_renderer_init_display(wlr_renderer *renderer, wl_display *display,
-                                              wlr_backend *backend, wlr_linux_dmabuf_v1 **dmabuf) {
-    return failure != Failure::renderer &&
-           __real_seaside_wlr_renderer_init_display(renderer, display, backend, dmabuf);
+bool __wrap_wlr_renderer_init_wl_shm(wlr_renderer *renderer, wl_display *display) {
+    return failure != Failure::renderer && __real_wlr_renderer_init_wl_shm(renderer, display);
 }
-wlr_compositor *__wrap_seaside_wlr_compositor_create(wl_display *display, wlr_renderer *renderer) {
-    return failure == Failure::compositor ? nullptr
-                                          : __real_seaside_wlr_compositor_create(display, renderer);
+wlr_compositor *__wrap_wlr_compositor_create(wl_display *display, std::uint32_t version,
+                                             wlr_renderer *renderer) {
+    return failure == Failure::compositor
+               ? nullptr
+               : __real_wlr_compositor_create(display, version, renderer);
 }
-bool __wrap_seaside_wlr_backend_start(wlr_backend *backend) {
-    return failure != Failure::backend && __real_seaside_wlr_backend_start(backend);
+bool __wrap_wlr_backend_start(wlr_backend *backend) {
+    return failure != Failure::backend && __real_wlr_backend_start(backend);
 }
-void __wrap_seaside_wlr_backend_destroy(wlr_backend *backend) {
+void __wrap_wlr_backend_destroy(wlr_backend *backend) {
     record('B');
-    __real_seaside_wlr_backend_destroy(backend);
+    __real_wlr_backend_destroy(backend);
 }
-void __wrap_seaside_wlr_allocator_destroy(wlr_allocator *allocator) {
+void __wrap_wlr_allocator_destroy(wlr_allocator *allocator) {
     record('A');
-    __real_seaside_wlr_allocator_destroy(allocator);
+    __real_wlr_allocator_destroy(allocator);
 }
-void __wrap_seaside_wlr_renderer_destroy(wlr_renderer *renderer) {
+void __wrap_wlr_renderer_destroy(wlr_renderer *renderer) {
     record('R');
-    __real_seaside_wlr_renderer_destroy(renderer);
+    __real_wlr_renderer_destroy(renderer);
 }
 }
 

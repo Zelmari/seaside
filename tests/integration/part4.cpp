@@ -751,7 +751,8 @@ class Connection {
     }
 
     bool attach_configured(Client &client, std::uint32_t rgb = 0) {
-        return attach(client, client.configured.width, client.configured.height, true, rgb);
+        return attach(client, client.configured.width, client.configured.height,
+                      client.serial != client.acked_serial, rgb);
     }
 
     // Four distinct logical corners let the output observer catch a missing

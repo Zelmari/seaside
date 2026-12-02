@@ -965,10 +965,9 @@ test('headless-lifecycle', headless_fixture, suite: 'integration', timeout: 30)
 
 wrapped_functions = [
   'wl_display_create', 'wl_display_destroy',
-  'seaside_wlr_allocator_create', 'seaside_wlr_renderer_init_display',
-  'seaside_wlr_compositor_create', 'seaside_wlr_backend_start',
-  'seaside_wlr_backend_destroy', 'seaside_wlr_allocator_destroy',
-  'seaside_wlr_renderer_destroy',
+  'wlr_allocator_autocreate', 'wlr_renderer_init_wl_shm',
+  'wlr_compositor_create', 'wlr_backend_start',
+  'wlr_backend_destroy', 'wlr_allocator_destroy', 'wlr_renderer_destroy',
 ]
 wrap_arguments = []
 foreach function : wrapped_functions

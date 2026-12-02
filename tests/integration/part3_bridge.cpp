@@ -118,7 +118,8 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                 if (observer->has_previous_pixels && pixel != observer->previous_pixels[y][x]) {
                     ++observer->snapshot.changed_pixels;
                     if ((event->state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
-                        !pixman_region32_contains_point(&event->state->damage, x, y, nullptr)) {
+                        !pixman_region32_contains_point(&event->state->damage, static_cast<int>(x),
+                                                        static_cast<int>(y), nullptr)) {
                         ++observer->snapshot.changes_outside_damage;
                     }
                 }
