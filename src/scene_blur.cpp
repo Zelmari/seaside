@@ -1,7 +1,10 @@
 #include "scene_blur.hpp"
+#include "scene_blur_gles.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_scene_compat.hpp"
+#include "wlroots_bridge.hpp"
 
+#include <atomic>
 #include <drm_fourcc.h>
 #include <math.h>
 #include <memory>
@@ -15,6 +18,8 @@ extern "C" {
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/drm_format_set.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/transform.h>
 }
@@ -29,13 +34,55 @@ struct blur_image {
 };
 static_assert(std::is_standard_layout_v<blur_image>);
 
+static bool operator==(const wlr_box &a, const wlr_box &b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+static bool operator==(const wlr_fbox &a, const wlr_fbox &b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+static bool operator==(const wlr_render_color &a, const wlr_render_color &b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+// Exact description of a draw into the downsampled target. Versions identify
+// pixel contents independently of reusable node, wl_buffer or texture addresses.
+struct blur_draw {
+    uint64_t version;
+    wlr_box dest;
+    wlr_fbox source;
+    wlr_render_color color;
+    float opacity;
+    wl_output_transform transform;
+    wlr_scale_filter_mode filter;
+    wlr_color_transfer_function transfer;
+    wlr_color_named_primaries primaries;
+    wlr_color_encoding encoding;
+    wlr_color_range range;
+
+    bool operator==(const blur_draw &) const = default;
+};
+
+struct blur_item {
+    blur_draw draw;
+    wlr_scene_buffer *buffer;
+    wlr_texture *texture;
+    std::unique_ptr<wlr_texture, decltype(&wlr_texture_destroy)> owned_texture{nullptr,
+                                                                               wlr_texture_destroy};
+};
+
 struct blur_patch {
     struct wl_list link;
     struct wlr_output *output;
+    struct wlr_renderer *renderer;
+    struct wl_listener renderer_destroy;
     struct wlr_scene_tree *tree;
     struct blur_image *image;
     pixman_region32_t region;
     struct wlr_box sample;
+    int radius, passes;
+    std::vector<blur_item> items;
 };
 static_assert(std::is_standard_layout_v<blur_patch>);
 
@@ -44,23 +91,80 @@ struct seaside_scene_blur {
 };
 static_assert(std::is_standard_layout_v<seaside_scene_blur>);
 
-struct blur_item {
-    struct wlr_render_texture_options texture;
-    struct wlr_render_rect_options rect;
-    std::unique_ptr<wlr_texture, decltype(&wlr_texture_destroy)> owned_texture{nullptr,
-                                                                               wlr_texture_destroy};
-    float opacity;
-    enum wlr_color_named_primaries primaries;
-};
-
 struct blur_pass {
-    struct wlr_renderer *renderer;
+    const struct wlr_renderer *renderer;
     const struct wlr_scene_node *stop;
     const struct wlr_box *sample;
     double scale_x, scale_y;
     std::vector<blur_item> items;
+    bool unchanged;
+    size_t count = 0;
     bool failed = false;
+    wlr_surface *blocked_source = nullptr;
 };
+
+struct content_stamp {
+    wlr_addon addon;
+    wl_listener commit;
+    uint64_t version;
+};
+
+static uint64_t next_version() {
+    static std::atomic_uint64_t version{0};
+    return version.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+static void destroy_stamp(wlr_addon *addon) noexcept {
+    content_stamp *stamp = wl_container_of(addon, stamp, addon);
+    wl_list_remove(&stamp->commit.link);
+    wlr_addon_finish(addon);
+    delete stamp;
+}
+
+static const wlr_addon_interface stamp_impl = {"seaside-blur-content", destroy_stamp};
+
+static content_stamp *content_stamp_for(wlr_addon_set *set, bool create) {
+    wlr_addon *addon = wlr_addon_find(set, &stamp_impl, &stamp_impl);
+    content_stamp *stamp = nullptr;
+    if (addon) {
+        return wl_container_of(addon, stamp, addon);
+    }
+    if (create && (stamp = new (std::nothrow) content_stamp{})) {
+        wl_list_init(&stamp->commit.link);
+        wlr_addon_init(&stamp->addon, set, &stamp_impl, &stamp_impl);
+    }
+    return stamp;
+}
+
+void seaside_scene_blur_mark_image(wlr_scene_buffer *node, bool immutable) {
+    if (content_stamp *stamp = content_stamp_for(&node->node.addons, immutable)) {
+        stamp->version = immutable ? next_version() : 0;
+    }
+}
+
+static void sampled_surface_commit(wl_listener *listener, void *data) noexcept {
+    content_stamp *stamp = wl_container_of(listener, stamp, commit);
+    const auto *surface = static_cast<wlr_surface *>(data);
+    if ((surface->current.committed & WLR_SURFACE_STATE_BUFFER) ||
+        pixman_region32_not_empty(&surface->buffer_damage)) {
+        stamp->version = next_version();
+    }
+}
+
+static uint64_t content_version(wlr_scene_buffer *node, wlr_scene_surface *scene_surface) {
+    if (scene_surface) {
+        wlr_surface *surface = scene_surface->surface;
+        content_stamp *stamp = content_stamp_for(&surface->addons, true);
+        if (stamp && !stamp->commit.notify) {
+            stamp->version = next_version();
+            stamp->commit.notify = sampled_surface_commit;
+            wl_signal_add(&surface->events.commit, &stamp->commit);
+        }
+        return stamp ? stamp->version : 0;
+    }
+    const content_stamp *stamp = content_stamp_for(&node->node.addons, false);
+    return stamp ? stamp->version : 0;
+}
 
 static void destroy_image(struct wlr_buffer *buffer) noexcept {
     struct blur_image *image = wl_container_of(buffer, image, buffer);
@@ -108,10 +212,18 @@ static struct blur_image *new_image(int width, int height) {
 
 static void destroy_patch(struct blur_patch *patch) {
     wl_list_remove(&patch->link);
+    wl_list_remove(&patch->renderer_destroy.link);
     wlr_scene_node_destroy(&patch->tree->node);
     wlr_buffer_unlock(&patch->image->buffer);
     pixman_region32_fini(&patch->region);
-    free(patch);
+    delete patch;
+}
+
+static void patch_renderer_destroy(wl_listener *listener, void *) noexcept {
+    blur_patch *patch = wl_container_of(listener, patch, renderer_destroy);
+    patch->renderer = nullptr;
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
 }
 
 void seaside_scene_blur_remove_output(struct seaside_scene_blur *blur, struct wlr_output *output) {
@@ -231,33 +343,44 @@ static struct wlr_box pass_destination(const struct blur_pass *pass, const struc
                    (int)lround((top + box->height) * pass->scale_y) - y};
 }
 
+static void record_draw(blur_pass *pass, const blur_draw &draw, wlr_scene_buffer *buffer) {
+    const size_t i = pass->count++;
+    if (i == pass->items.size()) {
+        try {
+            pass->items.emplace_back();
+        } catch (const std::bad_alloc &) {
+            pass->failed = true;
+            return;
+        }
+        pass->unchanged = false;
+    }
+    auto &item = pass->items[i];
+    pass->unchanged = pass->unchanged && (!buffer || draw.version != 0) && item.draw == draw;
+    item.draw = draw;
+    item.buffer = buffer;
+}
+
 static void collect_rect(struct blur_pass *pass, struct wlr_scene_rect *rect, int x, int y) {
     const struct wlr_box box = {x, y, rect->width, rect->height};
     struct wlr_box visible;
     if (rect->color[3] > 0 && wlr_box_intersection(&visible, pass->sample, &box)) {
         const struct wlr_box dest = pass_destination(pass, &visible);
         if (!wlr_box_empty(&dest)) {
-            blur_item item{};
-            item.rect.box = dest;
-            item.rect.color = {rect->color[0], rect->color[1], rect->color[2], rect->color[3]};
-            try {
-                pass->items.push_back(std::move(item));
-            } catch (const std::bad_alloc &) {
-                pass->failed = true;
-            }
+            blur_draw draw{};
+            draw.dest = dest;
+            draw.color = {rect->color[0], rect->color[1], rect->color[2], rect->color[3]};
+            record_draw(pass, draw, nullptr);
         }
     }
 }
 
 static void crop_source(struct wlr_fbox *src, const struct wlr_scene_buffer *buffer,
-                        const struct wlr_texture *texture, const struct wlr_box *box,
-                        const struct wlr_box *visible) {
+                        const struct wlr_box *box, const struct wlr_box *visible) {
+    int width = buffer->WLR_PRIVATE.buffer_width, height = buffer->WLR_PRIVATE.buffer_height;
     *src = buffer->src_box;
     if (wlr_fbox_empty(src)) {
-        *src = wlr_fbox{0, 0, static_cast<double>(texture->width),
-                        static_cast<double>(texture->height)};
+        *src = wlr_fbox{0, 0, static_cast<double>(width), static_cast<double>(height)};
     }
-    int width = (int)texture->width, height = (int)texture->height;
     wlr_fbox_transform(src, src, buffer->transform, width, height);
     src->x += ((double)visible->x - box->x) * src->width / box->width;
     src->y += ((double)visible->y - box->y) * src->height / box->height;
@@ -280,43 +403,48 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
     if (wlr_box_empty(&dest)) {
         return;
     }
-    if (buffer->WLR_PRIVATE.wait_timeline) {
+    auto *surface = wlr_scene_surface_try_from_buffer(buffer);
+    const auto *sync =
+        surface ? wlr_linux_drm_syncobj_v1_get_surface_state(surface->surface) : nullptr;
+    if (buffer->WLR_PRIVATE.wait_timeline || (sync && sync->acquire_timeline) ||
+        (surface && seaside_wlr_surface_waits_for_sync_replacement(surface->surface))) {
         // The regular scene pass owns these buffers' release fences.
         // A failed readback could leave a second GPU read in flight.
+        pass->blocked_source = surface ? surface->surface : nullptr;
         pass->failed = true;
         return;
     }
-    struct wlr_texture *texture = buffer->WLR_PRIVATE.texture, *owned_texture = nullptr;
-    if (!texture) {
+    if (buffer->WLR_PRIVATE.texture && buffer->WLR_PRIVATE.texture->renderer != pass->renderer) {
+        pass->failed = true;
+        return;
+    }
+    blur_draw draw{};
+    draw.version = content_version(buffer, surface);
+    draw.dest = dest;
+    crop_source(&draw.source, buffer, &box, &visible);
+    draw.transform = wlr_output_transform_invert(buffer->transform);
+    draw.filter = buffer->filter_mode;
+    draw.transfer = buffer->transfer_function;
+    draw.encoding = buffer->color_encoding;
+    draw.range = buffer->color_range;
+    draw.opacity = buffer->opacity;
+    draw.primaries = buffer->primaries;
+    record_draw(pass, draw, buffer);
+}
+
+static bool import_texture(blur_item &item, wlr_renderer *renderer) {
+    auto *buffer = item.buffer;
+    item.texture = buffer->WLR_PRIVATE.texture;
+    if (!item.texture) {
         struct wlr_client_buffer *client = wlr_client_buffer_get(buffer->buffer);
-        texture = client
-                      ? client->texture
-                      : (owned_texture = wlr_texture_from_buffer(pass->renderer, buffer->buffer));
+        if (client) {
+            item.texture = client->texture;
+        } else {
+            item.owned_texture.reset(wlr_texture_from_buffer(renderer, buffer->buffer));
+            item.texture = item.owned_texture.get();
+        }
     }
-    if (!texture || texture->renderer != pass->renderer) {
-        wlr_texture_destroy(owned_texture);
-        pass->failed = true;
-        return;
-    }
-    struct wlr_fbox cropped;
-    crop_source(&cropped, buffer, texture, &box, &visible);
-    blur_item item{};
-    item.texture.texture = texture;
-    item.texture.src_box = cropped;
-    item.texture.dst_box = dest;
-    item.texture.transform = wlr_output_transform_invert(buffer->transform);
-    item.texture.filter_mode = buffer->filter_mode;
-    item.texture.transfer_function = buffer->transfer_function;
-    item.texture.color_encoding = buffer->color_encoding;
-    item.texture.color_range = buffer->color_range;
-    item.owned_texture.reset(owned_texture);
-    item.opacity = buffer->opacity;
-    item.primaries = buffer->primaries;
-    try {
-        pass->items.push_back(std::move(item));
-    } catch (const std::bad_alloc &) {
-        pass->failed = true;
-    }
+    return item.texture && item.texture->renderer == renderer;
 }
 
 static bool collect_backdrop(struct blur_pass *pass, struct wlr_scene_node *node) {
@@ -375,11 +503,17 @@ static bool read_backdrop(struct wlr_texture *texture, struct blur_image *image)
     return true;
 }
 
-static bool render_backdrop(struct wlr_scene_tree *stack, struct wlr_scene_tree *window,
-                            struct wlr_output *output, const struct wlr_box *sample,
-                            struct blur_image *image) {
+static bool filter_image(struct blur_image *image, int radius, int passes);
+
+static bool render_backdrop(struct blur_pass &backdrop, struct wlr_output *output,
+                            struct blur_image *image, int radius, int passes) {
     struct wlr_renderer *renderer = output->renderer;
     struct wlr_allocator *allocator = output->allocator;
+    for (auto &item : backdrop.items) {
+        if (item.buffer && !import_texture(item, renderer)) {
+            return false;
+        }
+    }
     const struct wlr_drm_format_set *formats =
         wlr_renderer_get_texture_formats(renderer, allocator->buffer_caps);
     const struct wlr_drm_format *format =
@@ -390,16 +524,7 @@ static bool render_backdrop(struct wlr_scene_tree *stack, struct wlr_scene_tree 
     if (!target) {
         return false;
     }
-    struct blur_pass backdrop = {.renderer = renderer,
-                                 .stop = &window->node,
-                                 .sample = sample,
-                                 .scale_x = (double)width / sample->width,
-                                 .scale_y = (double)height / sample->height,
-                                 .items = {}};
-    const bool found = collect_backdrop(&backdrop, &stack->node);
-    struct wlr_render_pass *pass = found && !backdrop.failed
-                                       ? wlr_renderer_begin_buffer_pass(renderer, target, nullptr)
-                                       : nullptr;
+    struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(renderer, target, nullptr);
     bool rendered = false;
     if (pass) {
         const wlr_render_rect_options clear{
@@ -410,26 +535,47 @@ static bool render_backdrop(struct wlr_scene_tree *stack, struct wlr_scene_tree 
         };
         wlr_render_pass_add_rect(pass, &clear);
         for (const auto &item : backdrop.items) {
-            if (item.texture.texture) {
-                auto texture = item.texture;
+            if (item.buffer) {
+                wlr_render_texture_options texture{};
+                texture.texture = item.texture;
+                texture.dst_box = item.draw.dest;
+                texture.src_box = item.draw.source;
+                texture.transform = item.draw.transform;
+                texture.filter_mode = item.draw.filter;
+                texture.transfer_function = item.draw.transfer;
+                texture.color_encoding = item.draw.encoding;
+                texture.color_range = item.draw.range;
                 wlr_color_primaries primaries;
-                texture.alpha = &item.opacity;
-                if (item.primaries) {
-                    wlr_color_primaries_from_named(&primaries, item.primaries);
+                texture.alpha = &item.draw.opacity;
+                if (item.draw.primaries) {
+                    wlr_color_primaries_from_named(&primaries, item.draw.primaries);
                     texture.primaries = &primaries;
                 }
                 wlr_render_pass_add_texture(pass, &texture);
             } else {
-                wlr_render_pass_add_rect(pass, &item.rect);
+                wlr_render_rect_options rect{};
+                rect.box = item.draw.dest;
+                rect.color = item.draw.color;
+                wlr_render_pass_add_rect(pass, &rect);
             }
         }
         if (wlr_render_pass_submit(pass)) {
             struct wlr_texture *texture = wlr_texture_from_buffer(renderer, target);
-            rendered = texture && read_backdrop(texture, image);
+            // A handful of scan lines are cheaper to filter during the
+            // ordinary readback than to submit as separate GPU dispatches.
+            constexpr size_t min_gpu_pixel_passes = 16 * 1024;
+            rendered = texture &&
+                       ((image->pixels.size() * passes >= min_gpu_pixel_passes &&
+                         seaside_blur_filter_gles(texture, radius, passes, image->pixels.data())) ||
+                        (read_backdrop(texture, image) && filter_image(image, radius, passes)));
             wlr_texture_destroy(texture);
         }
     }
-    backdrop.items.clear();
+    for (auto &item : backdrop.items) {
+        item.owned_texture.reset();
+        item.texture = nullptr;
+        item.buffer = nullptr;
+    }
     wlr_buffer_drop(target);
     return rendered;
 }
@@ -492,16 +638,19 @@ static struct blur_patch *create_patch(struct seaside_scene_blur *blur,
                                        const struct wlr_box *sample,
                                        const pixman_region32_t *region, struct blur_image *image,
                                        float opacity) {
-    struct blur_patch *patch = static_cast<blur_patch *>(calloc(1, sizeof(*patch)));
+    struct blur_patch *patch = new (std::nothrow) blur_patch{};
     if (!patch) {
         return nullptr;
     }
     patch->tree = wlr_scene_tree_create(window);
     if (!patch->tree) {
-        free(patch);
+        delete patch;
         return nullptr;
     }
     patch->output = output;
+    patch->renderer = output->renderer;
+    patch->renderer_destroy.notify = patch_renderer_destroy;
+    wl_signal_add(&patch->renderer->events.destroy, &patch->renderer_destroy);
     patch->sample = *sample;
     patch->image = image;
     wlr_buffer_lock(&image->buffer);
@@ -522,6 +671,7 @@ static struct blur_patch *create_patch(struct seaside_scene_blur *blur,
             destroy_patch(patch);
             return nullptr;
         }
+        seaside_scene_blur_mark_image(buffer, true);
         buffer->point_accepts_input = ignore_blur_input;
         const wlr_fbox source{
             (r.x1 - sample->x) * sx,
@@ -549,10 +699,6 @@ static struct blur_patch *output_patch(struct seaside_scene_blur *blur, struct w
     return nullptr;
 }
 
-static bool box_equal(const struct wlr_box *a, const struct wlr_box *b) {
-    return a->x == b->x && a->y == b->y && a->width == b->width && a->height == b->height;
-}
-
 static struct wlr_box sample_box(const pixman_box32_t *extents, const struct wlr_box *viewport,
                                  int padding) {
     const int64_t min_x = (int64_t)extents->x1 - padding, min_y = (int64_t)extents->y1 - padding;
@@ -570,12 +716,13 @@ static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window
     int x, y;
     wlr_scene_node_coords(&window->node, &x, &y);
     wlr_scene_node_set_position(&patch->tree->node, patch->sample.x - x, patch->sample.y - y);
-    const bool changed = patch->image->pixels != image->pixels;
+    const bool changed = image && patch->image->pixels != image->pixels;
     struct wlr_scene_node *node;
     wl_list_for_each(node, &patch->tree->children, link) {
         struct wlr_scene_buffer *buffer = wlr_scene_buffer_from_node(node);
         if (changed) {
             wlr_scene_buffer_set_buffer(buffer, &image->buffer);
+            seaside_scene_blur_mark_image(buffer, true);
         }
         wlr_scene_buffer_set_opacity(buffer, opacity);
     }
@@ -589,7 +736,10 @@ static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window
 bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scene_tree *stack,
                                struct wlr_scene_tree *window, struct wlr_scene_tree *content,
                                struct wlr_output *output, const struct wlr_box *viewport,
-                               double strength, int passes) {
+                               double strength, int passes, wlr_surface **blocked_source) {
+    if (blocked_source) {
+        *blocked_source = nullptr;
+    }
     if (!output->renderer || !output->allocator || wlr_box_empty(viewport) || !isfinite(strength) ||
         strength <= 0) {
         seaside_scene_blur_remove_output(*blur, output);
@@ -622,15 +772,28 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
         const struct wlr_box sample =
             sample_box(pixman_region32_extents(&coverage), viewport, radius * passes * scale);
         const int width = (sample.width - 1) / scale + 1, height = (sample.height - 1) / scale + 1;
-        struct blur_image *image = new_image(width, height);
-        if (image && render_backdrop(stack, window, output, &sample, image) &&
-            filter_image(image, radius, passes)) {
-            if (patch && box_equal(&patch->sample, &sample) &&
-                patch->image->buffer.width == width && patch->image->buffer.height == height &&
-                pixman_region32_equal(&patch->region, &coverage)) {
+        const bool same_geometry = patch && patch->renderer == output->renderer &&
+                                   patch->sample == sample && patch->image->buffer.width == width &&
+                                   patch->image->buffer.height == height &&
+                                   pixman_region32_equal(&patch->region, &coverage);
+        blur_pass backdrop{.renderer = output->renderer,
+                           .stop = &window->node,
+                           .sample = &sample,
+                           .scale_x = (double)width / sample.width,
+                           .scale_y = (double)height / sample.height,
+                           .items = patch ? std::move(patch->items) : std::vector<blur_item>{},
+                           .unchanged =
+                               same_geometry && patch->radius == radius && patch->passes == passes};
+        if (collect_backdrop(&backdrop, &stack->node) && !backdrop.failed) {
+            backdrop.unchanged &= backdrop.count == backdrop.items.size();
+            backdrop.items.resize(backdrop.count);
+            struct blur_image *image = backdrop.unchanged ? nullptr : new_image(width, height);
+            const bool ready = backdrop.unchanged ||
+                               (image && render_backdrop(backdrop, output, image, radius, passes));
+            if (ready && same_geometry) {
                 update_patch(patch, window, image, opacity);
                 applied = true;
-            } else {
+            } else if (ready) {
                 if (!*blur) {
                     *blur = static_cast<seaside_scene_blur *>(calloc(1, sizeof(**blur)));
                     if (*blur) {
@@ -642,13 +805,21 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
                         destroy_patch(patch);
                         patch = nullptr;
                     }
-                    applied = create_patch(*blur, window, output, &sample, &coverage, image,
-                                           opacity) != nullptr;
+                    patch = create_patch(*blur, window, output, &sample, &coverage, image, opacity);
+                    applied = patch != nullptr;
                 }
             }
+            if (applied) {
+                patch->items = std::move(backdrop.items);
+                patch->radius = radius;
+                patch->passes = passes;
+            }
+            if (image) {
+                wlr_buffer_drop(&image->buffer);
+            }
         }
-        if (image) {
-            wlr_buffer_drop(&image->buffer);
+        if (blocked_source) {
+            *blocked_source = backdrop.blocked_source;
         }
     }
     if (!applied && patch) {

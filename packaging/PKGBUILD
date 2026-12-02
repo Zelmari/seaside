@@ -7,7 +7,7 @@ arch=('x86_64')
 url='https://github.com/Zelmari/seaside'
 license=('MIT' 'MPL-2.0' 'OFL-1.1')
 depends=(
-  'bash' 'cairo' 'foot' 'glib2' 'glibc' 'grim' 'libdrm' 'libgcc' 'libinput'
+  'bash' 'cairo' 'foot' 'glib2' 'glibc' 'grim' 'libdrm' 'libgcc' 'libglvnd' 'libinput'
   'libjpeg-turbo' 'libpipewire' 'libpng' 'libstdc++' 'libwebp' 'libxau' 'libxcb'
   'libxkbcommon' 'mesa' 'pango' 'pipewire' 'pipewire-audio' 'pipewire-pulse'
   'pixman' 'polkit' 'power-profiles-daemon' 'rtkit' 'slurp' 'systemd' 'systemd-libs' 'tomlplusplus>=3.4.0' 'libtomlplusplus.so'
