@@ -688,7 +688,7 @@ class Connection {
     }
 
     bool open_popup(Client &client, Popup &popup, Layer *layer = nullptr, std::uint32_t grab = 0,
-                    int anchor_x = 0, Popup *parent = nullptr) {
+                    int anchor_x = 0, Popup *parent = nullptr, std::uint32_t rgb = 0) {
         popup.surface = wl_compositor_create_surface(client.compositor);
         popup.xdg = xdg_wm_base_get_xdg_surface(client.shell, popup.surface);
         xdg_surface_add_listener(popup.xdg, &popup_surface_listener, &popup);
@@ -709,7 +709,7 @@ class Connection {
         wl_surface_commit(popup.surface);
         return wait(client, [&] { return popup.serial || popup.dismissed; }) && !popup.dismissed &&
                attach(client, popup.surface, popup.xdg, popup.serial, popup.geometry.width,
-                      popup.geometry.height);
+                      popup.geometry.height, rgb);
     }
 
   private:
@@ -2175,10 +2175,11 @@ template <bool outside_click> bool run_popup_shutdown(const Fixture &fixture) {
 }
 
 bool check_popup_branch_clips(const Fixture &fixture, Connection &connection, Client &client,
-                              Layer *layer, int owner_x, int owner_y, WindowId id) {
+                              part3_output *output, Layer *layer, int owner_x, int owner_y,
+                              WindowId id) {
     Popup parent, submenu, sibling;
     REQUIRE(connection.open_popup(client, parent, layer, 0, 136));
-    REQUIRE(connection.open_popup(client, submenu, nullptr, 0, 0, &parent));
+    REQUIRE(connection.open_popup(client, submenu, nullptr, 0, 0, &parent, blue));
     REQUIRE(connection.open_popup(client, sibling, layer, 0, 20));
     // Identify the exact surface tree clipped on each commit. In particular, an unchanged
     // parent position must not reclip its submenu, even though both are live.
@@ -2202,6 +2203,7 @@ bool check_popup_branch_clips(const Fixture &fixture, Connection &connection, Cl
     seaside_scene_target target{};
     REQUIRE(fixture.scene.window_at(owner_x + 137, owner_y + 22, target) && target.id == id &&
             target.sx == 7 && target.sy == 2);
+    REQUIRE(wait_pixel(connection, client, output, owner_x + 137, owner_y + 22, blue));
     return true;
 }
 
@@ -2220,7 +2222,7 @@ bool run_tile_popup(const Fixture &fixture) {
     seat.click(50, 10);
     REQUIRE(connection.wait(
         left, [&] { return left.keyboard_surface == left.surface && left.button_serial; }));
-    REQUIRE(check_popup_branch_clips(fixture, connection, left, nullptr, 0, 0, a));
+    REQUIRE(check_popup_branch_clips(fixture, connection, left, output.get(), nullptr, 0, 0, a));
     Popup menu;
     REQUIRE(connection.open_popup(left, menu, nullptr, left.button_serial, 66));
     seaside_scene_target target{};
@@ -2666,7 +2668,7 @@ bool run_layer_shell(const Fixture &fixture) {
     seat.click(4, 5);
     REQUIRE(connection.roundtrip(client) && client.pointer_surface == panel.surface &&
             client.keyboard_surface == client.surface && client.button_serial);
-    REQUIRE(check_popup_branch_clips(fixture, connection, client, &panel, 3, 4, 0));
+    REQUIRE(check_popup_branch_clips(fixture, connection, client, primary.get(), &panel, 3, 4, 0));
     {
         Popup menu;
         REQUIRE(connection.open_popup(client, menu, &panel));
