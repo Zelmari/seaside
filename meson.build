@@ -741,6 +741,7 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
 part4_fixture = executable(
   'seaside-part4-fixture',
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   capture_source_client, capture_copy_client, capture_copy_code,
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],

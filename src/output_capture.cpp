@@ -132,6 +132,10 @@ static void update_render_lock(struct capture_output *capture, bool was_active) 
         if (was_active) {
             release_pending(capture);
             release_composite(capture);
+            // An idle client won't damage the output to renegotiate scanout.
+            if (capture->output->enabled) {
+                wlr_output_schedule_frame(capture->output);
+            }
         }
     }
 }

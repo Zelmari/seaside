@@ -1,5 +1,7 @@
 #include "automation.hpp"
 #include "desktop.hpp"
+#include "ext-image-capture-source-v1-client-protocol.h"
+#include "ext-image-copy-capture-v1-client-protocol.h"
 #include "live_config.hpp"
 #include "output_capture.hpp"
 #include "part3_bridge.hpp"
@@ -138,6 +140,12 @@ struct Client {
         if (layers) {
             zwlr_layer_shell_v1_destroy(layers);
         }
+        if (capture_sources) {
+            ext_output_image_capture_source_manager_v1_destroy(capture_sources);
+        }
+        if (capture_sessions) {
+            ext_image_copy_capture_manager_v1_destroy(capture_sessions);
+        }
         if (data_devices) {
             wl_data_device_manager_destroy(data_devices);
         }
@@ -200,6 +208,8 @@ struct Client {
     zxdg_toplevel_decoration_v1 *decoration = nullptr;
     std::uint32_t decoration_mode = 0;
     zwlr_layer_shell_v1 *layers = nullptr;
+    ext_output_image_capture_source_manager_v1 *capture_sources = nullptr;
+    ext_image_copy_capture_manager_v1 *capture_sessions = nullptr;
     wl_data_device_manager *data_devices = nullptr;
     bool clipboard_control_available = false;
     wl_seat *seat = nullptr;
@@ -444,6 +454,14 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     } else if (std::strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
         client.layers = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
             registry, name, &zwlr_layer_shell_v1_interface, std::min(version, 5u)));
+    } else if (std::strcmp(interface, ext_output_image_capture_source_manager_v1_interface.name) ==
+               0) {
+        client.capture_sources =
+            static_cast<ext_output_image_capture_source_manager_v1 *>(wl_registry_bind(
+                registry, name, &ext_output_image_capture_source_manager_v1_interface, 1));
+    } else if (std::strcmp(interface, ext_image_copy_capture_manager_v1_interface.name) == 0) {
+        client.capture_sessions = static_cast<ext_image_copy_capture_manager_v1 *>(
+            wl_registry_bind(registry, name, &ext_image_copy_capture_manager_v1_interface, 1));
     } else if (std::strcmp(interface, wl_data_device_manager_interface.name) == 0 && version >= 3) {
         client.data_devices = static_cast<wl_data_device_manager *>(
             wl_registry_bind(registry, name, &wl_data_device_manager_interface, 3));
@@ -3216,6 +3234,8 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     REQUIRE(desktop.add_output(landscape, "landscape", {90, 0, 160, 90}));
     part3_output_allow_scanout(left.get());
     part3_output_allow_scanout(right.get());
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && capture->add_output(portrait, 0, 0));
     Connection connection(fixture.display);
     Client game;
     game.compositor_version = version;
@@ -3282,6 +3302,26 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     }));
     REQUIRE(game.transform_hints.size() == initial_hints);
     REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+
+    // Ending the last of two real capture sessions must renegotiate even
+    // when the game stops drawing. Count actual output buffer commits.
+    REQUIRE(game.capture_sources && game.capture_sessions);
+    auto *source = ext_output_image_capture_source_manager_v1_create_source(game.capture_sources,
+                                                                            game.outputs[0]);
+    auto *first =
+        ext_image_copy_capture_manager_v1_create_session(game.capture_sessions, source, 0);
+    auto *last = ext_image_copy_capture_manager_v1_create_session(game.capture_sessions, source, 0);
+    ext_image_capture_source_v1_destroy(source);
+    REQUIRE(connection.paint_corners(game, true) && hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    REQUIRE(presented(portrait, "composed") && pump_frames(connection, game));
+    const auto idle_frames = part3_output_get_pixel(left.get()).frames;
+    ext_image_copy_capture_session_v1_destroy(first);
+    REQUIRE(connection.roundtrip(game) && pump_frames(connection, game));
+    REQUIRE(part3_output_get_pixel(left.get()).frames == idle_frames);
+    ext_image_copy_capture_session_v1_destroy(last);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_90) && presented(portrait, "scanout"));
+    REQUIRE(pump_frames(connection, game));
+    REQUIRE(part3_output_get_pixel(left.get()).frames == idle_frames + 1);
 
     // Same output, same logical size, different buffer orientation.
     REQUIRE(part3_output_set_transform(left.get(), WL_OUTPUT_TRANSFORM_270));
