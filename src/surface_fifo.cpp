@@ -170,6 +170,11 @@ void on_client_commit(wl_listener *listener, void *) {
     const bool synced =
         (fifo->pending.wait || fifo->pending.set) && effectively_synchronized(surface);
     if (synced) {
+        // A WAIT-only update in an effectively synchronized subtree adds
+        // no pacing or generation locks, even behind a cached ancestor.
+        if (!fifo->pending.set) {
+            return;
+        }
         guard_synchronized_commit(wlr_subsurface_try_from_wlr_surface(surface));
     }
     if (!synced && fifo->pending.wait && (fifo->barrier || !wl_list_empty(&surface->cached))) {

@@ -1,6 +1,5 @@
 #include "wlroots_bridge.hpp"
 
-#include "commit_timing.hpp"
 #include "wlr_compat.hpp"
 
 #include <new>
@@ -110,7 +109,6 @@ bool seaside_wlr_renderer_init_display(struct wlr_renderer *renderer, struct wl_
                                        struct wlr_linux_dmabuf_v1 **dmabuf) {
     if (!wlr_renderer_init_wl_shm(renderer, display) ||
         !wlr_presentation_create(display, backend, 2) ||
-        !seaside::create_commit_timing_manager(display) ||
         !wlr_fractional_scale_manager_v1_create(display, 1)) {
         return false;
     }

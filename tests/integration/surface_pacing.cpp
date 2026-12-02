@@ -150,7 +150,7 @@ void parent_snapshots(Fixture &f) {
     f.dispatch();
 }
 
-void timed_subsurface(Fixture &f, bool fence, bool nested = false) {
+bool timed_subsurface(Fixture &f, bool fence, bool nested = false, bool inherited_sync = false) {
     auto *parent = wl_compositor_create_surface(f.compositor);
     auto *child = wl_compositor_create_surface(f.compositor);
     auto *middle = nested ? wl_compositor_create_surface(f.compositor) : nullptr;
@@ -160,6 +160,15 @@ void timed_subsurface(Fixture &f, bool fence, bool nested = false) {
     auto *timer = wp_commit_timing_manager_v1_get_timer(f.timing, child);
     f.dispatch();
     auto *surface = f.lookup(parent);
+    if (inherited_sync) {
+        CHECK(middle);
+        wl_surface_commit(child);
+        wl_surface_commit(middle);
+        wl_surface_commit(parent);
+        f.dispatch();
+        // This changes the local mode, not the effective synchronization.
+        wl_subsurface_set_desync(sub);
+    }
     Applied applied{{}, f.lookup(child), {}, monotonic_ns() + 80'000'000};
     applied.listener.notify = Applied::record;
     wl_signal_add(&surface->events.commit, &applied.listener);
@@ -192,7 +201,14 @@ void timed_subsurface(Fixture &f, bool fence, bool nested = false) {
     while (monotonic_ns() < limit && applied.snapshots.size() < 2) {
         CHECK(wl_event_loop_dispatch(f.loop, 100) == 0);
     }
-    CHECK((applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}, {3, 3}}));
+    const bool qualified = applied.snapshots == std::vector<std::pair<int, int>>{{2, 2}, {3, 3}};
+    if (!qualified) {
+        std::fprintf(stderr, "Expected root/leaf generations 2/2 3/3; observed:");
+        for (auto [root, leaf] : applied.snapshots) {
+            std::fprintf(stderr, " %d/%d", root, leaf);
+        }
+        std::fputc('\n', stderr);
+    }
     timer = wp_commit_timing_manager_v1_get_timer(f.timing, child);
     wp_commit_timer_v1_set_timestamp(timer, UINT32_MAX, UINT32_MAX, 999'999'999);
     wl_surface_set_buffer_scale(child, 4);
@@ -202,7 +218,9 @@ void timed_subsurface(Fixture &f, bool fence, bool nested = false) {
     }
     wl_surface_commit(parent);
     f.dispatch();
-    CHECK(applied.snapshots.size() == 2);
+    if (qualified) {
+        CHECK(applied.snapshots.size() == 2);
+    }
     wl_list_remove(&applied.listener.link);
     wl_subsurface_destroy(sub);
     wl_surface_destroy(child);
@@ -213,6 +231,64 @@ void timed_subsurface(Fixture &f, bool fence, bool nested = false) {
     wl_surface_destroy(parent);
     wp_commit_timer_v1_destroy(timer);
     f.dispatch();
+    return qualified;
+}
+
+struct RequestLocks {
+    wl_listener listener;
+    wlr_surface *surface;
+    std::vector<size_t> counts;
+};
+
+std::vector<size_t> inherited_wait_locks(Fixture &f, bool wait, bool set) {
+    auto *root = wl_compositor_create_surface(f.compositor);
+    auto *middle = wl_compositor_create_surface(f.compositor);
+    auto *leaf = wl_compositor_create_surface(f.compositor);
+    auto *outer = wl_subcompositor_get_subsurface(f.subcompositor, middle, root);
+    auto *inner = wl_subcompositor_get_subsurface(f.subcompositor, leaf, middle);
+    auto *fifo = wait || set ? wp_fifo_manager_v1_get_fifo(f.manager, leaf) : nullptr;
+    f.dispatch();
+    RequestLocks locks{{}, f.lookup(leaf), {}};
+    locks.listener.notify = [](wl_listener *listener, void *) {
+        RequestLocks *watch = wl_container_of(listener, watch, listener);
+        if (watch->surface->pending.scale >= 2) {
+            watch->counts.push_back(watch->surface->pending.cached_state_locks);
+        }
+    };
+    wl_signal_add(&locks.surface->events.client_commit, &locks.listener);
+    if (fifo) {
+        wp_fifo_v1_set_barrier(fifo);
+    }
+    wl_surface_commit(leaf);
+    wl_surface_commit(middle);
+    wl_surface_commit(root);
+    wl_subsurface_set_desync(inner);
+    // One flush: the setter has applied and no output deadline or idle
+    // callback has passed. At the second WAIT the middle is already cached.
+    for (int scale : {2, 3}) {
+        if (wait) {
+            wp_fifo_v1_wait_barrier(fifo);
+        }
+        if (set) {
+            wp_fifo_v1_set_barrier(fifo);
+        }
+        wl_surface_set_buffer_scale(leaf, scale);
+        wl_surface_commit(leaf);
+        wl_surface_commit(middle);
+    }
+    wl_surface_commit(root);
+    f.dispatch();
+    wl_list_remove(&locks.listener.link);
+    if (fifo) {
+        wp_fifo_v1_destroy(fifo);
+    }
+    wl_subsurface_destroy(inner);
+    wl_surface_destroy(leaf);
+    wl_subsurface_destroy(outer);
+    wl_surface_destroy(middle);
+    wl_surface_destroy(root);
+    f.dispatch();
+    return locks.counts;
 }
 
 void timestamp_error(uint32_t expected) {
@@ -277,12 +353,20 @@ void desync_after_capture(Fixture &f) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     Fixture f;
+    if (argc == 2 && std::strcmp(argv[1], "--qualify-commit-timing") == 0) {
+        return timed_subsurface(f, false, true, true) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    CHECK(argc == 1);
+    for (bool set : {false, true}) {
+        const auto control = inherited_wait_locks(f, false, set);
+        CHECK(control.size() == 2 && inherited_wait_locks(f, true, set) == control);
+    }
     parent_snapshots(f);
-    timed_subsurface(f, false);
-    timed_subsurface(f, true);
-    timed_subsurface(f, true, true);
+    CHECK(timed_subsurface(f, false));
+    CHECK(timed_subsurface(f, true));
+    CHECK(timed_subsurface(f, true, true));
     desync_after_capture(f);
     timestamp_error(WP_COMMIT_TIMER_V1_ERROR_INVALID_TIMESTAMP);
     timestamp_error(WP_COMMIT_TIMER_V1_ERROR_TIMESTAMP_EXISTS);

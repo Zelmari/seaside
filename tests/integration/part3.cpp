@@ -1,4 +1,5 @@
 #include "commit-timing-v1-client-protocol.h"
+#include "commit_timing.hpp"
 #include "fifo-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "part3_bridge.hpp"
@@ -542,6 +543,9 @@ bool run_round(bool abrupt, int stop_signal, bool hold = false,
         return false;
     }
     if (!server->start(backend, renderer)) {
+        return false;
+    }
+    if (test_display_protocols && !seaside::create_commit_timing_manager(server->display())) {
         return false;
     }
     std::unique_ptr<part3_output, decltype(&part3_output_destroy)> output(

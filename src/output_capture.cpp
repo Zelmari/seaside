@@ -565,7 +565,6 @@ static bool session_global_visible(const struct wl_client *client, const struct 
             "wl_data_device_manager",
             "wp_presentation",
             "wp_fifo_manager_v1",
-            "wp_commit_timing_manager_v1",
             "wp_linux_drm_syncobj_manager_v1",
             "wp_viewporter",
             "wp_fractional_scale_manager_v1",
