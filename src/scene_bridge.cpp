@@ -2259,6 +2259,8 @@ bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_out
         free(view);
         return false;
     }
+    seaside_scene_blur_mark_image(view->wallpaper,
+                                  scene->wallpaper && scene->wallpaper->impl == &scene_image_impl);
     view->frame.notify = output_frame;
     view->destroy.notify = output_destroy;
     view->commit.notify = output_commit;
@@ -2305,6 +2307,7 @@ void seaside_scene_set_wallpaper(struct seaside_scene_bridge *scene, struct wlr_
     struct scene_output *view;
     wl_list_for_each(view, &scene->outputs, link) {
         wlr_scene_buffer_set_buffer(view->wallpaper, buffer);
+        seaside_scene_blur_mark_image(view->wallpaper, buffer && buffer->impl == &scene_image_impl);
         fit_wallpaper(view);
     }
     seaside_scene_drop_image(previous);
