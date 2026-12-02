@@ -17,6 +17,10 @@ struct part3_output_snapshot {
     unsigned black_frames;
     unsigned client_frames;
     unsigned invalid_frames;
+    unsigned damaged_frames;
+    unsigned damaged_pixels;
+    int damage_left, damage_top, damage_right, damage_bottom;
+    uint64_t pixel_hash;
 };
 
 struct part3_output_pixel {
@@ -31,6 +35,7 @@ struct part3_output *part3_output_create(struct wl_display *display, struct wlr_
                                          struct wlr_renderer *renderer);
 struct wlr_output *part3_output_handle(struct part3_output *output);
 void part3_output_allow_scanout(struct part3_output *output);
+void part3_output_damage_whole(struct part3_output *output);
 bool part3_output_set_scale(struct part3_output *output, float scale);
 bool part3_output_set_transform(struct part3_output *output, int transform);
 struct part3_input *part3_input_create(struct wlr_backend *backend);

@@ -4,6 +4,7 @@
 #include "scene_bridge.hpp"
 
 struct wlr_scene_tree;
+struct wlr_scene_buffer;
 struct wlr_xdg_popup;
 struct seaside_layer_scene;
 
@@ -41,5 +42,6 @@ bool seaside_layer_scene_has_overlay(const struct seaside_layer_scene *layers,
 bool seaside_scene_surface_intersects(struct wlr_scene_tree *tree, struct wlr_surface *surface,
                                       struct seaside_scene_rect viewport,
                                       seaside_cursor_box *bounds = nullptr);
+struct wlr_surface *seaside_scene_buffer_surface(struct wlr_scene_buffer *buffer);
 
 #endif

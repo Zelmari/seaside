@@ -35,6 +35,7 @@ extern "C" {
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
@@ -42,6 +43,7 @@ extern "C" {
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/types/wlr_xdg_toplevel_icon_v1.h>
 #include <wlr/util/edges.h>
+#include <wlr/util/region.h>
 #include <wlr/util/transform.h>
 }
 
@@ -118,6 +120,12 @@ struct window_projection {
     int x, y;
 };
 
+// Keep wlroots' commit-driven subsurface geometry in its own branch. During a
+// projection only the display branch is visible; both use the same scene root.
+struct projection_branches {
+    struct wlr_scene_tree *native, *display;
+};
+
 struct scene_view {
     struct seaside_scene_bridge *owner;
     struct wlr_xdg_toplevel *toplevel;
@@ -129,6 +137,7 @@ struct scene_view {
     struct seaside_window_source *capture;
     struct wlr_scene_tree *tree;
     struct wlr_scene_tree *xdg_tree, *popup_tree;
+    struct projection_branches branches;
     struct seaside_scene_blur *blur;
     struct wlr_scene_rect *fullscreen_background;
     struct wlr_scene_rect *borders[4];
@@ -159,6 +168,7 @@ struct scene_popup {
     struct seaside_popup_focus focus;
     struct wlr_scene_tree *tree;
     struct wlr_scene_tree *surface_tree;
+    struct projection_branches branches;
     struct wlr_box source_clip;
     struct wl_list link;
     struct wl_listener commit;
@@ -447,8 +457,7 @@ static void source_node_position(const struct scene_view *view, const struct wlr
                                  int64_t *x, int64_t *y) {
     *x = 0;
     *y = 0;
-    /* Only buffer nodes are projected. Their tree ancestors retain the
-     * unscaled positions managed by the wlroots XDG/subsurface helpers. */
+    /* Native XDG/subsurface trees and popup anchors stay in source space. */
     while (node != &view->tree->node && !(view->popup_tree && node == &view->popup_tree->node)) {
         *x += node->x;
         *y += node->y;
@@ -509,10 +518,13 @@ static void project_view_surfaces(struct scene_view *view);
 struct projected_surface {
     struct scene_view *view;
     struct wlr_scene_surface *scene_surface;
-    wlr_scene_buffer_point_accepts_input_func_t original_point_accepts_input;
+    struct wlr_scene_buffer *display;
+    uint32_t commit_seq;
     struct wlr_fbox source;
     int width, height;
-    struct wl_listener commit, destroy;
+    struct wl_listener commit, destroy, display_destroy, outputs, sample, frame;
+    struct wlr_output *feedback_output;
+    bool sent_feedback;
     struct wl_list link;
 };
 static_assert(std::is_standard_layout_v<projected_surface>);
@@ -531,12 +543,25 @@ static bool projected_point_accepts_input(struct wlr_scene_buffer *buffer, doubl
     return wlr_surface_point_accepts_input(projected->scene_surface->surface, *x, *y);
 }
 
-static void destroy_projected_surface(struct projected_surface *projected) {
-    struct wlr_scene_buffer *buffer = projected->scene_surface->buffer;
-    buffer->point_accepts_input = projected->original_point_accepts_input;
-    buffer->node.data = nullptr;
+struct wlr_surface *seaside_scene_buffer_surface(struct wlr_scene_buffer *buffer) {
+    const auto *surface = buffer->point_accepts_input == projected_point_accepts_input
+                              ? static_cast<projected_surface *>(buffer->node.data)->scene_surface
+                              : wlr_scene_surface_try_from_buffer(buffer);
+    return surface ? surface->surface : nullptr;
+}
+
+static void projected_display_destroy(struct wl_listener *listener, void *) noexcept {
+    struct projected_surface *projected = wl_container_of(listener, projected, display_destroy);
+    // The native scene-surface handles visibility and presentation protocols
+    // for the display node. Send suspension before disconnecting the relay.
+    wlr_scene_node_set_enabled(&projected->display->node, false);
+    projected->scene_surface->buffer->node.data = nullptr;
+    wl_list_remove(&projected->outputs.link);
+    wl_list_remove(&projected->sample.link);
+    wl_list_remove(&projected->frame.link);
     wl_list_remove(&projected->commit.link);
     wl_list_remove(&projected->destroy.link);
+    wl_list_remove(&projected->display_destroy.link);
     wl_list_remove(&projected->link);
     free(projected);
 }
@@ -544,7 +569,7 @@ static void destroy_projected_surface(struct projected_surface *projected) {
 static void projected_node_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct projected_surface *projected = wl_container_of(listener, projected, destroy);
-    destroy_projected_surface(projected);
+    wlr_scene_node_destroy(&projected->display->node);
 }
 
 static void projected_surface_commit(struct wl_listener *listener, void *data) noexcept {
@@ -553,23 +578,106 @@ static void projected_surface_commit(struct wl_listener *listener, void *data) n
     project_view_surfaces(projected->view);
 }
 
+static void projected_outputs(struct wl_listener *listener, void *data) noexcept {
+    struct projected_surface *p = wl_container_of(listener, p, outputs);
+    wl_signal_emit_mutable(&p->scene_surface->buffer->events.outputs_update, data);
+    p->sent_feedback = false;
+}
+
+static bool send_buffer_feedback(struct projected_surface *p, struct wlr_renderer *renderer,
+                                 struct wlr_output *scanout) {
+    auto *surface = p->scene_surface->surface;
+    auto *dmabuf = p->view->owner->scene->linux_dmabuf_v1;
+    wlr_linux_dmabuf_feedback_v1_init_options options{};
+    options.main_renderer = renderer;
+    options.scanout_primary_output = scanout;
+    wlr_linux_dmabuf_feedback_v1 feedback{};
+    if (!wlr_linux_dmabuf_feedback_v1_init_with_options(&feedback, &options)) {
+        return false;
+    }
+    const bool sent = wlr_linux_dmabuf_v1_set_surface_feedback(dmabuf, surface, &feedback);
+    wlr_linux_dmabuf_feedback_v1_finish(&feedback);
+    wlr_surface_set_preferred_buffer_transform(surface, scanout ? scanout->transform
+                                                                : WL_OUTPUT_TRANSFORM_NORMAL);
+    return sent;
+}
+
+static void projected_sample(struct wl_listener *listener, void *data) noexcept {
+    struct projected_surface *p = wl_container_of(listener, p, sample);
+    wl_signal_emit_mutable(&p->scene_surface->buffer->events.output_sample, data);
+    const auto *event = static_cast<wlr_scene_output_sample_event *>(data);
+    if (!p->view->owner->scene->linux_dmabuf_v1 || event->output != p->display->primary_output) {
+        return;
+    }
+    // wlroots 0.20's scene learns candidate status even when the current
+    // client format fails scanout. Use its settled recommendation so that
+    // such a client can switch formats and transient overlays don't flap it.
+    constexpr int settled_scanout_frames = 30;
+    const auto frames = event->output->WLR_PRIVATE.dmabuf_feedback_debounce;
+    if (frames < settled_scanout_frames && (frames > 0 || event->direct_scanout)) {
+        return;
+    }
+    auto *scanout = frames >= settled_scanout_frames ? event->output->output : nullptr;
+    if (!p->sent_feedback || p->feedback_output != scanout) {
+        p->sent_feedback = send_buffer_feedback(p, event->output->output->renderer, scanout);
+        p->feedback_output = scanout;
+    }
+}
+
+static void restore_native_feedback(struct projected_surface *p) {
+    auto *scene = p->view->owner->scene;
+    if (!scene->linux_dmabuf_v1) {
+        return;
+    }
+    // The native node's feedback cache survived while it was hidden. Restore
+    // what that cache represents before it resumes suppressing duplicates.
+    const auto &cached = p->scene_surface->buffer->WLR_PRIVATE.prev_feedback_options;
+    wlr_scene_output *output;
+    wl_list_for_each(output, &scene->outputs, link) {
+        if (cached.main_renderer && cached.main_renderer == output->output->renderer &&
+            (!cached.scanout_primary_output || cached.scanout_primary_output == output->output)) {
+            send_buffer_feedback(p, cached.main_renderer, cached.scanout_primary_output);
+            return;
+        }
+    }
+    wlr_linux_dmabuf_v1_set_surface_feedback(scene->linux_dmabuf_v1, p->scene_surface->surface,
+                                             nullptr);
+    wlr_surface_set_preferred_buffer_transform(p->scene_surface->surface,
+                                               WL_OUTPUT_TRANSFORM_NORMAL);
+}
+
+static void projected_frame(struct wl_listener *listener, void *data) noexcept {
+    struct projected_surface *p = wl_container_of(listener, p, frame);
+    wl_signal_emit_mutable(&p->scene_surface->buffer->events.frame_done, data);
+}
+
 static struct projected_surface *get_projected_surface(struct scene_view *view,
-                                                       struct wlr_scene_surface *surface) {
+                                                       struct wlr_scene_surface *surface,
+                                                       struct wlr_scene_tree *parent) {
     struct wlr_scene_buffer *buffer = surface->buffer;
-    if (buffer->point_accepts_input == projected_point_accepts_input) {
+    if (buffer->node.data) {
         return static_cast<projected_surface *>(buffer->node.data);
     }
     struct projected_surface *projected =
         static_cast<projected_surface *>(calloc(1, sizeof(*projected)));
-    if (!projected) {
+    if (!projected || !(projected->display = wlr_scene_buffer_create(parent, nullptr))) {
+        free(projected);
         view->owner->snapshot.failed = true;
         return nullptr;
     }
     projected->view = view;
     projected->scene_surface = surface;
-    projected->original_point_accepts_input = buffer->point_accepts_input;
+    projected->commit_seq = surface->surface->current.seq - 1;
+    projected->outputs.notify = projected_outputs;
+    projected->sample.notify = projected_sample;
+    projected->frame.notify = projected_frame;
+    wl_signal_add(&projected->display->events.outputs_update, &projected->outputs);
+    wl_signal_add(&projected->display->events.output_sample, &projected->sample);
+    wl_signal_add(&projected->display->events.frame_done, &projected->frame);
     projected->commit.notify = projected_surface_commit;
     projected->destroy.notify = projected_node_destroy;
+    projected->display_destroy.notify = projected_display_destroy;
+    wl_signal_add(&projected->display->node.events.destroy, &projected->display_destroy);
     wl_list_init(&projected->commit.link);
     if (surface->surface != view->toplevel->base->surface &&
         !surface_popup(view->owner, surface->surface)) {
@@ -578,7 +686,8 @@ static struct projected_surface *get_projected_surface(struct scene_view *view,
     wl_signal_add(&buffer->node.events.destroy, &projected->destroy);
     wl_list_insert(&view->projected_surfaces, &projected->link);
     buffer->node.data = projected;
-    buffer->point_accepts_input = projected_point_accepts_input;
+    projected->display->node.data = projected;
+    projected->display->point_accepts_input = projected_point_accepts_input;
     return projected;
 }
 
@@ -622,40 +731,20 @@ static void clip_projected_destination(struct wlr_box *destination, struct wlr_f
     source->height = destination->height * scale_y;
 }
 
-static void project_buffer(struct scene_view *view, struct wlr_scene_buffer *buffer,
-                           struct wlr_box clip, const struct wlr_box *destination_clip, int64_t x,
-                           int64_t y) {
-    const bool scaling = is_projected(view);
-    struct projected_surface *projected =
-        buffer->point_accepts_input == projected_point_accepts_input
-            ? static_cast<projected_surface *>(buffer->node.data)
-            : nullptr;
-    if (!scaling && !projected) {
-        return;
-    }
-    struct wlr_scene_surface *scene_surface = wlr_scene_surface_try_from_buffer(buffer);
-    if (!scene_surface) {
-        return;
-    }
-    struct wlr_surface *surface = scene_surface->surface;
+static void update_projected_geometry(struct projected_surface *projected,
+                                      const struct wlr_box &clip,
+                                      const struct wlr_box *destination_clip, int64_t x, int64_t y,
+                                      int64_t origin_x, int64_t origin_y, bool enabled) {
+    auto *surface = projected->scene_surface->surface;
+    auto *buffer = projected->display;
     const int width = surface->current.width, height = surface->current.height;
     struct seaside_scene_rect viewport = {clip.x, clip.y, clip.width, clip.height};
     struct wlr_box visible = !wlr_box_empty(&clip)
                                  ? intersection(viewport, x, y, width, height)
                                  : wlr_box{clamp_coordinate(x), clamp_coordinate(y), width, height};
-    if (scaling) {
-        projected = get_projected_surface(view, scene_surface);
-        if (!projected) {
-            return;
-        }
-    } else {
-        destroy_projected_surface(projected);
-    }
     if (wlr_box_empty(&visible)) {
-        if (scaling) {
-            projected->width = 0;
-            projected->height = 0;
-        }
+        projected->width = 0;
+        projected->height = 0;
         wlr_scene_node_set_enabled(&buffer->node, false);
         return;
     }
@@ -668,82 +757,229 @@ static void project_buffer(struct scene_view *view, struct wlr_scene_buffer *buf
     struct wlr_box destination = visible;
     pixman_region32_t opaque;
     pixman_region32_init(&opaque);
-    if (scaling) {
-        const struct window_projection mapping = view->projection;
-        destination.x = clamp_rounded_coordinate(mapping.x + round(visible.x * mapping.scale_x));
-        destination.y = clamp_rounded_coordinate(mapping.y + round(visible.y * mapping.scale_y));
-        destination.width = clamp_rounded_coordinate(
-            mapping.x + round(((double)visible.x + visible.width) * mapping.scale_x) -
-            destination.x);
-        destination.height = clamp_rounded_coordinate(
-            mapping.y + round(((double)visible.y + visible.height) * mapping.scale_y) -
-            destination.y);
-        clip_projected_destination(&destination, &crop, destination_clip);
-        projected->source = crop;
-        projected->width = destination.width;
-        projected->height = destination.height;
-        /* Fractional projection can put a filtering footprint across an
-         * opaque-region edge. Only mark a wholly opaque crop as opaque. */
-        const pixman_box32_t limits = {clamp_rounded_coordinate(floor(crop.x)),
-                                       clamp_rounded_coordinate(floor(crop.y)),
-                                       clamp_rounded_coordinate(ceil(crop.x + crop.width)),
-                                       clamp_rounded_coordinate(ceil(crop.y + crop.height))};
-        if (pixman_region32_contains_rectangle(&surface->opaque_region, &limits) ==
-                PIXMAN_REGION_IN &&
-            !wlr_box_empty(&destination)) {
-            pixman_region32_union_rect(&opaque, &opaque, 0, 0, destination.width,
-                                       destination.height);
-        }
-    } else {
-        pixman_region32_intersect_rect(&opaque, &surface->opaque_region, pixels.x, pixels.y,
-                                       pixels.width, pixels.height);
-        pixman_region32_translate(&opaque, -pixels.x, -pixels.y);
+    const struct window_projection mapping = projected->view->projection;
+    destination.x = clamp_rounded_coordinate(mapping.x + round(visible.x * mapping.scale_x));
+    destination.y = clamp_rounded_coordinate(mapping.y + round(visible.y * mapping.scale_y));
+    destination.width = clamp_rounded_coordinate(
+        mapping.x + round(((double)visible.x + visible.width) * mapping.scale_x) - destination.x);
+    destination.height = clamp_rounded_coordinate(
+        mapping.y + round(((double)visible.y + visible.height) * mapping.scale_y) - destination.y);
+    clip_projected_destination(&destination, &crop, destination_clip);
+    projected->source = crop;
+    projected->width = destination.width;
+    projected->height = destination.height;
+    /* Fractional projection can put a filtering footprint across an
+     * opaque-region edge. Only mark a wholly opaque crop as opaque. */
+    const pixman_box32_t limits = {clamp_rounded_coordinate(floor(crop.x)),
+                                   clamp_rounded_coordinate(floor(crop.y)),
+                                   clamp_rounded_coordinate(ceil(crop.x + crop.width)),
+                                   clamp_rounded_coordinate(ceil(crop.y + crop.height))};
+    if (pixman_region32_contains_rectangle(&surface->opaque_region, &limits) == PIXMAN_REGION_IN &&
+        !wlr_box_empty(&destination)) {
+        pixman_region32_union_rect(&opaque, &opaque, 0, 0, destination.width, destination.height);
     }
 
     const bool visible_pixels = !wlr_box_empty(&destination);
-    wlr_scene_node_set_enabled(&buffer->node, visible_pixels);
     if (visible_pixels) {
         const struct wlr_fbox source = cropped_source(surface, &crop);
         wlr_scene_buffer_set_source_box(buffer, &source);
         wlr_scene_buffer_set_opaque_region(buffer, &opaque);
         wlr_scene_buffer_set_dest_size(buffer, destination.width, destination.height);
-        wlr_scene_node_set_position(&buffer->node, clamp_coordinate((int64_t)destination.x - x),
-                                    clamp_coordinate((int64_t)destination.y - y));
+        wlr_scene_node_set_position(&buffer->node, clamp_coordinate(destination.x - origin_x),
+                                    clamp_coordinate(destination.y - origin_y));
     }
+    wlr_scene_node_set_enabled(&buffer->node, enabled && visible_pixels);
     pixman_region32_fini(&opaque);
 }
 
-static void project_surface_tree(struct scene_view *view, struct wlr_scene_node *node,
-                                 struct wlr_box clip, const struct wlr_box *destination_clip,
-                                 int64_t x, int64_t y) {
-    if (node->type == WLR_SCENE_NODE_BUFFER) {
-        project_buffer(view, wlr_scene_buffer_from_node(node), clip, destination_clip, x, y);
-    } else if (node->type == WLR_SCENE_NODE_TREE) {
-        struct wlr_scene_node *child;
-        wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link) {
-            project_surface_tree(view, child, clip, destination_clip, x + node->x, y + node->y);
+// wlroots 0.20 intersects buffer damage with an integer pixman rectangle.
+// For a crop, retain the final fractional texel and the filter footprint on
+// either side. Work in the output's transformed pixel space, as for cursor
+// damage; the scene output maps that region to its buffer and damage history.
+static void damage_projected_crop(struct projected_surface *p) {
+    auto *surface = p->scene_surface->surface;
+    auto *display = p->display;
+    const int width = surface->current.buffer_width, height = surface->current.buffer_height;
+    const wlr_fbox full{0, 0, static_cast<double>(width), static_cast<double>(height)};
+    int lx, ly;
+    if (wlr_fbox_equal(&display->src_box, &full) || !display->primary_output ||
+        !pixman_region32_not_empty(&surface->buffer_damage) ||
+        !wlr_scene_node_coords(&display->node, &lx, &ly)) {
+        return;
+    }
+    wlr_fbox crop;
+    wlr_fbox_transform(&crop, &display->src_box, display->transform, width, height);
+    pixman_region32_t oriented;
+    pixman_region32_init(&oriented);
+    wlr_region_transform(&oriented, &surface->buffer_damage, display->transform, width, height);
+    int count;
+    const auto *rects = pixman_region32_rectangles(&oriented, &count);
+    wlr_scene_output *viewport;
+    wl_list_for_each(viewport, &p->view->owner->scene->outputs, link) {
+        auto *output = viewport->output;
+        int ow, oh;
+        wlr_output_transformed_resolution(output, &ow, &oh);
+        const double left = round((static_cast<double>(lx) - viewport->x) * output->scale);
+        const double top = round((static_cast<double>(ly) - viewport->y) * output->scale);
+        const double right =
+            round((static_cast<double>(lx) + p->width - viewport->x) * output->scale);
+        const double bottom =
+            round((static_cast<double>(ly) + p->height - viewport->y) * output->scale);
+        const double sx = (right - left) / crop.width, sy = (bottom - top) / crop.height;
+        pixman_region32_t damage;
+        pixman_region32_init(&damage);
+        for (int i = 0; i < count; ++i) {
+            const auto &r = rects[i];
+            // Pixman rounds both the crop origin and its extent. Allow for
+            // their combined one-texel shift and half a texel of filtering.
+            constexpr double footprint = 1.5;
+            const double x1 = fmax(0, fmax(left, floor(left + (r.x1 - footprint - crop.x) * sx)));
+            const double y1 = fmax(0, fmax(top, floor(top + (r.y1 - footprint - crop.y) * sy)));
+            const double x2 = fmin(ow, fmin(right, ceil(left + (r.x2 + footprint - crop.x) * sx)));
+            const double y2 = fmin(oh, fmin(bottom, ceil(top + (r.y2 + footprint - crop.y) * sy)));
+            if (x2 > x1 && y2 > y1) {
+                pixman_region32_union_rect(&damage, &damage, x1, y1, x2 - x1, y2 - y1);
+            }
+        }
+        if (pixman_region32_not_empty(&damage)) {
+            pixman_region32_t visible;
+            pixman_region32_init(&visible);
+            pixman_region32_copy(&visible, &display->node.WLR_PRIVATE.visible);
+            pixman_region32_translate(&visible, -viewport->x, -viewport->y);
+            wlr_region_scale(&visible, &visible, output->scale);
+            pixman_region32_intersect(&damage, &damage, &visible);
+            pixman_region32_fini(&visible);
+        }
+        if (pixman_region32_not_empty(&damage)) {
+            wlr_output_event_damage event{output, &damage};
+            wl_signal_emit_mutable(&output->events.damage, &event);
+        }
+        pixman_region32_fini(&damage);
+    }
+    pixman_region32_fini(&oriented);
+}
+
+static void update_projected_buffer(struct projected_surface *p) {
+    auto *surface = p->scene_surface->surface;
+    auto *native = p->scene_surface->buffer;
+    auto *buffer = p->display;
+    wlr_scene_buffer_set_transform(buffer, native->transform);
+    wlr_scene_buffer_set_opacity(buffer, native->opacity);
+    wlr_scene_buffer_set_transfer_function(buffer, native->transfer_function);
+    wlr_scene_buffer_set_primaries(buffer, native->primaries);
+    wlr_scene_buffer_set_color_encoding(buffer, native->color_encoding);
+    wlr_scene_buffer_set_color_range(buffer, native->color_range);
+
+    if (surface->current.seq == p->commit_seq) {
+        return;
+    }
+    p->commit_seq = surface->current.seq;
+    const bool attach = (surface->current.committed & WLR_SURFACE_STATE_BUFFER) != 0;
+    if (surface->buffer && (attach || pixman_region32_not_empty(&surface->buffer_damage) ||
+                            &surface->buffer->base != buffer->buffer)) {
+        wlr_scene_buffer_set_buffer_options options{};
+        options.damage = &surface->buffer_damage;
+        if (auto *sync = wlr_linux_drm_syncobj_v1_get_surface_state(surface)) {
+            options.wait_timeline = sync->acquire_timeline;
+            options.wait_point = sync->acquire_point;
+        }
+        wlr_scene_buffer_set_buffer_with_options(buffer, &surface->buffer->base, &options);
+        damage_projected_crop(p);
+    } else if (!surface->buffer) {
+        wlr_scene_buffer_set_buffer(buffer, nullptr);
+    }
+
+    if (buffer->primary_output && !wl_list_empty(&surface->current.frame_callback_list)) {
+        // Use the same pacing output as the scene-surface frame_done handler.
+        wlr_output *fastest = nullptr;
+        wlr_surface_output *entered;
+        wl_list_for_each(entered, &surface->current_outputs, link) {
+            if (!fastest || entered->output->refresh > fastest->refresh) {
+                fastest = entered->output;
+            }
+        }
+        if (fastest) {
+            wlr_output_schedule_frame(fastest);
         }
     }
 }
 
-static void project_tree(struct scene_view *view, struct wlr_scene_node *node, struct wlr_box clip,
-                         const struct wlr_box *destination_clip) {
-    int64_t x, y;
-    source_node_position(view, &node->parent->node, &x, &y);
-    project_surface_tree(view, node, clip, destination_clip, x, y);
+struct projection_walk {
+    struct scene_view *view;
+    struct wlr_scene_tree *display;
+    struct wlr_box clip;
+    const struct wlr_box *destination_clip;
+    int64_t origin_x, origin_y;
+    struct wlr_scene_node *previous;
+};
+
+static void project_surface_tree(struct projection_walk &walk, struct wlr_scene_node *node,
+                                 int64_t x, int64_t y, bool enabled) {
+    enabled = enabled && node->enabled;
+    if (node->type == WLR_SCENE_NODE_BUFFER) {
+        auto *surface = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
+        auto *p = get_projected_surface(walk.view, surface, walk.display);
+        if (p) {
+            if (walk.previous) {
+                wlr_scene_node_place_above(&p->display->node, walk.previous);
+            } else {
+                wlr_scene_node_lower_to_bottom(&p->display->node);
+            }
+            walk.previous = &p->display->node;
+            update_projected_geometry(p, walk.clip, walk.destination_clip, x, y, walk.origin_x,
+                                      walk.origin_y, enabled);
+            update_projected_buffer(p);
+        }
+    } else if (node->type == WLR_SCENE_NODE_TREE) {
+        struct wlr_scene_node *child;
+        wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link) {
+            project_surface_tree(walk, child, x + node->x, y + node->y, enabled);
+        }
+    }
+}
+
+static void project_tree(struct scene_view *view, struct projection_branches &branches,
+                         struct wlr_box clip, const struct wlr_box *destination_clip) {
+    if (!is_projected(view)) {
+        if (branches.display) {
+            wlr_scene_node *child;
+            wl_list_for_each(child, &branches.display->children, link) {
+                restore_native_feedback(static_cast<projected_surface *>(child->data));
+            }
+            wlr_scene_node_destroy(&branches.display->node);
+            branches.display = nullptr;
+            wlr_scene_node_set_enabled(&branches.native->node, true);
+        }
+        return;
+    }
+    auto *root = branches.native->node.parent;
+    if (!branches.display) {
+        branches.display = wlr_scene_tree_create(root);
+        if (!branches.display) {
+            view->owner->snapshot.failed = true;
+            return;
+        }
+        wlr_scene_node_set_enabled(&branches.native->node, false);
+    }
+    projection_walk walk{view, branches.display, clip, destination_clip, 0, 0, nullptr};
+    source_node_position(view, &root->node, &walk.origin_x, &walk.origin_y);
+    struct wlr_scene_node *child;
+    wl_list_for_each(child, &branches.native->children, link) {
+        project_surface_tree(walk, child, walk.origin_x, walk.origin_y, true);
+    }
 }
 
 static void project_view_surfaces(struct scene_view *view) {
-    if (!is_projected(view) && wl_list_empty(&view->projected_surfaces)) {
+    if (!is_projected(view) && !view->branches.display) {
         return;
     }
     const struct wlr_box *resize_clip =
         wlr_box_empty(&view->resize_clip) ? nullptr : &view->resize_clip;
-    project_tree(view, &view->xdg_tree->node, view->source_clip, resize_clip);
+    project_tree(view, view->branches, view->source_clip, resize_clip);
     struct scene_popup *popup;
     wl_list_for_each(popup, &view->owner->popups, link) {
         if (popup->view == view) {
-            project_tree(view, &popup->surface_tree->node, popup->source_clip, nullptr);
+            project_tree(view, popup->branches, popup->source_clip, nullptr);
         }
     }
 }
@@ -1288,9 +1524,13 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     wl_list_init(&view->projected_surfaces);
     view->tree = wlr_scene_tree_create(scene->windows);
     if (view->tree) {
-        view->xdg_tree = wlr_scene_xdg_surface_create(view->tree, toplevel->base);
+        view->xdg_tree = wlr_scene_tree_create(view->tree);
     }
-    if (!view->tree || !view->xdg_tree) {
+    if (view->xdg_tree) {
+        view->branches.native = wlr_scene_tree_create(view->xdg_tree);
+    }
+    if (!view->branches.native ||
+        !wlr_scene_xdg_surface_create(view->branches.native, toplevel->base)) {
         if (view->tree) {
             wlr_scene_node_destroy(&view->tree->node);
         }
@@ -1482,10 +1722,14 @@ static void new_popup(struct wl_listener *listener, void *data) noexcept {
     if (popup) {
         popup->tree = wlr_scene_tree_create(parent_tree);
         if (popup->tree) {
-            popup->surface_tree = wlr_scene_subsurface_tree_create(popup->tree, xdg->base->surface);
+            popup->surface_tree = wlr_scene_tree_create(popup->tree);
+        }
+        if (popup->surface_tree) {
+            popup->branches.native = wlr_scene_tree_create(popup->surface_tree);
         }
     }
-    if (!popup || !popup->surface_tree) {
+    if (!popup || !popup->branches.native ||
+        !wlr_scene_subsurface_tree_create(popup->branches.native, xdg->base->surface)) {
         if (popup && popup->tree) {
             wlr_scene_node_destroy(&popup->tree->node);
         }
@@ -2808,7 +3052,7 @@ static bool exact_surface_at(struct seaside_scene_bridge *scene, double x, doubl
         if (projected->scene_surface->surface == target->surface && projected->width > 0 &&
             projected->height > 0) {
             int lx, ly;
-            wlr_scene_node_coords(&projected->scene_surface->buffer->node, &lx, &ly);
+            wlr_scene_node_coords(&projected->display->node, &lx, &ly);
             target->sx = x - lx;
             target->sy = y - ly;
             projected_surface_coords(projected, &target->sx, &target->sy);
@@ -3088,13 +3332,12 @@ bool seaside_scene_window_at(struct seaside_scene_bridge *scene, double x, doubl
     if (node->type != WLR_SCENE_NODE_BUFFER) {
         return false;
     }
-    struct wlr_scene_surface *surface =
-        wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
+    auto *surface = seaside_scene_buffer_surface(wlr_scene_buffer_from_node(node));
     if (!surface) {
         return false;
     }
+    target->surface = surface;
     target->id = view->id;
-    target->surface = surface->surface;
     return true;
 }
 

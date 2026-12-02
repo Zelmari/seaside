@@ -36,6 +36,22 @@ static_assert(std::is_standard_layout_v<part3_output>);
 static void output_commit(struct wl_listener *listener, void *data) noexcept {
     struct part3_output *observer = wl_container_of(listener, observer, commit);
     const auto *event = static_cast<const wlr_output_event_commit *>(data);
+    if ((event->state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
+        pixman_region32_not_empty(&event->state->damage)) {
+        auto &snapshot = observer->snapshot;
+        ++snapshot.damaged_frames;
+        const auto *bounds = pixman_region32_extents(&event->state->damage);
+        snapshot.damage_left = bounds->x1;
+        snapshot.damage_top = bounds->y1;
+        snapshot.damage_right = bounds->x2;
+        snapshot.damage_bottom = bounds->y2;
+        int count;
+        const auto *rects = pixman_region32_rectangles(&event->state->damage, &count);
+        for (int i = 0; i < count; ++i) {
+            snapshot.damaged_pixels +=
+                static_cast<unsigned>((rects[i].x2 - rects[i].x1) * (rects[i].y2 - rects[i].y1));
+        }
+    }
     if (!(event->state->committed & WLR_OUTPUT_STATE_BUFFER)) {
         return;
     }
@@ -56,6 +72,7 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
         black = false;
         client = false;
     } else {
+        uint64_t hash = 14695981039346656037ull;
         const unsigned width = (unsigned)(CLIENT_WIDTH * observer->output->scale + 0.5f);
         const unsigned height = (unsigned)(CLIENT_HEIGHT * observer->output->scale + 0.5f);
         for (unsigned y = 0; y < OUTPUT_HEIGHT; y++) {
@@ -64,6 +81,7 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                 memcpy(&pixel, (const unsigned char *)pixels + y * stride + x * sizeof(pixel),
                        sizeof(pixel));
                 pixel &= 0xFFFFFF;
+                hash = (hash ^ pixel) * 1099511628211ull;
                 if (observer->sample_pixel && x == observer->sample_x && y == observer->sample_y) {
                     observer->sample.frames++;
                     observer->sample.rgb = pixel;
@@ -73,6 +91,7 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                 client = client && pixel == expected;
             }
         }
+        observer->snapshot.pixel_hash = hash;
     }
     wlr_buffer_end_data_ptr_access(buffer);
     if (black) {
@@ -150,6 +169,14 @@ void part3_output_allow_scanout(struct part3_output *output) {
         wlr_output_lock_attach_render(output->output, false);
         output->render_locked = false;
     }
+}
+
+void part3_output_damage_whole(struct part3_output *output) {
+    pixman_region32_t damage;
+    pixman_region32_init_rect(&damage, 0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+    wlr_output_event_damage event{output->output, &damage};
+    wl_signal_emit_mutable(&output->output->events.damage, &event);
+    pixman_region32_fini(&damage);
 }
 
 bool part3_output_set_scale(struct part3_output *output, float scale) {

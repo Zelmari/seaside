@@ -653,6 +653,13 @@ class Connection {
         return queue_buffer(client, client.surface, nullptr, 0, width, height, rgb);
     }
 
+    bool paint_patch(Client &client, wl_surface *surface, int width, int height,
+                     std::uint32_t background, WindowRect patch, std::uint32_t color) {
+        return queue_buffer(client, surface, nullptr, 0, width, height, background, &patch,
+                            color) &&
+               roundtrip(client);
+    }
+
     bool attach_configured(Client &client, std::uint32_t rgb = 0) {
         return attach(client, client.configured.width, client.configured.height, true, rgb);
     }
@@ -709,7 +716,8 @@ class Connection {
     }
 
     bool queue_buffer(Client &client, wl_surface *surface, xdg_surface *xdg, std::uint32_t serial,
-                      int width, int height, std::uint32_t rgb) {
+                      int width, int height, std::uint32_t rgb, const WindowRect *patch = nullptr,
+                      std::uint32_t patch_color = 0) {
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
             return false;
         }
@@ -723,7 +731,7 @@ class Connection {
             close(fd);
             return false;
         }
-        if (rgb) {
+        if (rgb || patch) {
             void *data =
                 mmap(nullptr, static_cast<std::size_t>(length), PROT_WRITE, MAP_SHARED, fd, 0);
             if (data == MAP_FAILED) {
@@ -731,6 +739,12 @@ class Connection {
                 return false;
             }
             std::fill_n(static_cast<std::uint32_t *>(data), width * height, rgb);
+            if (patch) {
+                for (int y = patch->y; y < patch->y + patch->height; ++y) {
+                    auto *row = static_cast<std::uint32_t *>(data) + y * width;
+                    std::fill_n(row + patch->x, patch->width, patch_color);
+                }
+            }
             munmap(data, static_cast<std::size_t>(length));
         }
         auto *pool = wl_shm_create_pool(client.shm, fd, length);
@@ -742,7 +756,8 @@ class Connection {
             xdg_surface_ack_configure(xdg, serial);
         }
         wl_surface_attach(surface, buffer, 0, 0);
-        wl_surface_damage_buffer(surface, 0, 0, width, height);
+        const auto damage = patch ? *patch : WindowRect{0, 0, width, height};
+        wl_surface_damage_buffer(surface, damage.x, damage.y, damage.width, damage.height);
         wl_surface_commit(surface);
         wl_buffer_destroy(buffer);
         return true;
@@ -1205,6 +1220,16 @@ bool wait_pixel(Connection &connection, Client &client, part3_output *output, un
                      expected, pixel.rgb, pixel.frames);
     }
     return ready;
+}
+
+bool matches_full_repaint(Connection &connection, Client &client, part3_output *output) {
+    const auto partial = part3_output_get_snapshot(output);
+    part3_output_damage_whole(output);
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output).damaged_frames > partial.damaged_frames;
+    }));
+    REQUIRE(part3_output_get_snapshot(output).pixel_hash == partial.pixel_hash);
+    return true;
 }
 
 bool run_edge_drag(const Fixture &fixture) {
@@ -2700,6 +2725,7 @@ bool run_fullscreen_aspect(const Fixture &fixture) {
     REQUIRE(scene.window_at(65, 45, target) && target.id == id &&
             target.surface == scene.window_surface(id) && target.sx == 20 && target.sy == 30);
     REQUIRE(scene.window_at(32, 45, target) && target.sx == -2 && target.sy == 30);
+    const auto before_input = part3_output_get_snapshot(output.get());
     auto *input = wl_compositor_create_region(client.compositor);
     wl_region_add(input, 10, 20, 25, 25);
     wl_surface_set_input_region(client.surface, input);
@@ -2715,6 +2741,61 @@ bool run_fullscreen_aspect(const Fixture &fixture) {
     target = {};
     REQUIRE(scene.window_at(83, 6, target) && target.id == id &&
             target.surface != scene.window_surface(id) && target.sx == 2 && target.sy == 2);
+
+    // Wait through a presentation opportunity without scheduling a pixel sample.
+    const auto frames = client.frames;
+    wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.wait(client, [&] { return client.frames > frames; }));
+    const auto after_input = part3_output_get_snapshot(output.get());
+    std::printf("projected input/callback: %u damaged commits, %u pixels\n",
+                after_input.damaged_frames - before_input.damaged_frames,
+                after_input.damaged_pixels - before_input.damaged_pixels);
+    REQUIRE(after_input.damaged_frames == before_input.damaged_frames &&
+            after_input.pixel_hash == before_input.pixel_hash);
+
+    REQUIRE(connection.paint_patch(client, client.surface, 60, 60, green, {20, 30, 4, 4}, red));
+    REQUIRE(wait_pixel(connection, client, output.get(), 68, 48, red));
+    const auto painted = part3_output_get_snapshot(output.get());
+    std::printf("projected patch: %u damaged commits, %u pixels [%d,%d .. %d,%d)\n",
+                painted.damaged_frames - after_input.damaged_frames,
+                painted.damaged_pixels - after_input.damaged_pixels, painted.damage_left,
+                painted.damage_top, painted.damage_right, painted.damage_bottom);
+    REQUIRE(painted.damaged_frames == after_input.damaged_frames + 1);
+    REQUIRE(painted.damage_left >= 63 && painted.damage_left <= 65 && painted.damage_top >= 43 &&
+            painted.damage_top <= 45 && painted.damage_right >= 71 && painted.damage_right <= 73 &&
+            painted.damage_bottom >= 51 && painted.damage_bottom <= 53);
+    REQUIRE(wait_pixel(connection, client, output.get(), 72, 52, green));
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+
+    const auto before_child = part3_output_get_snapshot(output.get());
+    REQUIRE(connection.paint_patch(client, child.surface, 8, 8, blue, {2, 2, 4, 4}, red));
+    REQUIRE(wait_pixel(connection, client, output.get(), 86, 9, red));
+    const auto child_patch = part3_output_get_snapshot(output.get());
+    std::printf("desync child patch: %u damaged commits, %u pixels [%d,%d .. %d,%d)\n",
+                child_patch.damaged_frames - before_child.damaged_frames,
+                child_patch.damaged_pixels - before_child.damaged_pixels, child_patch.damage_left,
+                child_patch.damage_top, child_patch.damage_right, child_patch.damage_bottom);
+    REQUIRE(child_patch.damaged_frames == before_child.damaged_frames + 1 &&
+            child_patch.damage_left >= 81 && child_patch.damage_left <= 83 &&
+            child_patch.damage_right >= 89 && child_patch.damage_right <= 91 &&
+            child_patch.damage_top >= 4 && child_patch.damage_top <= 6 &&
+            child_patch.damage_bottom >= 12 && child_patch.damage_bottom <= 14);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+
+    wl_subsurface_place_below(child.role, client.surface);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client) &&
+            wait_pixel(connection, client, output.get(), 86, 9, green));
+    wl_subsurface_place_above(child.role, client.surface);
+    wl_subsurface_set_position(child.role, 14, 2);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client) &&
+            wait_pixel(connection, client, output.get(), 62, 9, red));
+    wl_subsurface_set_position(child.role, 30, 2);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client) &&
+            wait_pixel(connection, client, output.get(), 62, 9, green));
 
     Popup popup;
     REQUIRE(connection.open_popup(client, popup));
@@ -2749,6 +2830,90 @@ bool run_fullscreen_aspect(const Fixture &fixture) {
     REQUIRE(connection.attach_configured(client, green));
     REQUIRE(hit(scene, ordinary, id));
     REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
+bool run_fitted_damage(const Fixture &fixture) {
+    auto output = fixture.output();
+    auto *handle = part3_output_handle(output.get());
+    REQUIRE(handle && fixture.desktop.add_output(handle, "HEADLESS-1", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client));
+    REQUIRE(connection.attach(client, 48, 32, true, green));
+    const auto id = fixture.desktop.windows().focused_window().value();
+    seaside_scene_window_placement placement{};
+    placement.geometry = {5, 5, 120, 80};
+    placement.output = {0, 0, 160, 90};
+    placement.clip = {10, 5, 49, 80};
+    placement.visible = placement.tiled = placement.fit_resize_buffer = true;
+    fixture.scene.place_window(id, placement);
+    REQUIRE(wait_pixel(connection, client, output.get(), 58, 32, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), 59, 32, 0));
+    const auto before = part3_output_get_snapshot(output.get());
+
+    auto *input = wl_compositor_create_region(client.compositor);
+    wl_region_add(input, 20, 10, 4, 4);
+    wl_surface_set_input_region(client.surface, input);
+    wl_region_destroy(input);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client));
+    seaside_scene_target target{};
+    REQUIRE(!fixture.scene.window_at(30, 32, target));
+    REQUIRE(fixture.scene.window_at(58, 32, target) && target.id == id);
+    const auto frames = client.frames;
+    wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.wait(client, [&] { return client.frames > frames; }));
+    REQUIRE(part3_output_get_snapshot(output.get()).damaged_frames == before.damaged_frames);
+
+    // 49 destination pixels cover [2, 21.6) source texels. The last
+    // contributing column is lost if the crop width is truncated to 19.
+    REQUIRE(connection.paint_patch(client, client.surface, 48, 32, green, {21, 10, 1, 3}, red));
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output.get()).damaged_frames > before.damaged_frames;
+    }));
+    const auto patch = part3_output_get_snapshot(output.get());
+    std::printf("fitted crop edge: %u damaged commits, %u pixels [%d,%d .. %d,%d)\n",
+                patch.damaged_frames - before.damaged_frames,
+                patch.damaged_pixels - before.damaged_pixels, patch.damage_left, patch.damage_top,
+                patch.damage_right, patch.damage_bottom);
+    REQUIRE(patch.damaged_frames == before.damaged_frames + 1 && patch.damage_left >= 50 &&
+            patch.damage_right == 59 && patch.damage_top >= 24 && patch.damage_bottom <= 43 &&
+            patch.pixel_hash != before.pixel_hash);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+    placement.clip = placement.output;
+    fixture.scene.place_window(id, placement);
+    REQUIRE(wait_pixel(connection, client, output.get(), 102, 32, green));
+
+    wl_surface_set_buffer_transform(client.surface, WL_OUTPUT_TRANSFORM_90);
+    wl_surface_set_buffer_scale(client.surface, 2);
+    REQUIRE(connection.attach(client, 64, 96, false, green));
+    REQUIRE(part3_output_set_scale(output.get(), 1.25F) &&
+            part3_output_set_transform(output.get(), WL_OUTPUT_TRANSFORM_90) &&
+            fixture.desktop.update_output(handle, {0, 0, 72, 128}));
+    placement.output = {0, 0, 72, 128};
+    placement.clip = {10, 5, 49, 80};
+    fixture.scene.place_window(id, placement);
+    auto initial_frames = part3_output_get_snapshot(output.get()).damaged_frames;
+    part3_output_damage_whole(output.get());
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output.get()).damaged_frames > initial_frames;
+    }));
+    const auto before_rotated = part3_output_get_snapshot(output.get());
+    // Buffer transform 90 and scale 2 map this to the same surface-local patch.
+    REQUIRE(connection.paint_patch(client, client.surface, 64, 96, green, {20, 52, 6, 2}, red));
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output.get()).damaged_frames >
+               before_rotated.damaged_frames;
+    }));
+    const auto rotated = part3_output_get_snapshot(output.get());
+    std::printf("rotated/scaled fitted crop: %u pixels [%d,%d .. %d,%d)\n",
+                rotated.damaged_pixels - before_rotated.damaged_pixels, rotated.damage_left,
+                rotated.damage_top, rotated.damage_right, rotated.damage_bottom);
+    REQUIRE(rotated.pixel_hash != before_rotated.pixel_hash &&
+            rotated.damaged_pixels - before_rotated.damaged_pixels < 200);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
     return true;
 }
 
@@ -4182,7 +4347,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && scenario == "fullscreen-aspect") {
         config.window.tiling = false;
-        return run_fixture(config, run_fullscreen_aspect) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_fixture(config, run_fullscreen_aspect) && run_fixture(config, run_fitted_damage)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "fullscreen-confinement") {
         config.window.tiling = false;
