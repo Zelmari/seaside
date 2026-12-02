@@ -99,7 +99,8 @@ struct TtyInputState {
     struct wl_listener cursor_surface_destroy;
     struct wlr_surface *cursor_surface;
     struct wlr_drm_syncobj_timeline_waiter cursor_waiter;
-    bool waiting_for_cursor;
+    struct wlr_drm_syncobj_timeline *cursor_wait_timeline;
+    uint64_t cursor_wait_point;
     int32_t cursor_hotspot_x, cursor_hotspot_y;
     struct wl_listener pointer_grab_begin;
     struct wl_listener pointer_grab_end;
@@ -526,9 +527,10 @@ static void track_constraint_region(void *data, enum wl_protocol_logger_type dir
 }
 
 static void cancel_cursor_wait(TtyInputState *input) {
-    if (input->waiting_for_cursor) {
+    if (input->cursor_wait_timeline) {
         wlr_drm_syncobj_timeline_waiter_finish(&input->cursor_waiter);
-        input->waiting_for_cursor = false;
+        wlr_drm_syncobj_timeline_unref(input->cursor_wait_timeline);
+        input->cursor_wait_timeline = nullptr;
     }
 }
 
@@ -536,35 +538,47 @@ static void apply_cursor_surface(TtyInputState *input, bool unchanged_pixels);
 
 static void cursor_ready(wlr_drm_syncobj_timeline_waiter *waiter) noexcept {
     TtyInputState *input = wl_container_of(waiter, input, cursor_waiter);
+    cancel_cursor_wait(input);
     // The protocol object may have gone away without a replacement attachment.
     apply_cursor_surface(input, false);
 }
 
 static void apply_cursor_surface(TtyInputState *input, bool unchanged_pixels) {
-    cancel_cursor_wait(input);
     auto *surface = input->cursor_surface;
+    wlr_linux_drm_syncobj_surface_v1_state *sync = nullptr;
     if (surface && wlr_surface_has_buffer(surface)) {
         if (seaside_wlr_surface_waits_for_sync_replacement(surface)) {
+            cancel_cursor_wait(input);
             input->observer->cursor_shape(nullptr);
             return;
         }
-        auto *sync = wlr_linux_drm_syncobj_v1_get_surface_state(surface);
-        if (sync && sync->acquire_timeline) {
-            bool ready = false;
-            if (!wlr_drm_syncobj_timeline_check(sync->acquire_timeline, sync->acquire_point,
-                                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready)) {
-                input->observer->cursor_shape(nullptr);
-                return;
+        sync = wlr_linux_drm_syncobj_v1_get_surface_state(surface);
+    }
+    if (input->cursor_wait_timeline && sync &&
+        sync->acquire_timeline == input->cursor_wait_timeline &&
+        sync->acquire_point == input->cursor_wait_point) {
+        // Replacing an attachment or leaving the surface cancels its wait.
+        // Metadata and hotspot changes are sampled once, when this point signals.
+        return;
+    }
+    cancel_cursor_wait(input);
+    if (sync && sync->acquire_timeline) {
+        bool ready = false;
+        if (!wlr_drm_syncobj_timeline_check(sync->acquire_timeline, sync->acquire_point,
+                                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready)) {
+            input->observer->cursor_shape(nullptr);
+            return;
+        }
+        if (!ready) {
+            auto *loop = wl_display_get_event_loop(input->seat->display);
+            // Zero waits for signalling, not merely fence materialization.
+            if (wlr_drm_syncobj_timeline_waiter_init(&input->cursor_waiter, sync->acquire_timeline,
+                                                     sync->acquire_point, 0, loop, cursor_ready)) {
+                input->cursor_wait_timeline = wlr_drm_syncobj_timeline_ref(sync->acquire_timeline);
+                input->cursor_wait_point = sync->acquire_point;
             }
-            if (!ready) {
-                auto *loop = wl_display_get_event_loop(input->seat->display);
-                // Zero waits for signalling, not merely fence materialization.
-                input->waiting_for_cursor = wlr_drm_syncobj_timeline_waiter_init(
-                    &input->cursor_waiter, sync->acquire_timeline, sync->acquire_point, 0, loop,
-                    cursor_ready);
-                input->observer->cursor_shape(nullptr);
-                return;
-            }
+            input->observer->cursor_shape(nullptr);
+            return;
         }
     }
     input->observer->cursor_surface(surface, input->cursor_hotspot_x, input->cursor_hotspot_y,
@@ -609,6 +623,9 @@ static void handle_cursor_surface_commit(struct wl_listener *listener, void *dat
     (void)data;
     TtyInputState *input = wl_container_of(listener, input, cursor_surface_commit);
     struct wlr_surface *surface = input->cursor_surface;
+    if (surface->current.committed & WLR_SURFACE_STATE_BUFFER) {
+        cancel_cursor_wait(input);
+    }
     input->cursor_hotspot_x = offset_hotspot(input->cursor_hotspot_x, surface->current.dx);
     input->cursor_hotspot_y = offset_hotspot(input->cursor_hotspot_y, surface->current.dy);
     // A new attachment can reuse the very same wl_buffer. Only known metadata
@@ -671,7 +688,7 @@ static void handle_cursor_shapes_destroy(struct wl_listener *listener, void *dat
 void TtyInput::cursor_presented(struct wlr_output *output, const struct timespec *when) noexcept {
     auto *input = state_.get();
     struct wlr_surface *surface = input->cursor_surface;
-    if (!surface || !output || !when || input->waiting_for_cursor) {
+    if (!surface || !output || !when || input->cursor_wait_timeline) {
         return;
     }
     struct wlr_surface_output *entry, *next;

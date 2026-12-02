@@ -1106,10 +1106,35 @@ static void exercise_wayland_cursor(void) {
     wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, cursor, 7, 8);
     round_trip(server, left.display);
     check(capture_test_fence_pending(), "restoring the explicit cursor did not wait");
+    const auto arms = capture_test_waiter_arms();
+    const unsigned waiting_requests = scene.cursor_requests;
+    for (int x = 0; x < 32; ++x) {
+        wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, cursor, x, 8);
+        wl_surface_commit(cursor);
+    }
+    round_trip(server, left.display);
+    check(capture_test_waiter_arms() == arms && scene.cursor_requests == waiting_requests,
+          "hotspot and metadata churn rearmed or reapplied an unsignalled cursor");
     capture_test_complete_fence();
-    check(!capture_test_fence_pending() && scene.last_cursor_surface && scene.hotspot_x == 7 &&
-              scene.hotspot_y == 8 && !scene.unchanged_cursor_pixels,
+    check(!capture_test_fence_pending() && scene.last_cursor_surface && scene.hotspot_x == 31 &&
+              scene.hotspot_y == 8 && !scene.unchanged_cursor_pixels &&
+              scene.cursor_requests == waiting_requests + 1,
           "signalled cursor was not applied at the current hotspot without another commit");
+    capture_test_set_acquire_point(2);
+    wl_surface_attach(cursor, left.buffer, 0, 0);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    capture_test_set_acquire_point(3);
+    wl_surface_attach(cursor, left.buffer, 1, 0);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(capture_test_waiter_arms() == arms + 2, "replacement did not wait for its own acquire");
+    capture_test_signal_point(2);
+    check(capture_test_fence_pending() && !scene.last_cursor_surface,
+          "superseded acquire displayed the replaced attachment");
+    capture_test_signal_point(3);
+    check(!capture_test_fence_pending() && scene.last_cursor_surface && scene.hotspot_x == 30,
+          "replacement cursor was not displayed at its own acquire");
     capture_test_disable_fences(renderer);
     wl_surface_commit(cursor);
     round_trip(server, left.display);

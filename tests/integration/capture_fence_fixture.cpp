@@ -21,6 +21,8 @@ static constinit wlr_linux_drm_syncobj_surface_v1_state surface_state = [] {
 static struct wlr_drm_syncobj_timeline_waiter *pending;
 static wlr_drm_syncobj_timeline_ready_callback completed;
 static bool enabled, signalled;
+static unsigned arms;
+static uint64_t waiting_point;
 
 static void require(bool condition) noexcept {
     if (!condition) {
@@ -46,6 +48,21 @@ void capture_test_complete_fence(void) {
     require(pending);
     signalled = true;
     completed(pending);
+}
+
+unsigned capture_test_waiter_arms() {
+    return arms;
+}
+
+void capture_test_set_acquire_point(uint64_t point) {
+    surface_state.acquire_point = point;
+    signalled = false;
+}
+
+void capture_test_signal_point(uint64_t point) {
+    if (pending && waiting_point == point) {
+        capture_test_complete_fence();
+    }
 }
 
 extern "C" {
@@ -81,6 +98,8 @@ bool __wrap_wlr_drm_syncobj_timeline_waiter_init(struct wlr_drm_syncobj_timeline
                                                  wlr_drm_syncobj_timeline_ready_callback callback) {
     require(enabled && timeline == &fence && point && flags == 0 && loop && !pending);
     signalled = false;
+    ++arms;
+    waiting_point = point;
     completed = callback;
     pending = waiter;
     return true;
