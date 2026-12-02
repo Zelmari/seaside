@@ -15,6 +15,7 @@ static struct wlr_drm_syncobj_timeline fence;
 static constinit wlr_linux_drm_syncobj_surface_v1_state surface_state = [] {
     wlr_linux_drm_syncobj_surface_v1_state value{};
     value.acquire_timeline = &fence;
+    value.acquire_point = 1;
     return value;
 }();
 static struct wlr_drm_syncobj_timeline_waiter *pending;
@@ -28,6 +29,7 @@ static void require(bool condition) noexcept {
 }
 
 void capture_test_enable_fences(struct wlr_renderer *renderer) {
+    signalled = false;
     enabled = renderer->features.timeline = true;
 }
 

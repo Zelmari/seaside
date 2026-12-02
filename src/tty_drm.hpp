@@ -152,6 +152,7 @@ class TtyDrm final : public DrmOutputControl {
     bool set_cursor_visible(bool visible) noexcept;
     // A null shape restores the arrow. A null surface hides the cursor.
     bool set_cursor_shape(const char *shape) noexcept;
+    // TtyInput passes the current surface only after its acquire point signals.
     bool set_cursor_surface(wlr_surface *surface, std::int32_t hotspot_x, std::int32_t hotspot_y,
                             bool unchanged_pixels) noexcept;
     bool move(seaside_pointer_motion kind, double x, double y) noexcept;

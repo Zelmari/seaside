@@ -1,6 +1,8 @@
+#include "../integration/capture_fence_fixture.hpp"
 #include "tty_input.hpp"
 #include "wl_array_span.hpp"
 #include "wlr_compat.hpp"
+#include "wlroots_bridge.hpp"
 
 #include "cursor-shape-v1-client-protocol.h"
 #include "pointer-constraints-client-protocol.h"
@@ -22,6 +24,7 @@ extern "C" {
 #include <wlr/backend/interface.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
+#include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_shm.h>
@@ -979,9 +982,9 @@ static void axis(struct wlr_pointer *pointer) {
 
 static void create_pointer_seat(struct wl_display *server, struct wlr_backend *backend,
                                 struct wlr_keyboard *keyboard, struct wlr_pointer *pointer,
-                                struct pointer_scene *scene) {
+                                struct pointer_scene *scene, wlr_renderer *renderer = nullptr) {
     const uint32_t formats[] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888};
-    check(server && wlr_compositor_create(server, 6, nullptr) &&
+    check(server && seaside_wlr_compositor_create(server, renderer) &&
               wlr_shm_create(server, 1, formats, sizeof(formats) / sizeof(formats[0])),
           "pointer test compositor setup failed");
     wlr_backend_init(backend, &backend_impl);
@@ -1004,7 +1007,11 @@ static void exercise_wayland_cursor(void) {
     struct wlr_pointer pointer = {};
     pointer_scene scene{};
     scene.x = scene.y = 10;
-    create_pointer_seat(server, &backend, &keyboard, &pointer, &scene);
+    auto *renderer = wlr_pixman_renderer_create();
+    check(renderer, "cannot create cursor renderer");
+    capture_test_enable_fences(renderer);
+    create_pointer_seat(server, &backend, &keyboard, &pointer, &scene, renderer);
+    capture_test_disable_fences(renderer);
 
     struct pointer_client left = {}, right = {};
     scene.surfaces[0] = connect_pointer_client(server, &left);
@@ -1065,6 +1072,31 @@ static void exercise_wayland_cursor(void) {
     round_trip(server, left.display);
     check(!scene.unchanged_cursor_pixels, "reattaching the cursor buffer reused stale pixels");
 
+    capture_test_enable_fences(renderer);
+    wl_surface_attach(cursor, left.buffer, 0, 0);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(capture_test_fence_pending() && !scene.last_cursor_surface,
+          "explicit cursor sampled before its acquire point signalled");
+    wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, nullptr, 0, 0);
+    round_trip(server, left.display);
+    check(!capture_test_fence_pending(), "replacing the cursor left a stale acquire waiter");
+    wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, cursor, 7, 8);
+    round_trip(server, left.display);
+    check(capture_test_fence_pending(), "restoring the explicit cursor did not wait");
+    capture_test_complete_fence();
+    check(!capture_test_fence_pending() && scene.last_cursor_surface && scene.hotspot_x == 7 &&
+              scene.hotspot_y == 8 && !scene.unchanged_cursor_pixels,
+          "signalled cursor was not applied at the current hotspot without another commit");
+    capture_test_disable_fences(renderer);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(!scene.last_cursor_surface, "orphaned explicit buffer was sampled as implicit");
+    wl_surface_attach(cursor, left.buffer, 0, 0);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    check(scene.last_cursor_surface, "replacement implicit cursor stayed blocked");
+
     const unsigned committed_cursor = scene.cursor_requests;
     wl_pointer_set_cursor(right_seat->pointer, left_seat->pointer_serial, nullptr, 0, 0);
     round_trip(server, right.display);
@@ -1113,6 +1145,7 @@ static void exercise_wayland_cursor(void) {
     wlr_keyboard_finish(&keyboard);
     wlr_backend_finish(&backend);
     wl_display_destroy(server);
+    wlr_renderer_destroy(renderer);
 }
 
 static void exercise_wayland_pointer(void) {

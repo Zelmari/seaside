@@ -258,6 +258,12 @@ blur_test = executable(
 )
 test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeout: 10)
 
+fence_fixture_links = ['-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
+                       '-Wl,--wrap=wlr_linux_drm_syncobj_v1_state_add_release_point',
+                       '-Wl,--wrap=wlr_drm_syncobj_timeline_create', '-Wl,--wrap=wlr_drm_syncobj_timeline_unref',
+                       '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_init', '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_finish',
+                       '-Wl,--wrap=wlr_drm_syncobj_timeline_check', '-Wl,--wrap=wlr_renderer_begin_buffer_pass',
+                       '-Wl,--wrap=wlr_render_pass_add_texture']
 capture_test = executable(
   'seaside-output-capture-test',
   ['tests/integration/output_capture.cpp', 'tests/integration/capture_fence_fixture.cpp',
@@ -266,12 +272,7 @@ capture_test = executable(
    foreign_toplevel_client, legacy_capture_client, display_protocols['tearing-control-v1'], display_protocols['viewporter']],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads],
-  link_args: ['-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
-              '-Wl,--wrap=wlr_linux_drm_syncobj_v1_state_add_release_point',
-              '-Wl,--wrap=wlr_drm_syncobj_timeline_create', '-Wl,--wrap=wlr_drm_syncobj_timeline_unref',
-              '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_init', '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_finish',
-              '-Wl,--wrap=wlr_drm_syncobj_timeline_check', '-Wl,--wrap=wlr_renderer_begin_buffer_pass',
-              '-Wl,--wrap=wlr_render_pass_add_texture', '-Wl,--wrap=wlr_output_commit_state',
+  link_args: fence_fixture_links + ['-Wl,--wrap=wlr_output_commit_state',
               '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap'],
   link_with: [capture_foundation, core], install: false,
 )
@@ -339,10 +340,10 @@ test('part3-tty-guard', python, args: [files('tests/integration/test_tty_guard.p
 )
 
 tty_input_test = executable(
-  'seaside-tty-input-test', ['tests/unit/tty_input_test.cpp', seat_protocols],
+  'seaside-tty-input-test', ['tests/unit/tty_input_test.cpp', 'tests/integration/capture_fence_fixture.cpp', seat_protocols],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, xkbcommon],
-  link_with: tty_foundation, install: false,
+  link_args: fence_fixture_links, link_with: tty_foundation, install: false,
 )
 test('part3-tty-input', tty_input_test, args: ['keyboard'], suite: ['unit', 'part3'], timeout: 10,
   env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3,12.2b'},
