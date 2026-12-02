@@ -561,7 +561,7 @@ static bool render_backdrop(struct blur_pass &backdrop, struct wlr_output *outpu
             struct wlr_texture *texture = wlr_texture_from_buffer(renderer, target);
             // A handful of scan lines are cheaper to filter during the
             // ordinary readback than to submit as separate GPU dispatches.
-            constexpr size_t min_gpu_pixel_passes = 4096;
+            constexpr size_t min_gpu_pixel_passes = 16 * 1024;
             rendered = texture &&
                        ((image->pixels.size() * passes >= min_gpu_pixel_passes &&
                          seaside_blur_filter_gles(texture, radius, passes, image->pixels.data())) ||
