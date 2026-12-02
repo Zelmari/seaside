@@ -311,71 +311,7 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
         drag_ && drag_->started && drag_->resize ? windows_.state().window(drag_->window) : nullptr;
     auto *layer_focus = scene_.layer_keyboard_focus(focused_output_handle());
     const auto place = [&](const WindowState &state) {
-        const WindowId id = state.id;
-        const auto view = windows_.view(id);
-        const auto output = windows_.window_output(id);
-        auto geometry = view.geometry;
-        const auto shown = presented_.find(id);
-        // On its first transition out of tiling the client may have no saved
-        // ordinary size. Keep it in place while asking it for that size.
-        const bool choose_floating_size =
-            view.visible && !view.tile_layout && !valid_size(geometry);
-        if (choose_floating_size) {
-            if (shown != presented_.end()) {
-                geometry = shown->second;
-            } else {
-                // A fullscreen shortcut or tiling toggle can arrive before
-                // the first tile placement has been presented.
-                const auto content = scene_.window_content_geometry(id);
-                geometry.x = motion_delta(static_cast<double>(geometry.x) - content.width / 2);
-                geometry.y = motion_delta(static_cast<double>(geometry.y) - content.height / 2);
-                geometry.width = content.width;
-                geometry.height = content.height;
-            }
-        }
-        if (resized && view.visible &&
-            (id == resize ||
-             (view.tile_layout && state.home_workspace == resized->home_workspace)) &&
-            (shown == presented_.end() || !same_size(geometry, shown->second))) {
-            fitting_.insert(id);
-        }
-        if (fitting_.contains(id) &&
-            (view.maximized || view.fullscreen ||
-             same_size(geometry, from_scene(scene_.window_content_geometry(id))))) {
-            fitting_.erase(id);
-        }
-        const bool fitted = view.visible && fitting_.contains(id);
-        scene_.place_window(
-            id,
-            {
-                .geometry = to_scene(geometry),
-                .output = output ? to_scene(windows_.output_bounds(*output).value_or(WindowRect{}))
-                                 : seaside_scene_rect{},
-                .clip = to_scene(view.clip),
-                .stacking = view.stacking,
-                .border_width = view.border_width,
-                .visible = view.visible,
-                .activated = !layer_focus && focused == id,
-                .maximized = view.maximized,
-                .fullscreen = view.fullscreen,
-                .stretch_fullscreen = fullscreen_aspect_ == FullscreenAspect::stretch,
-                .tiled = view.tile_layout,
-                .resize = id == resize,
-                .resizing = drag_ && drag_->started && drag_->resize && drag_->window == id,
-                .fit_resize_buffer = fitted,
-                .unconstrained_restore = choose_floating_size,
-                .interactive_resize =
-                    dragged &&
-                    (drag_->window == id || (fitted && view.tile_layout &&
-                                             state.home_workspace == dragged->home_workspace)),
-                .unclipped_move = view.unclipped_move,
-            });
-        if (view.visible) {
-            presented_[id] = geometry;
-        } else {
-            presented_.erase(id);
-            fitting_.erase(id);
-        }
+        place_window(state, !layer_focus && focused == state.id, resized, dragged);
     };
     if (root && previous_focus && !layer_focus) {
         const auto [first, second] = std::minmax(root, previous_focus);
@@ -401,6 +337,73 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
     }
     if (projected_) {
         projected_();
+    }
+}
+
+void Desktop::place_window(const WindowState &state, bool activated, const WindowState *resized,
+                           const WindowState *dragged) {
+    const WindowId id = state.id;
+    const auto view = windows_.view(id);
+    const auto output = windows_.window_output(id);
+    auto geometry = view.geometry;
+    const auto shown = presented_.find(id);
+    // On its first transition out of tiling the client may have no saved
+    // ordinary size. Keep it in place while asking it for that size.
+    const bool choose_floating_size = view.visible && !view.tile_layout && !valid_size(geometry);
+    if (choose_floating_size) {
+        if (shown != presented_.end()) {
+            geometry = shown->second;
+        } else {
+            // A fullscreen shortcut or tiling toggle can arrive before
+            // the first tile placement has been presented.
+            const auto content = scene_.window_content_geometry(id);
+            geometry.x = motion_delta(static_cast<double>(geometry.x) - content.width / 2);
+            geometry.y = motion_delta(static_cast<double>(geometry.y) - content.height / 2);
+            geometry.width = content.width;
+            geometry.height = content.height;
+        }
+    }
+    if (resized && view.visible &&
+        (resized == &state ||
+         (view.tile_layout && state.home_workspace == resized->home_workspace)) &&
+        (shown == presented_.end() || !same_size(geometry, shown->second))) {
+        fitting_.insert(id);
+    }
+    if (fitting_.contains(id) &&
+        (view.maximized || view.fullscreen ||
+         same_size(geometry, from_scene(scene_.window_content_geometry(id))))) {
+        fitting_.erase(id);
+    }
+    const bool fitted = view.visible && fitting_.contains(id);
+    scene_.place_window(
+        id,
+        {
+            .geometry = to_scene(geometry),
+            .output = output ? to_scene(windows_.output_bounds(*output).value_or(WindowRect{}))
+                             : seaside_scene_rect{},
+            .clip = to_scene(view.clip),
+            .stacking = view.stacking,
+            .border_width = view.border_width,
+            .visible = view.visible,
+            .activated = activated,
+            .maximized = view.maximized,
+            .fullscreen = view.fullscreen,
+            .stretch_fullscreen = fullscreen_aspect_ == FullscreenAspect::stretch,
+            .tiled = view.tile_layout,
+            .resize = resized == &state,
+            .resizing = dragged == &state,
+            .fit_resize_buffer = fitted,
+            .unconstrained_restore = choose_floating_size,
+            .interactive_resize =
+                dragged && (dragged == &state || (fitted && view.tile_layout &&
+                                                  state.home_workspace == dragged->home_workspace)),
+            .unclipped_move = view.unclipped_move,
+        });
+    if (view.visible) {
+        presented_[id] = geometry;
+    } else {
+        presented_.erase(id);
+        fitting_.erase(id);
     }
 }
 
@@ -555,6 +558,8 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         windows_.initialize_window(event.id);
         if (const auto geometry = windows_.initial_tile_geometry(event.id)) {
             scene_.configure_tiled_window(event.id, to_scene(*geometry));
+        } else if (hidden) {
+            place_window(*entry, false);
         } else if (!launch && opening_.empty()) {
             project();
         }
@@ -570,6 +575,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         const bool mapped =
             windows_.map_window(event.id, from_scene(event.geometry), event.ordinary_commit);
         if (hidden) {
+            place_window(*entry, false);
             publish_background();
             return mapped ? event.id : 0;
         }
@@ -692,6 +698,11 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         break;
     }
     if (quiet) {
+        // Send this client's configure without disturbing the displayed workspace,
+        // seat, or opening transaction. A later focus projection may skip it entirely.
+        if (hidden) {
+            place_window(*entry, false);
+        }
         publish_background();
     } else {
         project(event.kind == SEASIDE_WINDOW_RESIZE_REQUESTED ? event.id : 0);

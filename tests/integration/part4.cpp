@@ -866,6 +866,42 @@ bool run_workspace_launch(const Fixture &fixture) {
     REQUIRE(*result && result->value() && *result->value() == window);
     REQUIRE(!windows.view(window).visible && desktop.keyboard_window() == foreground_id);
 
+    {
+        Client other;
+        REQUIRE(connection.connect(other) && connection.open(other));
+        REQUIRE(connection.attach(other, ordinary_width, ordinary_height));
+        const auto other_id = desktop.keyboard_window();
+        REQUIRE(other_id && other_id != foreground_id);
+        const auto before_request = fixture.scene.snapshot().window_placements;
+        xdg_toplevel_set_maximized(app.toplevel);
+        REQUIRE(connection.roundtrip(app) && windows.view(window).maximized);
+        const auto placed = fixture.scene.snapshot().window_placements;
+        REQUIRE(placed - before_request == 1 && desktop.keyboard_window() == other_id);
+        REQUIRE(desktop.dispatch(action(ActionKind::cycle_focus_mru)).value_or(false));
+        REQUIRE(fixture.scene.snapshot().window_placements - placed == 2);
+        REQUIRE(connection.wait(app, [&] { return app.configured.maximized; }));
+        REQUIRE(!app.configured.activated && connection.attach_configured(app, green));
+
+        xdg_toplevel_set_fullscreen(app.toplevel, nullptr);
+        REQUIRE(connection.wait(app, [&] { return app.configured.fullscreen; }));
+        REQUIRE(!app.configured.activated && !app.configured.maximized &&
+                app.configured.width == output_bounds.width &&
+                app.configured.height == output_bounds.height);
+        REQUIRE(connection.attach_configured(app, green));
+        REQUIRE(!fixture.scene.visible_output(fixture.scene.window_surface(window)) &&
+                !desktop.fullscreen_inhibits_idle(part3_output_handle(left.get())));
+        REQUIRE(desktop.keyboard_window() == foreground_id &&
+                hit(fixture.scene, windows.view(*foreground_id).geometry, *foreground_id));
+        xdg_toplevel_unset_fullscreen(app.toplevel);
+        REQUIRE(connection.wait(
+            app, [&] { return !app.configured.fullscreen && app.configured.maximized; }));
+        xdg_toplevel_unset_maximized(app.toplevel);
+        REQUIRE(connection.wait(app, [&] { return !app.configured.maximized; }));
+        REQUIRE(!app.configured.activated && app.configured.width == ordinary_width &&
+                app.configured.height == ordinary_height);
+        REQUIRE(connection.attach_configured(app, green));
+    }
+
     Client dialog;
     REQUIRE(connection.connect_sibling(dialog, app) && connection.open(dialog));
     const auto child = *windows.state().workspace(2)->windows.rbegin();
