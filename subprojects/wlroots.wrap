@@ -4,4 +4,6 @@
 directory = wlroots-0.20.2
 source_filename = wlroots-0.20.2.tar.bz2
 source_hash = 20c37b521dc3054b6e9627b79bdd45fc716db9ebc58bdf97e57e84d04b04610f
-diff_files = scanout-transform.patch
+# Keep the exact applied patch in the extracted tree for the setup-time check.
+patch_directory = wlroots
+diff_files = wlroots/scanout-transform.patch

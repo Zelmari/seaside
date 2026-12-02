@@ -36,6 +36,20 @@ unpacks the bundled source archive offline. Its library installs under
 `lib/seaside/`; system wlroots packages and headers remain independently usable.
 The Arch build needs `glslang`, `vulkan-headers` and `hwdata` for this library.
 
+Meson reuses `subprojects/wlroots-0.20.2` across build directories. If setup
+reports a stale extraction after switching revisions, preserve the old source
+tree and rerun setup from the repository root:
+
+```sh
+backup=$(mktemp -d ./wlroots-backup.XXXXXX) &&
+  mv -- subprojects/wlroots-0.20.2 "$backup/" &&
+  meson setup --reconfigure build
+```
+
+For a new build directory, rerun the original `meson setup` command instead.
+The bundled archive and current patch recreate the source tree offline. Any
+local edits remain in the backup for comparison or reapplication.
+
 Handwritten sources use C++23. Meson also compiles Wayland scanner output as C.
 The `wlr_*_compat.hpp` headers adapt wlroots and generated layer-shell headers
 for C++ consumers. Keep the compatibility macros scoped to those includes.
