@@ -24,6 +24,7 @@
 #include <time.h>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 #include <wayland-server-core.h>
 #include <xf86drm.h>
 
@@ -35,6 +36,7 @@ extern "C" {
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
@@ -194,6 +196,8 @@ struct scene_output {
     bool scanout_tearing_rejected, composed_tearing_rejected;
     bool retry_composed, retry_frame;
     bool blur_active;
+    std::vector<wlr_surface *> blocked_blur_sources;
+    bool retry_any_blur_source;
     LutRequest lut_request;
 };
 static_assert(std::is_standard_layout_v<scene_output>);
@@ -227,11 +231,30 @@ struct blur_surface {
 };
 static_assert(std::is_standard_layout_v<blur_surface>);
 
-static void invalidate_active_blur(struct seaside_scene_bridge *scene) {
+static bool implicit_buffer_commit(wlr_surface *source) {
+    if (!(source->current.committed & WLR_SURFACE_STATE_BUFFER)) {
+        return false;
+    }
+    const auto *sync = wlr_linux_drm_syncobj_v1_get_surface_state(source);
+    return !sync || !sync->acquire_timeline;
+}
+
+static void invalidate_blur(struct seaside_scene_bridge *scene, wlr_surface *source = nullptr,
+                            bool destroyed = false) {
     if (scene->blur_strength > 0) {
         struct scene_output *output;
         wl_list_for_each(output, &scene->outputs, link) {
-            if (output->blur_active && output->viewport->output->enabled) {
+            // A cull-hidden replacement/destroy, or a change of stacking, can
+            // make the last blocked patch sampleable. A blocked patch never
+            // forces composition or schedules another attempt on its own.
+            bool retry_blocked =
+                !output->blocked_blur_sources.empty() || output->retry_any_blur_source;
+            if (source && retry_blocked) {
+                retry_blocked = (destroyed || implicit_buffer_commit(source)) &&
+                                (std::erase(output->blocked_blur_sources, source) ||
+                                 output->retry_any_blur_source);
+            }
+            if ((output->blur_active || retry_blocked) && output->viewport->output->enabled) {
                 // wlroots may cull pixels hidden directly by an opaque node,
                 // but they can still contribute to a neighboring blur sample.
                 wlr_output_schedule_frame(output->viewport->output);
@@ -241,9 +264,8 @@ static void invalidate_active_blur(struct seaside_scene_bridge *scene) {
 }
 
 static void blur_surface_commit(struct wl_listener *listener, void *data) noexcept {
-    (void)data;
     struct blur_surface *surface = wl_container_of(listener, surface, commit);
-    invalidate_active_blur(surface->scene);
+    invalidate_blur(surface->scene, static_cast<wlr_surface *>(data));
 }
 
 static void remove_blur_surface(struct blur_surface *surface) {
@@ -254,9 +276,8 @@ static void remove_blur_surface(struct blur_surface *surface) {
 }
 
 static void blur_surface_destroy(struct wl_listener *listener, void *data) noexcept {
-    (void)data;
     struct blur_surface *surface = wl_container_of(listener, surface, destroy);
-    invalidate_active_blur(surface->scene);
+    invalidate_blur(surface->scene, static_cast<wlr_surface *>(data), true);
     remove_blur_surface(surface);
 }
 
@@ -1595,6 +1616,8 @@ static void update_output_appearance(struct scene_output *view) {
 }
 
 static void clear_output_blur(struct scene_output *output) {
+    output->blocked_blur_sources.clear();
+    output->retry_any_blur_source = false;
     if (output->blur_active) {
         struct scene_view *view;
         wl_list_for_each(view, &output->owner->views, link) {
@@ -1760,6 +1783,8 @@ static bool prepare_night_light(struct scene_output *view, struct wlr_output_sta
 
 static bool prepare_blur(struct scene_output *output) {
     struct seaside_scene_bridge *scene = output->owner;
+    output->blocked_blur_sources.clear();
+    output->retry_any_blur_source = false;
     if (scene->blur_strength <= 0) {
         return false;
     }
@@ -1777,9 +1802,17 @@ static bool prepare_blur(struct scene_output *output) {
             seaside_scene_blur_remove_output(view->blur, output->viewport->output);
             continue;
         }
+        wlr_surface *blocked = nullptr;
         applied |= seaside_scene_blur_update(&view->blur, &scene->scene->tree, view->tree,
                                              view->xdg_tree, output->viewport->output, &viewport,
-                                             scene->blur_strength, scene->blur_passes);
+                                             scene->blur_strength, scene->blur_passes, &blocked);
+        if (blocked) {
+            try {
+                output->blocked_blur_sources.push_back(blocked);
+            } catch (const std::bad_alloc &) {
+                output->retry_any_blur_source = true;
+            }
+        }
     }
     return applied;
 }
@@ -1929,7 +1962,7 @@ static void output_destroy(struct wl_listener *listener, void *data) noexcept {
     if (scene->appearance) {
         scene->appearance->viewport_changed(output->viewport->output, 0, 0);
     }
-    free(output);
+    delete output;
 }
 
 static void detach(struct seaside_scene_bridge *scene) {
@@ -2152,6 +2185,8 @@ void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, do
     }
     struct scene_output *output;
     wl_list_for_each(output, &scene->outputs, link) {
+        output->blocked_blur_sources.clear();
+        output->retry_any_blur_source = false;
         wlr_output_schedule_frame(output->viewport->output);
     }
 }
@@ -2232,14 +2267,14 @@ bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_out
         wlr_scene_get_scene_output(scene->scene, output)) {
         return false;
     }
-    struct scene_output *view = static_cast<scene_output *>(calloc(1, sizeof(*view)));
+    struct scene_output *view = new (std::nothrow) scene_output{};
     if (!view) {
         return false;
     }
     view->owner = scene;
     view->viewport = wlr_scene_output_create(scene->scene, output);
     if (!view->viewport) {
-        free(view);
+        delete view;
         return false;
     }
     view->wallpaper = wlr_scene_buffer_create(scene->backgrounds, scene->wallpaper);
@@ -2256,7 +2291,7 @@ bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_out
             wlr_scene_node_destroy(&view->banner->node);
         }
         wlr_scene_output_destroy(view->viewport);
-        free(view);
+        delete view;
         return false;
     }
     seaside_scene_blur_mark_image(view->wallpaper,
@@ -2547,7 +2582,7 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
         previous.fullscreen != placement->fullscreen ||
         previous.stretch_fullscreen != placement->stretch_fullscreen ||
         previous.fit_resize_buffer != placement->fit_resize_buffer) {
-        invalidate_active_blur(scene);
+        invalidate_blur(scene);
         seaside_window_capture_cursor_changed(scene->capture);
     }
     /* Keep the background opaque throughout the fullscreen transition and

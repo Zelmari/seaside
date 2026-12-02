@@ -294,6 +294,7 @@ capture_test = executable(
               '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap'],
   link_with: [capture_foundation, core], install: false,
 )
+test('part11-blur-sync-recovery', capture_test, args: ['blur-recovery'], suite: ['integration', 'part11'], timeout: 10)
 test('part3-output-capture', capture_test, suite: ['integration', 'part3'], timeout: 25,
   env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3.1,7,12.2b'},
 )

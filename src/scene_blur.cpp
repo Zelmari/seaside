@@ -100,6 +100,7 @@ struct blur_pass {
     bool unchanged;
     size_t count = 0;
     bool failed = false;
+    wlr_surface *blocked_source = nullptr;
 };
 
 struct content_stamp {
@@ -409,6 +410,7 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
         (surface && seaside_wlr_surface_waits_for_sync_replacement(surface->surface))) {
         // The regular scene pass owns these buffers' release fences.
         // A failed readback could leave a second GPU read in flight.
+        pass->blocked_source = surface ? surface->surface : nullptr;
         pass->failed = true;
         return;
     }
@@ -734,7 +736,10 @@ static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window
 bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scene_tree *stack,
                                struct wlr_scene_tree *window, struct wlr_scene_tree *content,
                                struct wlr_output *output, const struct wlr_box *viewport,
-                               double strength, int passes) {
+                               double strength, int passes, wlr_surface **blocked_source) {
+    if (blocked_source) {
+        *blocked_source = nullptr;
+    }
     if (!output->renderer || !output->allocator || wlr_box_empty(viewport) || !isfinite(strength) ||
         strength <= 0) {
         seaside_scene_blur_remove_output(*blur, output);
@@ -812,6 +817,9 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
             if (image) {
                 wlr_buffer_drop(&image->buffer);
             }
+        }
+        if (blocked_source) {
+            *blocked_source = backdrop.blocked_source;
         }
     }
     if (!applied && patch) {

@@ -6,6 +6,10 @@
 #include "viewporter-client-protocol.h"
 #include "window_screenshot.hpp"
 #include "wlr_compat.hpp"
+#include "wlroots_bridge.hpp"
+#include <algorithm>
+#include <array>
+#include <drm_fourcc.h>
 
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
@@ -922,6 +926,146 @@ static bool pump_for(CaptureFixture *fixture, long milliseconds) noexcept {
     return true;
 }
 
+// Observe the actual compositor commit without requesting a capture or a frame.
+struct output_pixels {
+    wl_listener commit;
+    unsigned frames{};
+    bool valid{};
+    std::array<uint32_t, WIDTH * HEIGHT> pixels{};
+
+    static void on_commit(wl_listener *listener, void *data) noexcept {
+        output_pixels *self = wl_container_of(listener, self, commit);
+        const auto *event = static_cast<wlr_output_event_commit *>(data);
+        if (!event->state->buffer) {
+            return;
+        }
+        auto *texture = wlr_texture_from_buffer(event->output->renderer, event->state->buffer);
+        wlr_texture_read_pixels_options read{};
+        read.format = DRM_FORMAT_XRGB8888;
+        read.stride = WIDTH * 4;
+        read.data = self->pixels.data();
+        self->valid = texture && texture->width == WIDTH && texture->height == HEIGHT &&
+                      wlr_texture_read_pixels(texture, &read);
+        wlr_texture_destroy(texture);
+        ++self->frames;
+    }
+};
+
+static bool check_blur_recovery(CaptureFixture *fixture) {
+    auto *scene = seaside_scene_create(fixture->server);
+    // Model only the protocol state/absence; all frame scheduling, culling,
+    // rendering, SHM release and Wayland commits run through the real bridge.
+    fixture->renderer->features.timeline = true;
+    auto *compositor = seaside_wlr_compositor_create(fixture->server, fixture->renderer);
+    fixture->renderer->features.timeline = false;
+    CHECK(scene && compositor);
+    seaside_scene_watch_surfaces(scene, compositor);
+    wl_list_remove(&fixture->output_frame.link);
+    wl_list_init(&fixture->output_frame.link);
+    window_placement placement{scene, 0};
+    seaside_scene_set_window_handler(scene, window_event, &placement);
+    CHECK(seaside_scene_add_output(scene, fixture->output));
+    output_pixels output{};
+    std::array<uint32_t, WIDTH * HEIGHT> wallpaper;
+    for (int i = 0; i < WIDTH * HEIGHT; ++i) {
+        wallpaper[i] = (i / WIDTH / 8) % 2 ? 0x707070 : 0x101010;
+    }
+    output.commit.notify = output_pixels::on_commit;
+    wl_signal_add(&fixture->output->events.commit, &output.commit);
+    painted_window lower{}, glass{}, cover{};
+    capture_client reused{}, transparent{};
+    const ScopeExit cleanup{[&] noexcept {
+        capture_test_set_explicit_surface(nullptr);
+        wl_list_remove(&output.commit.link);
+        close_painted_window(&cover);
+        close_painted_window(&glass);
+        close_painted_window(&lower);
+        release_buffer(&transparent);
+        release_buffer(&reused);
+        seaside_scene_destroy(scene);
+    }};
+    auto *image = seaside_scene_create_image(
+        WIDTH, HEIGHT, reinterpret_cast<const uint8_t *>(wallpaper.data()), [](void *) {}, nullptr);
+    CHECK(image);
+    seaside_scene_set_wallpaper(scene, image);
+    CHECK(sync_client(fixture) && sync_client(fixture) && fixture->compositor && fixture->shell);
+    CHECK(map_painted_window(fixture, &lower, "covered source", CURSOR_RGB));
+    CHECK(map_painted_window(fixture, &glass, "glass", 0));
+    CHECK(map_painted_window(fixture, &cover, "cover", BACKGROUND_RGB));
+    CHECK(sync_client(fixture) && placement.next_id == 3);
+    place_window(scene, 1, 0, 8, true);
+    place_window(scene, 2, 20, 8, true);
+    place_window(scene, 3, 0, 8, true);
+    transparent.width = reused.width = 20;
+    transparent.height = reused.height = 14;
+    transparent.format = WL_SHM_FORMAT_ARGB8888;
+    reused.format = WL_SHM_FORMAT_XRGB8888;
+    CHECK(create_buffer(fixture, &transparent) && create_buffer(fixture, &reused));
+    bool released = false;
+    static const wl_buffer_listener listener{
+        [](void *data, wl_buffer *) { *static_cast<bool *>(data) = true; }};
+    CHECK(wl_buffer_add_listener(reused.buffer, &listener, &released) == 0);
+    auto attach = [](wl_surface *surface, const capture_client &shm) {
+        wl_surface_attach(surface, shm.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, shm.width, shm.height);
+        wl_surface_commit(surface);
+    };
+    std::fill_n(reused.pixels, 20 * 14, CURSOR_RGB);
+    attach(lower.surface, reused);
+    attach(glass.surface, transparent);
+    wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_transform(&state, WL_OUTPUT_TRANSFORM_90);
+    wlr_output_state_set_scale(&state, 1.25f);
+    CHECK(wlr_output_commit_state(fixture->output, &state));
+    wlr_output_state_finish(&state);
+    seaside_scene_set_blur(scene, true, 1, 2);
+    CHECK(pump_for(fixture, 80) && output.valid);
+    const auto red = output.pixels;
+    auto *source = seaside_scene_window_surface(scene, 1);
+    CHECK(source);
+    capture_test_set_explicit_surface(source);
+    CHECK(paint(fixture, lower.surface, 20, 14, SECOND_RGB) && pump_for(fixture, 80));
+    const auto blocked = output.pixels;
+    CHECK(output.valid && red != blocked && released);
+    const unsigned settled = output.frames;
+    CHECK(paint(fixture, lower.surface, 20, 14, CURSOR_RGB) && pump_for(fixture, 80) &&
+          output.frames == settled);
+    capture_test_set_explicit_surface(nullptr); // orphaned until the next attachment
+    wl_surface_commit(lower.surface);
+    CHECK(pump_for(fixture, 80) && output.frames == settled);
+
+    // Repaint and reattach the very same wl_buffer after its release. This
+    // replacement has no visible scene damage and requests no frame callback.
+    std::fill_n(reused.pixels, 20 * 14, SECOND_RGB);
+    released = false;
+    attach(lower.surface, reused);
+    CHECK(pump_for(fixture, 80) && output.valid && output.frames > settled);
+    const auto blue = output.pixels;
+    CHECK(blue != blocked && blue != red);
+    seaside_scene_set_blur(scene, false, 0, 2);
+    CHECK(pump_for(fixture, 80) && output.pixels == blocked);
+    seaside_scene_set_blur(scene, true, 1, 2);
+    CHECK(pump_for(fixture, 80) && output.pixels == blue);
+
+    // The same resource also invalidates a *live* cache: use an identical
+    // spare to release it, then change its storage before reattaching it.
+    CHECK(paint(fixture, lower.surface, 20, 14, SECOND_RGB) && pump_for(fixture, 80) && released &&
+          output.pixels == blue);
+    std::fill_n(reused.pixels, 20 * 14, CURSOR_RGB);
+    attach(lower.surface, reused);
+    CHECK(pump_for(fixture, 80) && output.pixels == red);
+
+    capture_test_set_explicit_surface(source);
+    CHECK(paint(fixture, lower.surface, 20, 14, CURSOR_RGB) && pump_for(fixture, 80));
+    CHECK(output.pixels == blocked);
+    const unsigned before_destroy = output.frames;
+    close_painted_window(&lower);
+    CHECK(pump_for(fixture, 80) && output.valid && output.frames > before_destroy &&
+          output.pixels != blocked);
+    return true;
+}
+
 static void legacy_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_t format,
                           uint32_t width, uint32_t height, uint32_t stride) noexcept {
     (void)frame;
@@ -1522,7 +1666,7 @@ static bool check_display_destroy() noexcept {
     return !capture.copy_manager() && !capture.client_ready(getpid(), getuid());
 }
 
-static bool run_capture(bool part7, bool screenshot) noexcept {
+static bool run_capture(bool part7, bool screenshot, bool blur_recovery) noexcept {
     CHECK(check_display_destroy());
     CaptureFixture fixture{};
     std::optional<seaside::OutputCapture> capture;
@@ -1645,6 +1789,9 @@ static bool run_capture(bool part7, bool screenshot) noexcept {
     CHECK(fixture.capture->client_ready(getpid(), getuid()));
     CHECK(!fixture.capture->client_ready(getpid(), getuid() + 1));
     CHECK(add_output(&fixture));
+    if (blur_recovery) {
+        return check_blur_recovery(&fixture);
+    }
     CHECK(fixture.capture->add_output(fixture.output, 0, 0));
     CHECK(!fixture.capture->client_ready(getpid(), getuid()));
     CHECK(sync_client(&fixture) && sync_client(&fixture));
@@ -1705,6 +1852,8 @@ static bool run_capture(bool part7, bool screenshot) noexcept {
 
 int main(int argc, char **argv) {
     const bool screenshot = argc == 2 && strcmp(argv[1], "part13") == 0;
-    return run_capture(screenshot || (argc == 2 && strcmp(argv[1], "part7") == 0), screenshot) ? 0
-                                                                                               : 1;
+    return run_capture(screenshot || (argc == 2 && strcmp(argv[1], "part7") == 0), screenshot,
+                       argc == 2 && strcmp(argv[1], "blur-recovery") == 0)
+               ? 0
+               : 1;
 }
