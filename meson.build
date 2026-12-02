@@ -187,12 +187,16 @@ legacy_capture_code = custom_target(
   output: 'wlr-screencopy-unstable-v1-protocol.c',
   command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
+capture_gl = []
+if wlroots.get_variable(pkgconfig: 'have_gles2_renderer') == 'true'
+  capture_gl = [dependency('egl'), dependency('glesv2')]
+endif
 capture_foundation = static_library(
   'seaside-capture-foundation',
-  ['src/output_capture.cpp', 'src/legacy_capture.cpp', capture_source_server, capture_source_code,
-   foreign_toplevel_code, legacy_capture_server, legacy_capture_code],
+  ['src/output_capture.cpp', 'src/legacy_capture.cpp', 'src/legacy_dma_copy.cpp',
+   capture_source_server, capture_source_code, foreign_toplevel_code, legacy_capture_server, legacy_capture_code],
   include_directories: include_directories('src'),
-  dependencies: [wlroots, wayland_server, pixman, libdrm], install: false,
+  dependencies: [wlroots, wayland_server, pixman, libdrm] + capture_gl, install: false,
 )
 
 capture_copy_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml'

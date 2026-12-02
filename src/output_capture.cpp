@@ -3,6 +3,7 @@
 #include "automation_seat_visibility.hpp"
 
 #include "legacy_capture.hpp"
+#include "legacy_dma_copy.hpp"
 #include "wlr_compat.hpp"
 #include "workspace_launch.hpp"
 
@@ -18,6 +19,7 @@
 extern "C" {
 #include <wlr/interfaces/wlr_ext_image_capture_source_v1.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_texture.h>
@@ -72,6 +74,7 @@ struct capture_output {
     struct wl_listener output_commit;
     struct wl_listener output_present;
     struct wlr_buffer *pending_buffer;
+    int pending_acquire_fd = -1;
     struct wlr_swapchain *cursor_swapchain;
     uint32_t pending_sequence;
     uint64_t content_revision;
@@ -79,7 +82,7 @@ struct capture_output {
     size_t legacy_frames;
     bool creating_with_cursor;
     bool constraints_ready;
-    bool pending_native_geometry;
+    bool pending_legacy_usable;
 };
 
 static void start_capture(wlr_ext_image_capture_source_v1 *source, bool with_cursor) noexcept;
@@ -116,6 +119,9 @@ static_assert(std::is_standard_layout_v<capture_session>);
 static_assert(std::is_standard_layout_v<capture_frame>);
 
 static void release_pending(struct capture_output *capture) noexcept {
+    if (capture->pending_acquire_fd >= 0) {
+        close(std::exchange(capture->pending_acquire_fd, -1));
+    }
     wlr_buffer_unlock(capture->pending_buffer);
     capture->pending_buffer = nullptr;
 }
@@ -291,7 +297,7 @@ static bool update_constraints(struct capture_output *capture) noexcept {
     // Its client allocates against linux-dmabuf's default feedback. Only
     // offer pairs both importable on that device and writable for this source.
     if (output->renderer == capture->owner->dmabuf_renderer && capture->source.dmabuf_device &&
-        output->renderer->features.timeline &&
+        legacy_dma_renderer_supported(output->renderer) &&
         (output->renderer->render_buffer_caps & WLR_BUFFER_CAP_DMABUF)) {
         const auto *formats =
             wlr_renderer_get_texture_formats(output->renderer, WLR_BUFFER_CAP_DMABUF);
@@ -345,12 +351,21 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
         const auto &src = event->state->buffer_src_box;
         const auto &dst = event->state->buffer_dst_box;
         const int width = capture->output->width, height = capture->output->height;
-        capture->pending_native_geometry =
+        capture->pending_legacy_usable =
             event->state->buffer->width == width && event->state->buffer->height == height &&
             src.x == 0 && src.y == 0 &&
             ((src.width == 0 && src.height == 0) || (src.width == width && src.height == height)) &&
             dst.x == 0 && dst.y == 0 &&
             ((dst.width == 0 && dst.height == 0) || (dst.width == width && dst.height == height));
+        if (event->state->wait_timeline) {
+            // Snapshot this commit's actual acquire fence. A later export
+            // after presentation may see a timeline which has already advanced.
+            if (capture->legacy_frames && capture->pending_legacy_usable) {
+                capture->pending_acquire_fd = wlr_drm_syncobj_timeline_export_sync_file(
+                    event->state->wait_timeline, event->state->wait_point);
+            }
+            capture->pending_legacy_usable &= capture->pending_acquire_fd >= 0;
+        }
     }
 }
 
@@ -362,6 +377,11 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
     }
     struct wlr_buffer *buffer = capture->pending_buffer;
     capture->pending_buffer = nullptr;
+    bool source_ready = capture->pending_legacy_usable;
+    if (capture->pending_acquire_fd >= 0) {
+        source_ready &= capture_sync_file_status(capture->pending_acquire_fd) == 1;
+        close(std::exchange(capture->pending_acquire_fd, -1));
+    }
     if (event->presented && capture->output->enabled) {
         /* Wait for presentation because the primary buffer can have an
          * explicit render fence at commit time. The capture clients share
@@ -376,9 +396,7 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
         };
         wl_signal_emit_mutable(&capture->source.events.frame, &frame.base);
         pixman_region32_fini(&damage);
-        if (capture->legacy_frames && !capture->pending_native_geometry) {
-            // A scaled/cropped scanout does not have the advertised pixel
-            // coordinates. Do not sample an unrelated part of its allocation.
+        if (capture->legacy_frames && !source_ready) {
             legacy_capture_present(capture->owner->legacy.get(), capture->output, nullptr, nullptr,
                                    event->when, capture->content_revision);
         } else if (capture->legacy_frames) {

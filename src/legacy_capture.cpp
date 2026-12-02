@@ -1,4 +1,5 @@
 #include "legacy_capture.hpp"
+#include "legacy_dma_copy.hpp"
 
 #include "wlr_compat.hpp"
 
@@ -8,7 +9,9 @@
 #include <drm_fourcc.h>
 #include <limits.h>
 #include <linux/dma-buf.h>
+#include <linux/sync_file.h>
 #include <new>
+#include <poll.h>
 #include <span>
 #include <type_traits>
 #include <unistd.h>
@@ -16,8 +19,6 @@
 extern "C" {
 #include <wlr/render/dmabuf.h>
 #include <wlr/render/drm_format_set.h>
-#include <wlr/render/drm_syncobj.h>
-#include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
@@ -75,14 +76,20 @@ struct dma_job {
     struct wl_list link;
     struct legacy_frame *frame;
     struct wlr_buffer *source, *target;
-    struct wlr_output *output; // Identity for backpressure; never dereferenced.
-    struct wlr_drm_syncobj_timeline *timeline;
-    struct wlr_drm_syncobj_timeline_waiter waiter;
+    uintptr_t output_id; // Remains charged after modesets, even if the frame is cancelled.
+    struct wl_event_loop *loop;
+    struct wl_event_source *watch, *timeout;
+    int acquires[3 * WLR_DMABUF_MAX_PLANES]; // primary, composited source, destination
+    unsigned acquire_count;
+    int completion_fd = -1;
+    bool success;
 };
 
 static_assert(std::is_standard_layout_v<dma_job>);
 static_assert(std::is_standard_layout_v<legacy_client>);
 static_assert(std::is_standard_layout_v<legacy_frame>);
+
+static void job_finish(struct dma_job *job) noexcept;
 
 static void client_unref(struct legacy_client *client) noexcept {
     if (--client->references == 0) {
@@ -94,10 +101,14 @@ static void client_unref(struct legacy_client *client) noexcept {
 static void frame_finish(struct legacy_frame *frame) noexcept {
     if (frame->job) {
         frame->job->frame = nullptr;
+        if (frame->job->completion_fd < 0) {
+            job_finish(frame->job); // Waiting for acquire; no draw was issued.
+        }
     }
     if (frame->target) {
-        LegacyCaptureState *capture = frame->client->capture;
-        capture->observer->legacy_capture_active(frame->output, false);
+        if (frame->output) {
+            frame->client->capture->observer->legacy_capture_active(frame->output, false);
+        }
         wlr_buffer_unlock(frame->target);
     }
     wl_list_remove(&frame->link);
@@ -340,25 +351,59 @@ LegacyCapture create_legacy_capture(wl_display *display, LegacyCaptureObserver &
 }
 
 static void job_finish(struct dma_job *job) noexcept {
-    wlr_drm_syncobj_timeline_waiter_finish(&job->waiter);
-    wlr_drm_syncobj_timeline_unref(job->timeline);
+    if (job->watch) {
+        wl_event_source_remove(job->watch);
+    }
+    if (job->timeout) {
+        wl_event_source_remove(job->timeout);
+    }
+    while (job->acquire_count) {
+        close(job->acquires[--job->acquire_count]);
+    }
+    if (job->completion_fd >= 0) {
+        close(job->completion_fd);
+    }
     wlr_buffer_unlock(job->source);
     wlr_buffer_unlock(job->target);
     wl_list_remove(&job->link);
     delete job;
 }
 
+static void drain_submission(int fd) noexcept {
+    // Used only on shutdown or event-source allocation failure. This is our
+    // own draw fence, never an untrusted client acquire or an absent point.
+    pollfd fence{.fd = fd, .events = POLLIN, .revents = 0};
+    for (;;) {
+        if (poll(&fence, 1, -1) == 1 && (fence.revents & POLLIN)) {
+            return;
+        }
+        // A poll failure (e.g. kernel memory pressure) is not retirement.
+        // This FD remains owned by the job, so we can also query it directly.
+        sync_file_info info{};
+        if (drmIoctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 && info.status != 0) {
+            return;
+        }
+        usleep(1000);
+    }
+}
+
 void LegacyCaptureDeleter::operator()(LegacyCaptureState *capture) const noexcept {
     if (!capture) {
         return;
     }
+    struct dma_job *job, *next_job;
+    wl_list_for_each_safe(job, next_job, &capture->jobs, link) {
+        if (job->completion_fd >= 0) {
+            drain_submission(job->completion_fd);
+        }
+        if (job->frame) {
+            job->frame->job = nullptr;
+        }
+        job_finish(job);
+    }
     struct legacy_frame *frame, *next;
     wl_list_for_each_safe(frame, next, &capture->frames, link) {
         frame_fail(frame);
-    }
-    struct dma_job *job, *next_job;
-    wl_list_for_each_safe(job, next_job, &capture->jobs, link) {
-        job_finish(job);
     }
     struct legacy_client *client, *remaining;
     wl_list_for_each_safe(client, remaining, &capture->clients, link) {
@@ -373,13 +418,16 @@ void legacy_capture_output_lost(LegacyCaptureState *capture, struct wlr_output *
     struct legacy_frame *frame, *next;
     wl_list_for_each_safe(frame, next, &capture->frames, link) {
         if (frame->output == output) {
-            frame_fail(frame);
-        }
-    }
-    struct dma_job *job;
-    wl_list_for_each(job, &capture->jobs, link) {
-        if (job->output == output) {
-            job->output = nullptr;
+            if (frame->job && frame->job->completion_fd >= 0) {
+                // Return the output lock now, but signal failure and release
+                // the target only when this submitted write has retired.
+                frame->job->success = false;
+                capture->observer->legacy_capture_active(output, false);
+                frame->output = nullptr;
+                frame->dmabuf_format = nullptr;
+            } else {
+                frame_fail(frame);
+            }
         }
     }
     struct legacy_client *client;
@@ -462,17 +510,27 @@ static void frame_ready(struct legacy_frame *frame) noexcept {
     frame_finish(frame);
 }
 
-static void dma_complete(struct wlr_drm_syncobj_timeline_waiter *waiter) noexcept {
-    struct dma_job *job = wl_container_of(waiter, job, waiter);
+static void retire_job(struct dma_job *job, bool success) noexcept {
     if (job->frame) {
-        bool signaled = false;
-        if (wlr_drm_syncobj_timeline_check(job->timeline, 1, 0, &signaled) && signaled) {
+        job->frame->job = nullptr;
+        if (success) {
             frame_ready(job->frame);
         } else {
             frame_fail(job->frame);
         }
     }
     job_finish(job);
+}
+
+static int dma_complete(int fd, uint32_t mask, void *data) noexcept {
+    auto *job = static_cast<dma_job *>(data);
+    if (!(mask & WL_EVENT_READABLE)) {
+        drain_submission(fd);
+    }
+    // Readability means terminal, not successful: negative fence status
+    // (e.g. a GPU reset) must never result in a ready event.
+    retire_job(job, capture_sync_file_status(fd) == 1 && job->success);
+    return 0;
 }
 
 static bool publish_fence(struct wlr_buffer *buffer, uint32_t access, int fd) noexcept {
@@ -489,86 +547,137 @@ static bool publish_fence(struct wlr_buffer *buffer, uint32_t access, int fd) no
     return true;
 }
 
-static bool render_to_dmabuf(struct legacy_frame *frame, struct wlr_buffer *source,
-                             struct wlr_texture *texture) noexcept {
+static bool collect_acquires(struct dma_job *job, struct wlr_buffer *buffer,
+                             uint32_t access) noexcept {
+    struct wlr_dmabuf_attributes dma;
+    if (!wlr_buffer_get_dmabuf(buffer, &dma)) {
+        return false;
+    }
+    for (int plane = 0; plane < dma.n_planes; ++plane) {
+        dma_buf_export_sync_file fence{.flags = access, .fd = -1};
+        if (drmIoctl(dma.fd[plane], DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &fence) < 0) {
+            return false;
+        }
+        const int status = capture_sync_file_status(fence.fd);
+        if (status == 0) {
+            job->acquires[job->acquire_count++] = fence.fd;
+        } else {
+            close(fence.fd);
+            if (status != 1) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int continue_acquire(int, uint32_t, void *data) noexcept;
+
+static int acquire_timeout(void *data) noexcept {
+    retire_job(static_cast<dma_job *>(data), false);
+    return 0;
+}
+
+static void advance_job(struct dma_job *job) noexcept {
+    while (job->acquire_count) {
+        const int fd = job->acquires[job->acquire_count - 1];
+        const int status = capture_sync_file_status(fd);
+        if (status == 0) {
+            job->watch =
+                wl_event_loop_add_fd(job->loop, fd, WL_EVENT_READABLE, continue_acquire, job);
+            if (!job->watch) {
+                retire_job(job, false);
+            }
+            return;
+        }
+        close(fd);
+        --job->acquire_count;
+        if (status != 1) {
+            retire_job(job, false);
+            return;
+        }
+    }
+    if (job->timeout) {
+        wl_event_source_remove(job->timeout);
+        job->timeout = nullptr;
+    }
+    auto result =
+        submit_legacy_dma(job->frame->output->renderer, job->source, job->target, job->frame->box);
+    job->completion_fd = result.fence_fd;
+    if (job->completion_fd < 0) {
+        retire_job(job, false); // No work or a synchronously drained failed submission.
+        return;
+    }
+    // Some drivers don't publish implicit fences. Preserve ordering for
+    // external users as well as holding our own locks until terminal status.
+    const bool target_fenced = publish_fence(job->target, DMA_BUF_SYNC_WRITE, result.fence_fd);
+    const bool source_fenced = publish_fence(job->source, DMA_BUF_SYNC_READ, result.fence_fd);
+    job->success = result.success && target_fenced && source_fenced;
+    job->watch =
+        wl_event_loop_add_fd(job->loop, result.fence_fd, WL_EVENT_READABLE, dma_complete, job);
+    if (!job->watch) {
+        drain_submission(result.fence_fd);
+        retire_job(job, false);
+    }
+}
+
+static int continue_acquire(int, uint32_t, void *data) noexcept {
+    auto *job = static_cast<dma_job *>(data);
+    wl_event_source_remove(job->watch);
+    job->watch = nullptr;
+    advance_job(job);
+    return 0;
+}
+
+static void render_to_dmabuf(struct legacy_frame *frame, struct wlr_buffer *primary,
+                             struct wlr_buffer *source) noexcept {
     auto *capture = frame->client->capture;
     // A slow/cancelled client must not pin the output's entire swapchain.
     int on_output = 0;
     struct dma_job *pending;
     wl_list_for_each(pending, &capture->jobs, link) {
-        on_output += pending->output == frame->output;
+        on_output += pending->output_id == reinterpret_cast<uintptr_t>(frame->output);
     }
     if (on_output >= WLR_SWAPCHAIN_CAP - 2 || wl_list_length(&capture->jobs) >= 16) {
-        return false;
+        frame_fail(frame);
+        return;
     }
     auto *job = new (std::nothrow) dma_job{};
     if (!job) {
-        return false;
+        frame_fail(frame);
+        return;
     }
-    auto *renderer = frame->output->renderer;
-    job->timeline = wlr_drm_syncobj_timeline_create(wlr_renderer_get_drm_fd(renderer));
-    auto *display = wl_client_get_display(wl_resource_get_client(frame->resource));
-    // Arm before submitting, so a failed allocation never leaves untracked work.
-    if (!job->timeline ||
-        !wlr_drm_syncobj_timeline_waiter_init(&job->waiter, job->timeline, 1, 0,
-                                              wl_display_get_event_loop(display), dma_complete)) {
-        wlr_drm_syncobj_timeline_unref(job->timeline);
-        delete job;
-        return false;
-    }
+    job->frame = frame;
+    frame->job = job;
+    job->loop = frame->output->event_loop;
     job->source = wlr_buffer_lock(source);
     job->target = wlr_buffer_lock(frame->target);
-    job->output = frame->output;
+    job->output_id = reinterpret_cast<uintptr_t>(frame->output);
     wl_list_insert(&capture->jobs, &job->link);
-    wlr_buffer_pass_options sync{};
-    sync.signal_timeline = job->timeline;
-    sync.signal_point = 1;
-    auto *pass = wlr_renderer_begin_buffer_pass(renderer, job->target, &sync);
-    if (!pass) {
-        job_finish(job);
-        return false;
+    if (!collect_acquires(job, job->target, DMA_BUF_SYNC_WRITE) ||
+        !collect_acquires(job, source, DMA_BUF_SYNC_READ) ||
+        (source != primary && !collect_acquires(job, primary, DMA_BUF_SYNC_READ))) {
+        retire_job(job, false);
+        return;
     }
-    const auto &box = frame->box;
-    wlr_render_texture_options options{};
-    options.texture = texture;
-    options.src_box = {double(box.x), double(box.y), double(box.width), double(box.height)};
-    options.dst_box = {0, 0, box.width, box.height};
-    options.blend_mode = WLR_RENDER_BLEND_MODE_NONE;
-    wlr_render_pass_add_texture(pass, &options);
-    if (!wlr_render_pass_submit(pass)) {
-        job_finish(job);
-        return false;
+    if (job->acquire_count) {
+        // A client-controlled reader can remain unsignalled indefinitely.
+        // Expire before drawing rather than pinning an output buffer forever.
+        job->timeout = wl_event_loop_add_timer(job->loop, acquire_timeout, job);
+        if (!job->timeout || wl_event_source_timer_update(job->timeout, 1000) < 0) {
+            retire_job(job, false);
+            return;
+        }
     }
-    // Explicit signalling replaces the renderer's implicit release fences.
-    // Preserve linux-dmabuf ordering for future users of BOTH buffers,
-    // including if the client destroys its frame before the fence fires.
-    const int fd = wlr_drm_syncobj_timeline_export_sync_file(job->timeline, 1);
-    if (fd < 0) {
-        return false; // The job still owns its buffers until completion.
-    }
-    const bool readable = publish_fence(job->target, DMA_BUF_SYNC_WRITE, fd);
-    const bool reusable = publish_fence(job->source, DMA_BUF_SYNC_READ, fd);
-    close(fd);
-    if (!readable || !reusable) {
-        return false;
-    }
-    frame->job = job;
-    job->frame = frame;
-    return true;
+    advance_job(job);
 }
 
-static bool copy_pixels(struct legacy_frame *frame, struct wlr_buffer *source) noexcept {
-    const auto &box = frame->box;
-    if (!source || box.x < 0 || box.y < 0 || box.x > source->width - box.width ||
-        box.y > source->height - box.height) {
-        return false;
-    }
+static bool copy_shm(struct legacy_frame *frame, struct wlr_buffer *source) noexcept {
     auto *texture = wlr_texture_from_buffer(frame->output->renderer, source);
     if (!texture) {
         return false;
     }
-    const bool copied =
-        frame->dma_copy ? render_to_dmabuf(frame, source, texture) : read_pixels(frame, texture);
+    const bool copied = read_pixels(frame, texture);
     wlr_texture_destroy(texture);
     return copied;
 }
@@ -586,15 +695,21 @@ void legacy_capture_present(LegacyCaptureState *capture, struct wlr_output *outp
             continue;
         }
         struct wlr_buffer *source = frame->with_cursor ? cursor_buffer : buffer;
-        if (!copy_pixels(frame, source)) {
+        const auto &box = frame->box;
+        if (!source || box.x < 0 || box.y < 0 || box.x > source->width - box.width ||
+            box.y > source->height - box.height) {
             frame_fail(frame);
             continue;
         }
         frame->presented = when;
         frame->cursor = stamp;
         frame->revision = content_revision;
-        if (!frame->job) {
+        if (frame->dma_copy) {
+            render_to_dmabuf(frame, buffer, source);
+        } else if (copy_shm(frame, source)) {
             frame_ready(frame);
+        } else {
+            frame_fail(frame);
         }
     }
 }
