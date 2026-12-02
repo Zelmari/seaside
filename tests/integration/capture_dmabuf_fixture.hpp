@@ -23,4 +23,5 @@ struct DmaTarget {
     bool allocate(const DmaFeedback &feedback, uint32_t width, uint32_t height, uint32_t format);
     wl_buffer *export_buffer(zwp_linux_dmabuf_v1 *factory, uint64_t modifier) const;
     bool pixels_match(uint32_t background, uint32_t cursor, int x, int y, int cursor_size) const;
+    bool add_reader(int fence_fd) const;
 };

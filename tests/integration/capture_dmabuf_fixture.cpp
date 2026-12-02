@@ -110,6 +110,17 @@ wl_buffer *DmaTarget::export_buffer(zwp_linux_dmabuf_v1 *factory, uint64_t modif
     return buffer;
 }
 
+bool DmaTarget::add_reader(int fence_fd) const {
+    dma_buf_import_sync_file fence{.flags = DMA_BUF_SYNC_READ, .fd = fence_fd};
+    const int fd = gbm_bo_get_fd_for_plane(bo, 0);
+    if (fd < 0) {
+        return false;
+    }
+    const bool ok = drmIoctl(fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &fence) == 0;
+    close(fd);
+    return ok;
+}
+
 bool DmaTarget::pixels_match(uint32_t background, uint32_t cursor, int x, int y, int size) const {
     const auto width = gbm_bo_get_width(bo), height = gbm_bo_get_height(bo);
     const auto stride = gbm_bo_get_stride_for_plane(bo, 0), offset = gbm_bo_get_offset(bo, 0);

@@ -2,6 +2,7 @@
 #include "output_capture.hpp"
 #include "capture_dmabuf_fixture.hpp"
 #include "capture_fence_fixture.hpp"
+#include "capture_gpu_gate.hpp"
 #include "scene_bridge.hpp"
 #include "tearing-control-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
@@ -41,6 +42,7 @@ extern "C" {
 #include <wlr/backend/drm.h>
 #include <wlr/backend/headless.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/pixman.h>
 #include <wlr/render/swapchain.h>
@@ -152,6 +154,8 @@ struct CaptureFixture {
     bool blue_output;
     bool patterned_output;
     bool empty_output_damage;
+    struct wlr_buffer *fixed_primary;
+    struct wlr_drm_syncobj_timeline *explicit_primary;
     struct listed_window windows[3];
 };
 
@@ -448,6 +452,19 @@ static void render_output(struct wl_listener *listener, void *data) noexcept {
     auto *output = static_cast<wlr_output *>(data);
     struct wlr_output_state state;
     wlr_output_state_init(&state);
+    if (fixture->fixed_primary) {
+        wlr_output_state_set_buffer(&state, fixture->fixed_primary);
+        fixture->render_failed = !wlr_output_commit_state(output, &state);
+        if (fixture->explicit_primary && !fixture->render_failed) {
+            // Headless doesn't implement an IN_FENCE_FD. Supply the equivalent
+            // commit notification, then let its real presentation event fire.
+            wlr_output_state_set_wait_timeline(&state, fixture->explicit_primary, 1);
+            wlr_output_event_commit commit{.output = output, .when = {}, .state = &state};
+            wl_signal_emit_mutable(&output->events.commit, &commit);
+        }
+        wlr_output_state_finish(&state);
+        return;
+    }
     if (fixture->empty_output_damage) {
         pixman_region32_t damage;
         pixman_region32_init(&damage);
@@ -1158,14 +1175,32 @@ static bool check_dma_capture(CaptureFixture *fixture) noexcept {
     capture_test_deliver_dma_completion();
     CHECK(pump_until(fixture, &buffer_released) && !client.ready);
 
-    frame = legacy_region(fixture, &client);
-    CHECK(pump_until(fixture, &client.constrained));
-    buffer_released = false;
-    capture_test_fail_dma_pass();
-    zwlr_screencopy_frame_v1_copy(frame, client.buffer);
-    CHECK(pump_until(fixture, &client.ready) && client.failed && buffer_released &&
-          fixture->output->attach_render_locks == 0);
-    zwlr_screencopy_frame_v1_destroy(frame);
+    for (const auto fault :
+         {DmaFault::begin, DmaFault::target_acquire, DmaFault::source_acquire,
+          DmaFault::missing_fence, DmaFault::submit, DmaFault::publish, DmaFault::completion}) {
+        frame = legacy_region(fixture, &client);
+        CHECK(pump_until(fixture, &client.constrained));
+        buffer_released = false;
+        const unsigned drained = capture_test_dma_drains();
+        const unsigned draws = capture_test_dma_submissions();
+        capture_test_dma_fault(fault);
+        const bool submitted = fault == DmaFault::submit || fault == DmaFault::publish ||
+                               fault == DmaFault::completion;
+        if (submitted) {
+            capture_test_hold_dma_completion();
+        }
+        zwlr_screencopy_frame_v1_copy(frame, client.buffer);
+        if (submitted) {
+            CHECK(wait_dma_completion(fixture) && !client.ready && !buffer_released);
+            capture_test_deliver_dma_completion();
+        }
+        CHECK(pump_until(fixture, &client.ready) && client.failed && buffer_released &&
+              fixture->output->attach_render_locks == 0);
+        CHECK(capture_test_dma_drains() == drained + (fault == DmaFault::missing_fence));
+        CHECK(capture_test_dma_submissions() ==
+              draws + (submitted || fault == DmaFault::missing_fence));
+        zwlr_screencopy_frame_v1_destroy(frame);
+    }
 
     // Size and fourcc match, but this modifier was not renderable. Failure
     // leaves the connection intact for a fresh SHM frame.
@@ -1177,6 +1212,176 @@ static bool check_dma_capture(CaptureFixture *fixture) noexcept {
     wl_buffer_destroy(unsupported);
     CHECK(pump_until(fixture, &client.ready) && client.failed &&
           fixture->output->attach_render_locks == 0 && texture_readbacks == readbacks);
+    return true;
+}
+
+static std::optional<bool> check_busy_dma(CaptureFixture *fixture,
+                                          std::optional<seaside::OutputCapture> &capture) {
+    // Re-present existing primaries. A test producer can occupy the GPU
+    // queue; output rendering must not queue behind the stalled draw.
+    auto *first_primary = wlr_swapchain_acquire(fixture->output->swapchain);
+    auto *second_primary = wlr_swapchain_acquire(fixture->output->swapchain);
+    const ScopeExit unlock{[&] noexcept {
+        fixture->fixed_primary = nullptr;
+        wlr_buffer_unlock(first_primary);
+        wlr_buffer_unlock(second_primary);
+    }};
+    CHECK(first_primary && second_primary);
+    fixture->fixed_primary = first_primary;
+    capture_client clients[3]{};
+    DmaTarget targets[3];
+    zwlr_screencopy_frame_v1 *frames[3]{};
+    bool released[3]{};
+    const ScopeExit cleanup{[&] noexcept {
+        for (int i = 0; i < 3; ++i) {
+            if (frames[i]) {
+                zwlr_screencopy_frame_v1_destroy(frames[i]);
+            }
+            release_buffer(&clients[i]);
+        }
+    }};
+    auto frame = [&](int i) {
+        if (frames[i]) {
+            zwlr_screencopy_frame_v1_destroy(frames[i]);
+        }
+        auto &client = clients[i];
+        client.constrained = client.failed = client.ready = released[i] = false;
+        client.dma_format = 0;
+        frames[i] = zwlr_screencopy_manager_v1_capture_output_region(
+            fixture->legacy_manager, 0, fixture->client_output, 0, 0, 8, 8);
+        zwlr_screencopy_frame_v1_add_listener(frames[i], &legacy_listener, &client);
+        return pump_until(fixture, &client.constrained) && !client.failed;
+    };
+    for (int i = 0; i < 3; ++i) {
+        CHECK(frame(i) && targets[i].allocate(fixture->dma_feedback, 8, 8, clients[i].dma_format));
+        clients[i].buffer = targets[i].export_buffer(fixture->dmabuf, DRM_FORMAT_MOD_LINEAR);
+        CHECK(clients[i].buffer);
+        wl_buffer_add_listener(clients[i].buffer, &release_listener, &released[i]);
+    }
+    auto *timeline = wlr_drm_syncobj_timeline_create(targets[0].drm_fd);
+    CHECK(timeline);
+    const ScopeExit unref{[&] noexcept {
+        fixture->explicit_primary = nullptr;
+        wlr_drm_syncobj_timeline_unref(timeline);
+    }};
+    fixture->explicit_primary = timeline;
+    auto draws = capture_test_dma_submissions();
+    // No materialized point; then a materialized point with an injected
+    // negative sync_file status. Neither is permission to sample the primary.
+    for (bool materialized : {false, true}) {
+        if (materialized) {
+            CHECK(wlr_drm_syncobj_timeline_signal(timeline, 1));
+            capture_test_dma_fault(DmaFault::explicit_acquire);
+        }
+        zwlr_screencopy_frame_v1_copy(frames[0], clients[0].buffer);
+        CHECK(pump_until(fixture, &clients[0].ready) && clients[0].failed && released[0] &&
+              capture_test_dma_submissions() == draws);
+        CHECK(frame(0));
+    }
+    auto gate = CaptureGpuGate::create(targets[0].drm_fd);
+    if (!gate) {
+        puts("SKIP: Vulkan test producer unavailable for host-controlled sync_file");
+        return std::nullopt;
+    }
+    // A pending external reader must finish BEFORE the compositor draws.
+    CHECK(targets[0].add_reader(gate->fence_fd()));
+    zwlr_screencopy_frame_v1_copy(frames[0], clients[0].buffer);
+    CHECK(pump_for(fixture, 40) && !clients[0].ready && !released[0] &&
+          capture_test_dma_submissions() == draws);
+    gate->signal();
+    CHECK(pump_until(fixture, &clients[0].ready) && !clients[0].failed &&
+          capture_test_dma_submissions() == draws + 1 && released[0]);
+    CHECK(frame(0));
+    fixture->explicit_primary = nullptr;
+
+    // A client can leave a prior reader unfinished. Expire this acquire
+    // without submitting, then accept the next request on the same buffer.
+    gate = CaptureGpuGate::create(targets[0].drm_fd);
+    CHECK(gate && targets[0].add_reader(gate->fence_fd()));
+    draws = capture_test_dma_submissions();
+    zwlr_screencopy_frame_v1_copy(frames[0], clients[0].buffer);
+    CHECK(pump_until(fixture, &clients[0].ready) && clients[0].failed && released[0] &&
+          capture_test_dma_submissions() == draws);
+    pollfd reader{.fd = gate->fence_fd(), .events = POLLIN, .revents = 0};
+    CHECK(poll(&reader, 1, 0) == 0);
+    gate->signal();
+    CHECK(frame(0));
+
+    // Losing the native fence after a genuine, queued draw must synchronously
+    // drain it. Release the GPU gate only after glFinish has actually begun.
+    gate = CaptureGpuGate::create(targets[0].drm_fd);
+    CHECK(gate);
+    capture_test_block_next_draw(gate->fence_fd());
+    capture_test_dma_fault(DmaFault::missing_fence);
+    const unsigned drained = capture_test_dma_drains();
+    {
+        std::atomic_bool released_gate = false;
+        std::jthread release([&](std::stop_token stop) {
+            while (!stop.stop_requested() && capture_test_dma_drains() == drained) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            released_gate = true;
+            gate->signal();
+        });
+        zwlr_screencopy_frame_v1_copy(frames[0], clients[0].buffer);
+        CHECK(pump_until(fixture, &clients[0].ready) && clients[0].failed && released[0] &&
+              capture_test_dma_drains() == drained + 1 && released_gate);
+    }
+    CHECK(frame(0));
+
+    gate = CaptureGpuGate::create(targets[0].drm_fd);
+    CHECK(gate);
+    capture_test_block_next_draw(gate->fence_fd());
+    draws = capture_test_dma_submissions();
+    for (int i : {0, 1}) {
+        fixture->fixed_primary = i ? second_primary : first_primary;
+        if (i == 0) {
+            capture_test_dma_fault(DmaFault::publish);
+        }
+        zwlr_screencopy_frame_v1_copy(frames[i], clients[i].buffer);
+        for (int j = 0; capture_test_dma_submissions() != draws + i + 1 && j < 100; ++j) {
+            CHECK(transfer_messages(fixture));
+        }
+        CHECK(capture_test_dma_submissions() == draws + i + 1 && capture_test_last_draw_pending());
+    }
+    wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_transform(&state, WL_OUTPUT_TRANSFORM_180);
+    const bool committed = wlr_output_commit_state(fixture->output, &state);
+    wlr_output_state_finish(&state);
+    CHECK(committed && sync_client(fixture));
+    // The third descriptor was invalidated, but the first two writes remain
+    // charged to this output and have neither failed nor released early.
+    CHECK(clients[2].failed && !clients[0].ready && !clients[1].ready && !released[0] &&
+          !released[1]);
+    CHECK(frame(2));
+    zwlr_screencopy_frame_v1_copy(frames[2], clients[2].buffer);
+    CHECK(pump_until(fixture, &clients[2].ready) && clients[2].failed &&
+          capture_test_dma_submissions() == draws + 2 && capture_test_last_draw_pending());
+    gate->signal();
+    CHECK(pump_until(fixture, &released[0]) && pump_until(fixture, &released[1]) &&
+          clients[0].failed && clients[1].failed);
+
+    CHECK(frame(2));
+    gate = CaptureGpuGate::create(targets[2].drm_fd);
+    CHECK(gate);
+    capture_test_block_next_draw(gate->fence_fd());
+    capture_test_dma_fault(DmaFault::submit);
+    zwlr_screencopy_frame_v1_copy(frames[2], clients[2].buffer);
+    for (int i = 0; capture_test_dma_submissions() != draws + 3 && i < 100; ++i) {
+        CHECK(transfer_messages(fixture));
+    }
+    CHECK(capture_test_last_draw_pending());
+    std::atomic_bool signaled = false;
+    std::jthread release([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        signaled = true;
+        gate->signal();
+    });
+    capture.reset();
+    CHECK(signaled && pump_until(fixture, &released[2]) && clients[2].failed);
+    puts("busy DMA-BUF PASS pending-reader=waited timeout=no-draw explicit-source=checked "
+         "missing-fence=drained pending-writes=2 transform-cap=preserved teardown=drained");
     return true;
 }
 
@@ -1219,9 +1424,9 @@ static bool check_transformed_dma(CaptureFixture *fixture) noexcept {
     zwlr_screencopy_frame_v1_copy(frame, client.buffer);
     CHECK(wait_dma_completion(fixture));
     remove_output(fixture);
-    CHECK(pump_until(fixture, &client.ready) && client.failed && !released);
+    CHECK(sync_client(fixture) && !client.ready && !released);
     capture_test_deliver_dma_completion();
-    CHECK(pump_until(fixture, &released));
+    CHECK(pump_until(fixture, &client.ready) && client.failed && released);
     return true;
 }
 
@@ -1700,7 +1905,8 @@ static bool check_display_destroy() noexcept {
     return !capture.copy_manager() && !capture.client_ready(getpid(), getuid());
 }
 
-static std::optional<bool> run_capture(bool part7, bool screenshot, const char *gpu) noexcept {
+static std::optional<bool> run_capture(bool part7, bool screenshot, const char *gpu,
+                                       bool busy) noexcept {
     CHECK(check_display_destroy());
     CaptureFixture fixture{};
     std::optional<seaside::OutputCapture> capture;
@@ -1847,10 +2053,12 @@ static std::optional<bool> run_capture(bool part7, bool screenshot, const char *
 
     if (gpu) {
         CHECK(fixture.dmabuf);
-        if (!fixture.renderer->features.timeline) {
+        const bool vulkan = strcmp(gpu, "vulkan") == 0;
+        const bool disabled_sync = getenv("WLR_RENDER_NO_EXPLICIT_SYNC") != nullptr;
+        if (vulkan || !fixture.renderer->features.timeline || disabled_sync) {
             CHECK(check_legacy_versions(&fixture) && check_legacy_capture(&fixture));
-            puts("no renderer timeline: SHM-only negotiation and capture passed");
-            return getenv("WLR_RENDER_NO_EXPLICIT_SYNC") ? std::optional(true) : std::nullopt;
+            puts("SHM-only negotiation and capture passed (no qualified GLES2 completion)");
+            return !busy && (vulkan || disabled_sync) ? std::optional(true) : std::nullopt;
         }
         auto *feedback = fixture.dma_feedback.request(fixture.dmabuf);
         CHECK(pump_until(&fixture, &fixture.dma_feedback.done));
@@ -1873,6 +2081,9 @@ static std::optional<bool> run_capture(bool part7, bool screenshot, const char *
             return std::nullopt;
         }
         CHECK(source->dmabuf_device == fixture.dma_feedback.main_device);
+        if (busy) {
+            return check_busy_dma(&fixture, capture);
+        }
         CHECK(check_dma_capture(&fixture) && check_legacy_versions(&fixture) &&
               check_legacy_capture(&fixture, true) && check_transformed_dma(&fixture));
         printf("legacy DMA-BUF PASS renderer=%s client=GBM readbacks=0 crop=scaled-rotated "
@@ -1933,13 +2144,14 @@ static std::optional<bool> run_capture(bool part7, bool screenshot, const char *
 
 int main(int argc, char **argv) {
     const char *gpu = nullptr;
-    if (argc == 2 && strcmp(argv[1], "dmabuf") == 0) {
+    bool busy = argc == 2 && strcmp(argv[1], "dmabuf-busy") == 0;
+    if (busy || (argc == 2 && strcmp(argv[1], "dmabuf") == 0)) {
         gpu = "gles2";
     } else if (argc == 2 && strcmp(argv[1], "dmabuf-vulkan") == 0) {
         gpu = "vulkan";
     }
     const bool screenshot = argc == 2 && strcmp(argv[1], "part13") == 0;
-    auto result =
-        run_capture(screenshot || (argc == 2 && strcmp(argv[1], "part7") == 0), screenshot, gpu);
+    auto result = run_capture(screenshot || (argc == 2 && strcmp(argv[1], "part7") == 0),
+                              screenshot, gpu, busy);
     return !result ? 77 : *result ? 0 : 1;
 }

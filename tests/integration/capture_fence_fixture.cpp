@@ -8,6 +8,7 @@ extern "C" {
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 }
 
@@ -20,31 +21,6 @@ static constinit wlr_linux_drm_syncobj_surface_v1_state surface_state = [] {
 static struct wlr_drm_syncobj_timeline_waiter *pending;
 static wlr_drm_syncobj_timeline_ready_callback completed;
 static bool enabled, signalled;
-static bool hold_dma, fail_dma;
-static struct wlr_drm_syncobj_timeline_waiter *held_dma;
-static wlr_drm_syncobj_timeline_ready_callback dma_callback;
-
-void capture_test_hold_dma_completion() {
-    hold_dma = true;
-}
-
-void capture_test_fail_dma_pass() {
-    fail_dma = true;
-}
-
-static void hold_dma_completion(struct wlr_drm_syncobj_timeline_waiter *waiter) noexcept {
-    held_dma = waiter;
-}
-
-bool capture_test_dma_completed() {
-    return held_dma != nullptr;
-}
-
-void capture_test_deliver_dma_completion() {
-    auto *waiter = held_dma;
-    held_dma = nullptr;
-    dma_callback(waiter);
-}
 
 static void require(bool condition) noexcept {
     if (!condition) {
@@ -112,11 +88,6 @@ bool __wrap_wlr_drm_syncobj_timeline_waiter_init(struct wlr_drm_syncobj_timeline
                                                  struct wl_event_loop *loop,
                                                  wlr_drm_syncobj_timeline_ready_callback callback) {
     if (timeline != &fence) {
-        if (hold_dma) {
-            hold_dma = false;
-            dma_callback = callback;
-            callback = hold_dma_completion;
-        }
         return __real_wlr_drm_syncobj_timeline_waiter_init(waiter, timeline, point, flags, loop,
                                                            callback);
     }
@@ -154,8 +125,7 @@ __real_wlr_renderer_begin_buffer_pass(struct wlr_renderer *renderer, struct wlr_
 struct wlr_render_pass *
 __wrap_wlr_renderer_begin_buffer_pass(struct wlr_renderer *renderer, struct wlr_buffer *buffer,
                                       const struct wlr_buffer_pass_options *options) {
-    if (fail_dma && options && options->signal_timeline) {
-        fail_dma = false;
+    if (capture_test_fail_begin(buffer->width, buffer->height)) {
         return nullptr;
     }
     if (options && options->signal_timeline == &fence) {
@@ -170,6 +140,7 @@ void __real_wlr_render_pass_add_texture(struct wlr_render_pass *pass,
                                         const struct wlr_render_texture_options *options);
 void __wrap_wlr_render_pass_add_texture(struct wlr_render_pass *pass,
                                         const struct wlr_render_texture_options *options) {
+    capture_test_wait_before_texture();
     if (options->wait_timeline == &fence) {
         struct wlr_render_texture_options copy = *options;
         copy.wait_timeline = nullptr;

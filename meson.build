@@ -263,22 +263,30 @@ blur_test = executable(
 )
 test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeout: 10)
 
+capture_test_vk = dependency('vulkan', required: false)
+have_test_vk = capture_test_vk.found() and wlroots.get_variable(pkgconfig: 'have_vulkan_renderer') == 'true'
 capture_test = executable(
   'seaside-output-capture-test',
   ['tests/integration/output_capture.cpp', 'tests/integration/capture_fence_fixture.cpp',
-   'tests/integration/capture_dmabuf_fixture.cpp', display_protocols['linux-dmabuf-v1'],
+   'tests/integration/capture_dmabuf_fixture.cpp', 'tests/integration/capture_dma_faults.cpp',
+   'tests/integration/capture_gpu_gate.cpp', display_protocols['linux-dmabuf-v1'],
    'src/window_screenshot.cpp', capture_source_client, capture_copy_client, capture_copy_code,
    xdg_output_client, xdg_output_code, xdg_shell_client_header, xdg_shell_private_code,
    foreign_toplevel_client, legacy_capture_client, display_protocols['tearing-control-v1'], display_protocols['viewporter']],
   include_directories: include_directories('src'),
-  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads, dependency('gbm')],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads,
+                 dependency('gbm'), capture_test_vk] + capture_gl,
+  cpp_args: ['-DSEASIDE_TEST_VULKAN=' + (have_test_vk ? '1' : '0')],
   link_args: ['-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
               '-Wl,--wrap=wlr_linux_drm_syncobj_v1_state_add_release_point',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_create', '-Wl,--wrap=wlr_drm_syncobj_timeline_unref',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_init', '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_finish',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_check', '-Wl,--wrap=wlr_renderer_begin_buffer_pass',
+              '-Wl,--wrap=wlr_drm_syncobj_timeline_export_sync_file',
               '-Wl,--wrap=wlr_render_pass_add_texture', '-Wl,--wrap=wlr_output_commit_state',
-              '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap', '-Wl,--wrap=wlr_texture_read_pixels'],
+              '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap', '-Wl,--wrap=wlr_texture_read_pixels',
+              '-Wl,--wrap=eglGetProcAddress', '-Wl,--wrap=glFinish', '-Wl,--wrap=drmIoctl',
+              '-Wl,--wrap=wlr_render_pass_submit', '-Wl,--wrap=wl_event_loop_add_fd'],
   link_with: [capture_foundation, core], install: false,
 )
 test('part3-output-capture', capture_test, suite: ['integration', 'part3'], timeout: 25,
@@ -288,6 +296,7 @@ test('part7-selected-capture', capture_test, args: ['part7'], suite: ['integrati
   timeout: 25, env: {'SEASIDE_TEST_PART': '7', 'SEASIDE_REQUIREMENTS': '7.2,11,12.2b'},
 )
 test('legacy-dmabuf-capture', capture_test, args: ['dmabuf'], suite: ['integration', 'part7'], timeout: 25)
+test('legacy-dmabuf-busy', capture_test, args: ['dmabuf-busy'], suite: ['integration', 'part7'], timeout: 25)
 test('legacy-dmabuf-vulkan', capture_test, args: ['dmabuf-vulkan'], suite: ['integration', 'part7'], timeout: 25)
 test('legacy-dmabuf-no-timeline', capture_test, args: ['dmabuf'], suite: ['integration', 'part7'],
   env: {'WLR_RENDER_NO_EXPLICIT_SYNC': '1'}, timeout: 25)
