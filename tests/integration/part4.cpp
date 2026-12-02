@@ -1260,7 +1260,19 @@ bool run_edge_drag(const Fixture &fixture) {
 
     REQUIRE(begin_drag(fixture, tiled, BTN_LEFT, 220, 45));
     desktop.motion(145, 45);
-    desktop.cancel_drag();
+    REQUIRE(connection.wait(client, [&] { return !client.configured.tiled_edges; }));
+    REQUIRE(wait_pixel(connection, client, left.get(), 120, 45, red));
+    // Canceling the preview restores the single tile even though there is no
+    // neighbor to move it to. No later successful action should be needed.
+    const auto rejected =
+        desktop.dispatch(directional_action(ActionKind::move_window, Direction::left));
+    REQUIRE(!rejected && rejected.error() == seaside::DesktopActionError::invalid_state);
+    REQUIRE(wait_tiled(connection, client, right_bounds.width, right_bounds.height));
+    seaside_scene_target restored{};
+    REQUIRE(!fixture.scene.window_at(120, 45, restored));
+    REQUIRE(hit(fixture.scene, right_bounds, tiled));
+    REQUIRE(wait_pixel(connection, client, left.get(), 120, 45, 0));
+    REQUIRE(wait_pixel(connection, client, right.get(), 150, 45, red));
     desktop.button(0, BTN_LEFT, false, super, 145, 45);
     REQUIRE(windows.state().window(tiled)->home_workspace == 6);
     REQUIRE(windows.view(tiled).tile_layout && windows.view(tiled).geometry == right_bounds);

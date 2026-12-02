@@ -130,13 +130,13 @@ bool Desktop::add_output(wlr_output *output, std::string_view id, WindowRect bou
         outputs_.erase(record);
         return false;
     }
-    discard_drag();
     if (!windows_.add_output(record->second.id, bounds, bounds)) {
         scene_.remove_output(output);
         outputs_.erase(record);
         cancel_drag();
         return false;
     }
+    discard_drag();
     project();
     return true;
 } catch (...) {
@@ -164,16 +164,18 @@ bool Desktop::update_output(wlr_output *output, WindowRect bounds) noexcept try 
     if (found == outputs_.end()) {
         return false;
     }
-    discard_drag();
     if (!scene_.place_output(output, bounds.x, bounds.y)) {
+        cancel_drag();
         return false;
     }
     const auto work = from_scene(scene_.layer_work_area(output, to_scene(bounds),
                                                         windows_.has_fullscreen(found->second.id)));
     if (!windows_.update_output(found->second.id, bounds, work)) {
+        cancel_drag();
         return false;
     }
     found->second.work = work;
+    discard_drag();
     project();
     return true;
 } catch (...) {
@@ -185,11 +187,12 @@ void Desktop::set_primary_output(std::string_view id) noexcept try {
     if (windows_.primary_output() == id) {
         return;
     }
-    discard_drag();
     if (!windows_.set_primary_output(id)) {
+        cancel_drag();
         failed_ = true;
         return;
     }
+    discard_drag();
     scene_.select_layer(nullptr);
     project();
 } catch (...) {
@@ -297,7 +300,7 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
             discard_drag();
             if (!windows_.update_output(record.id, *bounds, work)) {
                 failed_ = true;
-                return;
+                continue;
             }
             record.work = work;
         }
@@ -836,7 +839,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     case ActionKind::exit:
     case ActionKind::exec:
         return std::unexpected(Error::invalid_state);
-    default:
+    default: {
         if (const auto valid = require_window(); !valid) {
             return std::unexpected(valid.error());
         }
@@ -847,16 +850,23 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
             return false;
         }
         discard_drag();
+        // An invalid operation still owes the scene the placement restored by cancel_move.
+        const auto reject = [&] {
+            if (had_drag) {
+                project();
+            }
+            return std::unexpected(Error::invalid_state);
+        };
         switch (action.kind) {
         case ActionKind::move_to_workspace: {
             if (action.argument <= 0 || action.argument > workspace_count) {
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             const auto destination = static_cast<WorkspaceId>(action.argument);
             const bool would_change = entry->home_workspace != destination || id != focused ||
                                       current_workspace != destination;
             if (!windows_.move_to_workspace(id, destination)) {
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             changed = would_change;
             break;
@@ -884,17 +894,14 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
             break;
         case ActionKind::move_window:
             if (!windows_.move_window(id, action.direction)) {
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             changed = before.tile_layout || windows_.view(id).geometry != before.geometry;
             break;
         case ActionKind::resize_window: {
             const auto result = resize(id, action.direction, static_cast<int>(action.argument));
             if (result == ResizeResult::invalid) {
-                if (had_drag) {
-                    project();
-                }
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             changed = result == ResizeResult::changed;
             if (!changed && !had_drag) {
@@ -915,6 +922,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
             return std::unexpected(Error::invalid_state);
         }
         break;
+    }
     }
     const bool focus_changed = focused != windows_.focused_window() ||
                                focused_output != windows_.focused_output() ||
