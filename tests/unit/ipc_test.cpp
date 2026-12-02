@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <map>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -191,6 +192,61 @@ TEST_F(IpcFixture, ReassemblesSplitAndCoalescedRecordsAndRejectsInflightDuplicat
     EXPECT_EQ(calls, 2);
     send_all(fd, request(10));
     EXPECT_EQ(receive(fd)["ok"], true);
+}
+
+TEST_F(IpcFixture, BufferedDuplicateCannotRepeatActionAcrossSlicesButNewRequestCanReuseId) {
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    const auto action = request(1, "action.workspace_select", {{"workspace_id", 2}});
+    // The fifth request is beyond the dispatch budget. The sixth has already
+    // started in the same recv; only the seventh starts after the first reply.
+    send_all(fd, action + request(2) + request(3) + request(4) + action + action.substr(0, 10));
+    EXPECT_EQ(receive(fd)["id"], 1);
+    send_all(fd, action.substr(10) + action);
+    for (int id = 2; id <= 4; ++id) {
+        EXPECT_EQ(receive(fd)["id"], id);
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto duplicate = receive(fd);
+        EXPECT_EQ(duplicate["id"], 1);
+        EXPECT_EQ(duplicate["error"]["code"], "invalid_request");
+    }
+    EXPECT_EQ(receive(fd)["ok"], true);
+    EXPECT_EQ(calls, 5);
+}
+
+TEST_F(IpcFixture, ReadsRequestsWhileLargeReplyIsOnlyPartlyWritten) {
+    int handled = 0;
+    const std::string payload(128 * 1024, 'x');
+    server->on_automation(
+        [&](int peer, std::string_view, const IpcJson &) -> IpcResult {
+            const int size = 4096;
+            EXPECT_EQ(setsockopt(peer, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+            ++handled;
+            return IpcJson(payload);
+        },
+        {});
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    const auto action = request(1, "automation.status");
+    send_all(fd, action);
+    int waiting = 0;
+    for (int round = 0; !waiting && round < 10; ++round) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 1), 0);
+        ASSERT_EQ(ioctl(fd, FIONREAD, &waiting), 0);
+    }
+    ASSERT_GT(waiting, 0);
+    ASSERT_LT(static_cast<std::size_t>(waiting), payload.size());
+    send_all(fd, action + request(2));
+    // Leave the send buffer full until the independent action has executed.
+    for (int round = 0; !calls && round < 10; ++round) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 1), 0);
+    }
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(receive(fd)["result"], payload);
+    EXPECT_EQ(receive(fd)["error"]["code"], "invalid_request");
+    EXPECT_EQ(receive(fd)["id"], 2);
+    EXPECT_EQ(handled, 1);
 }
 
 TEST_F(IpcFixture, RejectsBadEnvelopesArgumentsAndAbsentMethods) {

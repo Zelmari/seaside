@@ -107,6 +107,7 @@ struct IpcServer::Impl {
         void ready(std::uint32_t mask);
         bool has_record() const noexcept;
         void consume();
+        void release_buffered_ids(std::uint64_t position);
         void request(std::string_view wire);
         void defer(std::uint64_t id, std::string_view method, const IpcJson &params);
         bool queue(Pending next);
@@ -123,6 +124,14 @@ struct IpcServer::Impl {
         std::string input;
         std::deque<Pending> output;
         std::set<std::uint64_t> ids;
+        // A flushed reply releases its pipeline slot immediately. Already
+        // received records still see the reservation until this byte boundary.
+        struct BufferedId {
+            std::uint64_t end;
+            std::uint64_t id;
+        };
+        std::deque<BufferedId> buffered_ids;
+        std::uint64_t input_start = 0;
         std::size_t queued_bytes = 0;
         std::size_t requests = 0;
         bool subscribed = false;
@@ -354,6 +363,7 @@ void IpcServer::Impl::Peer::ready(std::uint32_t mask) {
                 respond(
                     ipc::parse_record(input).id, false,
                     std::unexpected(IpcError{"invalid_request", "JSONL record needs a newline"}));
+                release_buffered_ids(input_start + input.size());
                 input.clear();
             }
         } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -380,6 +390,13 @@ int IpcServer::Impl::Peer::resume(void *data) noexcept {
     return dispatch(peer.fd.get(), 0, data);
 }
 
+void IpcServer::Impl::Peer::release_buffered_ids(std::uint64_t position) {
+    while (!buffered_ids.empty() && buffered_ids.front().end <= position) {
+        ids.erase(buffered_ids.front().id);
+        buffered_ids.pop_front();
+    }
+}
+
 void IpcServer::Impl::Peer::consume() {
     const auto deadline = std::chrono::steady_clock::now() + request_slice;
     std::size_t begin = 0;
@@ -393,6 +410,7 @@ void IpcServer::Impl::Peer::consume() {
                 subscribed = false;
                 input_closed = true;
                 begin = input.size();
+                release_buffered_ids(input_start + begin);
                 respond(id, false,
                         std::unexpected(IpcError{"invalid_request", "Request exceeds 64 KiB"}));
             }
@@ -405,11 +423,13 @@ void IpcServer::Impl::Peer::consume() {
             request(std::string_view(input).substr(begin, newline - begin));
         }
         begin = newline + 1;
+        release_buffered_ids(input_start + begin);
         if (std::chrono::steady_clock::now() >= deadline) {
             break;
         }
     }
     input.erase(0, begin);
+    input_start = buffered_ids.empty() ? 0 : input_start + begin;
     if (!closed && !input_closed && requests < pending_limit && has_record()) {
         // The whole burst may already be in userspace, with every reply deferred.
         // Resume on a later loop turn even if neither socket direction is ready.
@@ -551,7 +571,11 @@ void IpcServer::Impl::Peer::flush() {
             continue;
         }
         if (record.release_id) {
-            ids.erase(*record.release_id);
+            if (input.empty()) {
+                ids.erase(*record.release_id);
+            } else {
+                buffered_ids.push_back({input_start + input.size(), *record.release_id});
+            }
         }
         if (record.response) {
             --requests;
