@@ -4,13 +4,21 @@
 
 #include "wlr-screencopy-unstable-v1-server-protocol.h"
 
+#include <algorithm>
 #include <drm_fourcc.h>
 #include <limits.h>
+#include <linux/dma-buf.h>
 #include <new>
+#include <span>
 #include <type_traits>
 #include <unistd.h>
 #include <wayland-server-core.h>
 extern "C" {
+#include <wlr/render/dmabuf.h>
+#include <wlr/render/drm_format_set.h>
+#include <wlr/render/drm_syncobj.h>
+#include <wlr/render/pass.h>
+#include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
@@ -24,6 +32,7 @@ struct LegacyCaptureState {
     struct wl_global *global;
     struct wl_list clients;
     struct wl_list frames;
+    struct wl_list jobs;
     LegacyCaptureObserver *observer;
 };
 
@@ -50,10 +59,28 @@ struct legacy_frame {
     struct wlr_output *output;
     struct wlr_box box;
     struct wlr_buffer *target;
+    const struct wlr_drm_format *dmabuf_format;
+    struct dma_job *job;
+    struct timespec presented;
+    struct cursor_stamp cursor;
+    uint64_t revision;
+    bool dma_copy;
     bool with_cursor;
     bool with_damage;
 };
 
+// A client can destroy the protocol frame (or the output can disappear)
+// while the GPU still owns these buffers. Only the completion owns the locks.
+struct dma_job {
+    struct wl_list link;
+    struct legacy_frame *frame;
+    struct wlr_buffer *source, *target;
+    struct wlr_output *output; // Identity for backpressure; never dereferenced.
+    struct wlr_drm_syncobj_timeline *timeline;
+    struct wlr_drm_syncobj_timeline_waiter waiter;
+};
+
+static_assert(std::is_standard_layout_v<dma_job>);
 static_assert(std::is_standard_layout_v<legacy_client>);
 static_assert(std::is_standard_layout_v<legacy_frame>);
 
@@ -65,6 +92,9 @@ static void client_unref(struct legacy_client *client) noexcept {
 }
 
 static void frame_finish(struct legacy_frame *frame) noexcept {
+    if (frame->job) {
+        frame->job->frame = nullptr;
+    }
     if (frame->target) {
         LegacyCaptureState *capture = frame->client->capture;
         capture->observer->legacy_capture_active(frame->output, false);
@@ -96,20 +126,42 @@ static void resource_destroy_frame(struct wl_resource *resource) noexcept {
 static void copy_request(struct wl_resource *resource, struct wl_resource *target,
                          bool with_damage) noexcept {
     auto *frame = static_cast<legacy_frame *>(wl_resource_get_user_data(resource));
-    if (!frame || frame->target) {
+    if (!frame) {
+        // A copy request can cross a failed event (e.g. output unplug).
+        return;
+    }
+    if (frame->target) {
         wl_resource_post_error(resource, ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED,
                                "screencopy frame was already used");
         return;
     }
 
     struct wlr_buffer *buffer = wlr_buffer_try_from_resource(target);
-    struct wlr_shm_attributes attributes;
-    if (!buffer || !wlr_buffer_get_shm(buffer, &attributes) ||
-        attributes.format != DRM_FORMAT_XRGB8888 || buffer->width != frame->box.width ||
-        buffer->height != frame->box.height || attributes.stride != frame->box.width * 4) {
+    bool valid = false;
+    if (buffer && buffer->width == frame->box.width && buffer->height == frame->box.height) {
+        struct wlr_dmabuf_attributes dma;
+        struct wlr_shm_attributes shm;
+        if (wlr_buffer_get_dmabuf(buffer, &dma)) {
+            const auto *format = frame->dmabuf_format;
+            valid = format && format->format == dma.format;
+            if (valid &&
+                !std::ranges::contains(std::span(format->modifiers, format->len), dma.modifier)) {
+                // v3 cannot tell the client which modifiers are renderable.
+                // Leave its connection usable so it can retry with SHM.
+                wlr_buffer_unlock(buffer);
+                frame_fail(frame);
+                return;
+            }
+            frame->dma_copy = valid;
+        } else {
+            valid = wlr_buffer_get_shm(buffer, &shm) && shm.format == DRM_FORMAT_XRGB8888 &&
+                    shm.stride == frame->box.width * 4;
+        }
+    }
+    if (!valid) {
         wlr_buffer_unlock(buffer);
         wl_resource_post_error(resource, ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER,
-                               "screencopy requires the advertised shared-memory buffer");
+                               "screencopy buffer does not match the advertised attributes");
         return;
     }
     frame->target = buffer;
@@ -175,7 +227,9 @@ static void create_frame(struct wl_client *client, struct wl_resource *manager, 
     wl_resource_set_implementation(resource, &frame_impl, nullptr, resource_destroy_frame);
     auto *state = static_cast<legacy_client *>(wl_resource_get_user_data(manager));
     struct wlr_output *output = wlr_output_from_resource(output_resource);
-    if (!state || !output || !state->capture->observer->supports_legacy_capture(output)) {
+    const auto *formats =
+        state && output ? state->capture->observer->legacy_capture_formats(output) : nullptr;
+    if (!formats) {
         zwlr_screencopy_frame_v1_send_failed(resource);
         return;
     }
@@ -200,6 +254,16 @@ static void create_frame(struct wl_client *client, struct wl_resource *manager, 
     zwlr_screencopy_frame_v1_send_buffer(resource, WL_SHM_FORMAT_XRGB8888, box.width, box.height,
                                          box.width * 4);
     if (wl_resource_get_version(resource) >= ZWLR_SCREENCOPY_FRAME_V1_BUFFER_DONE_SINCE_VERSION) {
+        for (const uint32_t format : {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888}) {
+            if (wlr_drm_format_set_has(formats, format, DRM_FORMAT_MOD_LINEAR)) {
+                frame->dmabuf_format = wlr_drm_format_set_get(formats, format);
+                break;
+            }
+        }
+        if (frame->dmabuf_format) {
+            zwlr_screencopy_frame_v1_send_linux_dmabuf(resource, frame->dmabuf_format->format,
+                                                       box.width, box.height);
+        }
         zwlr_screencopy_frame_v1_send_buffer_done(resource);
     }
 }
@@ -265,6 +329,7 @@ LegacyCapture create_legacy_capture(wl_display *display, LegacyCaptureObserver &
     capture->observer = &observer;
     wl_list_init(&capture->clients);
     wl_list_init(&capture->frames);
+    wl_list_init(&capture->jobs);
     capture->global =
         wl_global_create(display, &zwlr_screencopy_manager_v1_interface, 3, capture, bind_manager);
     if (!capture->global) {
@@ -274,6 +339,15 @@ LegacyCapture create_legacy_capture(wl_display *display, LegacyCaptureObserver &
     return LegacyCapture(capture);
 }
 
+static void job_finish(struct dma_job *job) noexcept {
+    wlr_drm_syncobj_timeline_waiter_finish(&job->waiter);
+    wlr_drm_syncobj_timeline_unref(job->timeline);
+    wlr_buffer_unlock(job->source);
+    wlr_buffer_unlock(job->target);
+    wl_list_remove(&job->link);
+    delete job;
+}
+
 void LegacyCaptureDeleter::operator()(LegacyCaptureState *capture) const noexcept {
     if (!capture) {
         return;
@@ -281,6 +355,10 @@ void LegacyCaptureDeleter::operator()(LegacyCaptureState *capture) const noexcep
     struct legacy_frame *frame, *next;
     wl_list_for_each_safe(frame, next, &capture->frames, link) {
         frame_fail(frame);
+    }
+    struct dma_job *job, *next_job;
+    wl_list_for_each_safe(job, next_job, &capture->jobs, link) {
+        job_finish(job);
     }
     struct legacy_client *client, *remaining;
     wl_list_for_each_safe(client, remaining, &capture->clients, link) {
@@ -298,6 +376,12 @@ void legacy_capture_output_lost(LegacyCaptureState *capture, struct wlr_output *
             frame_fail(frame);
         }
     }
+    struct dma_job *job;
+    wl_list_for_each(job, &capture->jobs, link) {
+        if (job->output == output) {
+            job->output = nullptr;
+        }
+    }
     struct legacy_client *client;
     wl_list_for_each(client, &capture->clients, link) {
         if (client->previous_output == output) {
@@ -310,7 +394,7 @@ bool legacy_capture_wants_cursor(const LegacyCaptureState *capture,
                                  struct wlr_output *output) noexcept {
     const struct legacy_frame *frame;
     wl_list_for_each(frame, &capture->frames, link) {
-        if (frame->output == output && frame->target && frame->with_cursor) {
+        if (frame->output == output && frame->target && !frame->job && frame->with_cursor) {
             return true;
         }
     }
@@ -338,11 +422,7 @@ static bool changed(const struct legacy_frame *frame, uint64_t revision,
            state->cursor.y != stamp.y;
 }
 
-static bool read_pixels(const struct legacy_frame *frame, struct wlr_buffer *buffer) noexcept {
-    struct wlr_texture *texture = wlr_texture_from_buffer(frame->output->renderer, buffer);
-    if (!texture) {
-        return false;
-    }
+static bool read_pixels(const struct legacy_frame *frame, struct wlr_texture *texture) noexcept {
     void *pixels;
     uint32_t format;
     size_t stride;
@@ -362,6 +442,133 @@ static bool read_pixels(const struct legacy_frame *frame, struct wlr_buffer *buf
         }
         wlr_buffer_end_data_ptr_access(frame->target);
     }
+    return copied;
+}
+
+static void frame_ready(struct legacy_frame *frame) noexcept {
+    auto *client = frame->client;
+    client->previous_output = frame->output;
+    client->previous_box = frame->box;
+    client->cursor = frame->cursor;
+    client->revision = frame->revision;
+    zwlr_screencopy_frame_v1_send_flags(frame->resource, 0);
+    if (frame->with_damage) {
+        zwlr_screencopy_frame_v1_send_damage(frame->resource, 0, 0, frame->box.width,
+                                             frame->box.height);
+    }
+    const uint64_t seconds = frame->presented.tv_sec;
+    zwlr_screencopy_frame_v1_send_ready(frame->resource, seconds >> 32, seconds,
+                                        frame->presented.tv_nsec);
+    frame_finish(frame);
+}
+
+static void dma_complete(struct wlr_drm_syncobj_timeline_waiter *waiter) noexcept {
+    struct dma_job *job = wl_container_of(waiter, job, waiter);
+    if (job->frame) {
+        bool signaled = false;
+        if (wlr_drm_syncobj_timeline_check(job->timeline, 1, 0, &signaled) && signaled) {
+            frame_ready(job->frame);
+        } else {
+            frame_fail(job->frame);
+        }
+    }
+    job_finish(job);
+}
+
+static bool publish_fence(struct wlr_buffer *buffer, uint32_t access, int fd) noexcept {
+    struct wlr_dmabuf_attributes dma;
+    if (!wlr_buffer_get_dmabuf(buffer, &dma)) {
+        return false;
+    }
+    struct dma_buf_import_sync_file fence{.flags = access, .fd = fd};
+    for (int plane = 0; plane < dma.n_planes; ++plane) {
+        if (drmIoctl(dma.fd[plane], DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &fence) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool render_to_dmabuf(struct legacy_frame *frame, struct wlr_buffer *source,
+                             struct wlr_texture *texture) noexcept {
+    auto *capture = frame->client->capture;
+    // A slow/cancelled client must not pin the output's entire swapchain.
+    int on_output = 0;
+    struct dma_job *pending;
+    wl_list_for_each(pending, &capture->jobs, link) {
+        on_output += pending->output == frame->output;
+    }
+    if (on_output >= WLR_SWAPCHAIN_CAP - 2 || wl_list_length(&capture->jobs) >= 16) {
+        return false;
+    }
+    auto *job = new (std::nothrow) dma_job{};
+    if (!job) {
+        return false;
+    }
+    auto *renderer = frame->output->renderer;
+    job->timeline = wlr_drm_syncobj_timeline_create(wlr_renderer_get_drm_fd(renderer));
+    auto *display = wl_client_get_display(wl_resource_get_client(frame->resource));
+    // Arm before submitting, so a failed allocation never leaves untracked work.
+    if (!job->timeline ||
+        !wlr_drm_syncobj_timeline_waiter_init(&job->waiter, job->timeline, 1, 0,
+                                              wl_display_get_event_loop(display), dma_complete)) {
+        wlr_drm_syncobj_timeline_unref(job->timeline);
+        delete job;
+        return false;
+    }
+    job->source = wlr_buffer_lock(source);
+    job->target = wlr_buffer_lock(frame->target);
+    job->output = frame->output;
+    wl_list_insert(&capture->jobs, &job->link);
+    wlr_buffer_pass_options sync{};
+    sync.signal_timeline = job->timeline;
+    sync.signal_point = 1;
+    auto *pass = wlr_renderer_begin_buffer_pass(renderer, job->target, &sync);
+    if (!pass) {
+        job_finish(job);
+        return false;
+    }
+    const auto &box = frame->box;
+    wlr_render_texture_options options{};
+    options.texture = texture;
+    options.src_box = {double(box.x), double(box.y), double(box.width), double(box.height)};
+    options.dst_box = {0, 0, box.width, box.height};
+    options.blend_mode = WLR_RENDER_BLEND_MODE_NONE;
+    wlr_render_pass_add_texture(pass, &options);
+    if (!wlr_render_pass_submit(pass)) {
+        job_finish(job);
+        return false;
+    }
+    // Explicit signalling replaces the renderer's implicit release fences.
+    // Preserve linux-dmabuf ordering for future users of BOTH buffers,
+    // including if the client destroys its frame before the fence fires.
+    const int fd = wlr_drm_syncobj_timeline_export_sync_file(job->timeline, 1);
+    if (fd < 0) {
+        return false; // The job still owns its buffers until completion.
+    }
+    const bool readable = publish_fence(job->target, DMA_BUF_SYNC_WRITE, fd);
+    const bool reusable = publish_fence(job->source, DMA_BUF_SYNC_READ, fd);
+    close(fd);
+    if (!readable || !reusable) {
+        return false;
+    }
+    frame->job = job;
+    job->frame = frame;
+    return true;
+}
+
+static bool copy_pixels(struct legacy_frame *frame, struct wlr_buffer *source) noexcept {
+    const auto &box = frame->box;
+    if (!source || box.x < 0 || box.y < 0 || box.x > source->width - box.width ||
+        box.y > source->height - box.height) {
+        return false;
+    }
+    auto *texture = wlr_texture_from_buffer(frame->output->renderer, source);
+    if (!texture) {
+        return false;
+    }
+    const bool copied =
+        frame->dma_copy ? render_to_dmabuf(frame, source, texture) : read_pixels(frame, texture);
     wlr_texture_destroy(texture);
     return copied;
 }
@@ -371,7 +578,7 @@ void legacy_capture_present(LegacyCaptureState *capture, struct wlr_output *outp
                             const std::timespec &when, uint64_t content_revision) noexcept {
     struct legacy_frame *frame, *next;
     wl_list_for_each_safe(frame, next, &capture->frames, link) {
-        if (frame->output != output || !frame->target) {
+        if (frame->output != output || !frame->target || frame->job) {
             continue;
         }
         const struct cursor_stamp stamp = current_cursor(frame);
@@ -379,23 +586,16 @@ void legacy_capture_present(LegacyCaptureState *capture, struct wlr_output *outp
             continue;
         }
         struct wlr_buffer *source = frame->with_cursor ? cursor_buffer : buffer;
-        if (!source || !read_pixels(frame, source)) {
+        if (!copy_pixels(frame, source)) {
             frame_fail(frame);
             continue;
         }
-        struct legacy_client *state = frame->client;
-        state->previous_output = output;
-        state->previous_box = frame->box;
-        state->cursor = stamp;
-        state->revision = content_revision;
-        zwlr_screencopy_frame_v1_send_flags(frame->resource, 0);
-        if (frame->with_damage) {
-            zwlr_screencopy_frame_v1_send_damage(frame->resource, 0, 0, frame->box.width,
-                                                 frame->box.height);
+        frame->presented = when;
+        frame->cursor = stamp;
+        frame->revision = content_revision;
+        if (!frame->job) {
+            frame_ready(frame);
         }
-        const uint64_t seconds = when.tv_sec;
-        zwlr_screencopy_frame_v1_send_ready(frame->resource, seconds >> 32, seconds, when.tv_nsec);
-        frame_finish(frame);
     }
 }
 

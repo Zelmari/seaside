@@ -7,6 +7,7 @@
 
 struct wl_display;
 struct wlr_buffer;
+struct wlr_drm_format_set;
 struct wlr_output;
 
 namespace seaside {
@@ -15,7 +16,9 @@ struct LegacyCaptureState;
 // Output rendering and cursor composition belong to the observer.
 class LegacyCaptureObserver {
   public:
-    virtual bool supports_legacy_capture(wlr_output *output) const noexcept = 0;
+    // Null for an unavailable output; empty for SHM-only. The owner fails all
+    // outstanding frames before replacing these constraints or removing the output.
+    virtual const wlr_drm_format_set *legacy_capture_formats(wlr_output *output) const noexcept = 0;
     virtual void legacy_capture_active(wlr_output *output, bool active) noexcept = 0;
 
   protected:

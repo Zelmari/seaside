@@ -42,10 +42,11 @@ static_assert(std::is_standard_layout_v<DisplayListener>);
 
 struct OutputCaptureState final : LegacyCaptureObserver {
     ~OutputCaptureState();
-    bool supports_legacy_capture(wlr_output *output) const noexcept override;
+    const wlr_drm_format_set *legacy_capture_formats(wlr_output *output) const noexcept override;
     void legacy_capture_active(wlr_output *output, bool start) noexcept override;
 
     struct wl_display *display;
+    struct wlr_renderer *dmabuf_renderer;
     struct wl_global *output_global;
     struct wlr_ext_image_copy_capture_manager_v1 *copy_manager;
     LegacyCapture legacy;
@@ -64,19 +65,21 @@ struct capture_output {
     OutputCaptureState *owner;
     struct wlr_output *output;
     struct wlr_ext_image_capture_source_v1 source;
+    struct wlr_drm_format_set legacy_formats;
     struct wl_list link;
     struct wl_list sessions;
     struct wl_listener output_destroy;
     struct wl_listener output_commit;
     struct wl_listener output_present;
     struct wlr_buffer *pending_buffer;
-    struct wlr_buffer *cursor_composite;
+    struct wlr_swapchain *cursor_swapchain;
     uint32_t pending_sequence;
     uint64_t content_revision;
     size_t active_sessions;
     size_t legacy_frames;
     bool creating_with_cursor;
     bool constraints_ready;
+    bool pending_native_geometry;
 };
 
 static void start_capture(wlr_ext_image_capture_source_v1 *source, bool with_cursor) noexcept;
@@ -105,7 +108,7 @@ struct capture_frame {
     struct wlr_ext_image_capture_source_v1_frame_event base;
     struct wlr_buffer *buffer;
     struct timespec presented;
-    bool cursor_composited;
+    struct wlr_buffer *cursor_composite;
 };
 
 static_assert(std::is_standard_layout_v<capture_output>);
@@ -118,8 +121,8 @@ static void release_pending(struct capture_output *capture) noexcept {
 }
 
 static void release_composite(struct capture_output *capture) noexcept {
-    wlr_buffer_drop(capture->cursor_composite);
-    capture->cursor_composite = nullptr;
+    wlr_swapchain_destroy(capture->cursor_swapchain);
+    capture->cursor_swapchain = nullptr;
 }
 
 static bool active(const struct capture_output *capture) noexcept {
@@ -190,16 +193,16 @@ static void on_new_session(struct wl_listener *listener, void *data) noexcept {
 
 static bool composite_cursor(struct capture_output *capture, struct capture_frame *frame,
                              const struct wlr_output_cursor *cursor) noexcept {
-    if (frame->cursor_composited) {
+    if (frame->cursor_composite) {
         return true;
     }
     struct wlr_output *output = capture->output;
     struct wlr_renderer *renderer = output->renderer;
-    if (!capture->cursor_composite) {
-        capture->cursor_composite =
-            wlr_allocator_create_buffer(output->allocator, frame->buffer->width,
-                                        frame->buffer->height, &output->swapchain->format);
-        if (!capture->cursor_composite) {
+    if (!capture->cursor_swapchain) {
+        capture->cursor_swapchain =
+            wlr_swapchain_create(output->allocator, frame->buffer->width, frame->buffer->height,
+                                 &output->swapchain->format);
+        if (!capture->cursor_swapchain) {
             return false;
         }
     }
@@ -207,9 +210,10 @@ static bool composite_cursor(struct capture_output *capture, struct capture_fram
     if (!background) {
         return false;
     }
-    struct wlr_render_pass *pass =
-        wlr_renderer_begin_buffer_pass(renderer, capture->cursor_composite, nullptr);
+    auto *composite = wlr_swapchain_acquire(capture->cursor_swapchain);
+    auto *pass = composite ? wlr_renderer_begin_buffer_pass(renderer, composite, nullptr) : nullptr;
     if (!pass) {
+        wlr_buffer_unlock(composite);
         wlr_texture_destroy(background);
         return false;
     }
@@ -236,9 +240,13 @@ static bool composite_cursor(struct capture_output *capture, struct capture_fram
     cursor_options.dst_box = box;
     cursor_options.transform = output->transform;
     wlr_render_pass_add_texture(pass, &cursor_options);
-    frame->cursor_composited = wlr_render_pass_submit(pass);
+    if (wlr_render_pass_submit(pass)) {
+        frame->cursor_composite = composite;
+    } else {
+        wlr_buffer_unlock(composite);
+    }
     wlr_texture_destroy(background);
-    return frame->cursor_composited;
+    return frame->cursor_composite != nullptr;
 }
 
 static void copy_frame(struct wlr_ext_image_capture_source_v1 *source,
@@ -258,7 +266,7 @@ static void copy_frame(struct wlr_ext_image_capture_source_v1 *source,
             if (!composite_cursor(capture, frame, cursor)) {
                 break;
             }
-            buffer = capture->cursor_composite;
+            buffer = frame->cursor_composite;
         }
         if (wlr_ext_image_copy_capture_frame_v1_copy_buffer(client_frame, buffer,
                                                             output->renderer)) {
@@ -273,10 +281,26 @@ static void copy_frame(struct wlr_ext_image_capture_source_v1 *source,
 
 static bool update_constraints(struct capture_output *capture) noexcept {
     struct wlr_output *output = capture->output;
-    return wlr_output_configure_primary_swapchain(output, nullptr, &output->swapchain) &&
-           wlr_ext_image_capture_source_v1_set_constraints_from_swapchain(
-               &capture->source, output->swapchain, output->renderer) &&
-           (capture->source.shm_formats_len || capture->source.dmabuf_formats.len);
+    wlr_drm_format_set_finish(&capture->legacy_formats);
+    if (!wlr_output_configure_primary_swapchain(output, nullptr, &output->swapchain) ||
+        !wlr_ext_image_capture_source_v1_set_constraints_from_swapchain(
+            &capture->source, output->swapchain, output->renderer)) {
+        return false;
+    }
+    // Screencopy v3 sends one fourcc, not a device or a modifier list.
+    // Its client allocates against linux-dmabuf's default feedback. Only
+    // offer pairs both importable on that device and writable for this source.
+    if (output->renderer == capture->owner->dmabuf_renderer && capture->source.dmabuf_device &&
+        output->renderer->features.timeline &&
+        (output->renderer->render_buffer_caps & WLR_BUFFER_CAP_DMABUF)) {
+        const auto *formats =
+            wlr_renderer_get_texture_formats(output->renderer, WLR_BUFFER_CAP_DMABUF);
+        if (formats) {
+            wlr_drm_format_set_intersect(&capture->legacy_formats, &capture->source.dmabuf_formats,
+                                         formats);
+        }
+    }
+    return capture->source.shm_formats_len || capture->source.dmabuf_formats.len;
 }
 
 static void on_output_commit(struct wl_listener *listener, void *data) noexcept {
@@ -284,8 +308,10 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
     const auto *event = static_cast<const wlr_output_event_commit *>(data);
     const uint32_t flags = event->state->committed;
     if (!capture->output->enabled ||
-        (flags & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_SCALE |
-                  WLR_OUTPUT_STATE_TRANSFORM))) {
+        (flags &
+         (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_RENDER_FORMAT |
+          WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_TRANSFORM))) {
+        release_pending(capture);
         legacy_capture_output_lost(capture->owner->legacy.get(), capture->output);
     }
     if (!capture->output->enabled) {
@@ -316,6 +342,15 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
         release_pending(capture);
         capture->pending_buffer = wlr_buffer_lock(event->state->buffer);
         capture->pending_sequence = capture->output->commit_seq;
+        const auto &src = event->state->buffer_src_box;
+        const auto &dst = event->state->buffer_dst_box;
+        const int width = capture->output->width, height = capture->output->height;
+        capture->pending_native_geometry =
+            event->state->buffer->width == width && event->state->buffer->height == height &&
+            src.x == 0 && src.y == 0 &&
+            ((src.width == 0 && src.height == 0) || (src.width == width && src.height == height)) &&
+            dst.x == 0 && dst.y == 0 &&
+            ((dst.width == 0 && dst.height == 0) || (dst.width == width && dst.height == height));
     }
 }
 
@@ -337,21 +372,27 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
             .base = {.damage = &damage},
             .buffer = buffer,
             .presented = event->when,
-            .cursor_composited = false,
+            .cursor_composite = nullptr,
         };
         wl_signal_emit_mutable(&capture->source.events.frame, &frame.base);
         pixman_region32_fini(&damage);
-        if (capture->legacy_frames) {
+        if (capture->legacy_frames && !capture->pending_native_geometry) {
+            // A scaled/cropped scanout does not have the advertised pixel
+            // coordinates. Do not sample an unrelated part of its allocation.
+            legacy_capture_present(capture->owner->legacy.get(), capture->output, nullptr, nullptr,
+                                   event->when, capture->content_revision);
+        } else if (capture->legacy_frames) {
             struct wlr_buffer *with_cursor = buffer;
             const struct wlr_output_cursor *cursor = capture->output->hardware_cursor;
             if (cursor && cursor->enabled && cursor->visible && cursor->texture &&
                 legacy_capture_wants_cursor(capture->owner->legacy.get(), capture->output)) {
                 with_cursor =
-                    composite_cursor(capture, &frame, cursor) ? capture->cursor_composite : nullptr;
+                    composite_cursor(capture, &frame, cursor) ? frame.cursor_composite : nullptr;
             }
             legacy_capture_present(capture->owner->legacy.get(), capture->output, buffer,
                                    with_cursor, event->when, capture->content_revision);
         }
+        wlr_buffer_unlock(frame.cursor_composite);
     } else if (capture->output->enabled) {
         wlr_output_schedule_frame(capture->output);
     }
@@ -371,9 +412,11 @@ static struct capture_output *find_output(const OutputCaptureState *capture,
     return nullptr;
 }
 
-bool OutputCaptureState::supports_legacy_capture(wlr_output *output) const noexcept {
+const wlr_drm_format_set *
+OutputCaptureState::legacy_capture_formats(wlr_output *output) const noexcept {
     const auto *target = find_output(this, output);
-    return target && output->enabled && target->constraints_ready;
+    return target && output->enabled && target->constraints_ready ? &target->legacy_formats
+                                                                  : nullptr;
 }
 
 void OutputCaptureState::legacy_capture_active(wlr_output *output, bool start) noexcept {
@@ -415,6 +458,7 @@ static void detach_output(struct capture_output *capture) noexcept {
      * the output and its render lock are still valid. */
     wlr_ext_image_capture_source_v1_finish(&capture->source);
     legacy_capture_output_lost(capture->owner->legacy.get(), capture->output);
+    wlr_drm_format_set_finish(&capture->legacy_formats);
     release_pending(capture);
     release_composite(capture);
     wl_list_remove(&capture->output_destroy.link);
@@ -608,7 +652,7 @@ OutputCapture::OutputCapture(OutputCapture &&) noexcept = default;
 OutputCapture &OutputCapture::operator=(OutputCapture &&) noexcept = default;
 
 std::expected<OutputCapture, OutputCaptureError>
-OutputCapture::create(wl_display *display) noexcept {
+OutputCapture::create(wl_display *display, wlr_renderer *dmabuf_renderer) noexcept {
     if (!display) {
         return std::unexpected(OutputCaptureError::invalid_display);
     }
@@ -617,6 +661,7 @@ OutputCapture::create(wl_display *display) noexcept {
         return std::unexpected(OutputCaptureError::allocation);
     }
     capture->display = display;
+    capture->dmabuf_renderer = dmabuf_renderer;
     // Privileged session protocols share the local session's UID boundary.
     wl_display_set_global_filter(display, session_global_visible, nullptr);
     capture->display_destroy = {.listener = {.link = {}, .notify = on_display_destroy},

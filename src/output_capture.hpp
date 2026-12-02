@@ -8,6 +8,7 @@
 struct wl_display;
 struct wlr_ext_image_copy_capture_manager_v1;
 struct wlr_output;
+struct wlr_renderer;
 
 namespace seaside {
 namespace detail {
@@ -27,7 +28,10 @@ enum class OutputCaptureError {
 // belong to the display event-loop thread.
 class OutputCapture final {
   public:
-    static std::expected<OutputCapture, OutputCaptureError> create(wl_display *display) noexcept;
+    // Pass the renderer used for the display's linux-dmabuf default feedback,
+    // or null when the display has no linux-dmabuf global.
+    static std::expected<OutputCapture, OutputCaptureError>
+    create(wl_display *display, wlr_renderer *dmabuf_renderer = nullptr) noexcept;
     ~OutputCapture();
     OutputCapture(OutputCapture &&) noexcept;
     OutputCapture &operator=(OutputCapture &&) noexcept;

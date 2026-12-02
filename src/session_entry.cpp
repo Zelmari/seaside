@@ -308,7 +308,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (!idle_) {
             return false;
         }
-        auto capture = seaside::OutputCapture::create(server_.display());
+        auto capture = seaside::OutputCapture::create(
+            server_.display(), server_.dmabuf() ? server_.renderer() : nullptr);
         if (!capture) {
             return false;
         }
