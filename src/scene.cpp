@@ -377,8 +377,8 @@ std::uint32_t Scene::configure_tiled_window(std::uint64_t id,
     return seaside_scene_configure_tiled_window(bridge_.get(), id, geometry);
 }
 
-std::uint32_t Scene::window_commit_serial(std::uint64_t id) const noexcept {
-    return seaside_scene_window_commit_serial(bridge_.get(), id);
+bool Scene::window_size_pending(std::uint64_t id) const noexcept {
+    return seaside_scene_window_size_pending(bridge_.get(), id);
 }
 
 seaside_scene_rect Scene::window_content_geometry(std::uint64_t id) const noexcept {
@@ -387,6 +387,10 @@ seaside_scene_rect Scene::window_content_geometry(std::uint64_t id) const noexce
 
 void Scene::set_fit_resize_buffer(std::uint64_t id, bool fit) noexcept {
     seaside_scene_set_fit_resize_buffer(bridge_.get(), id, fit);
+}
+
+void Scene::set_window_activated(std::uint64_t id, bool activated) noexcept {
+    seaside_scene_set_window_activated(bridge_.get(), id, activated);
 }
 
 wlr_surface *Scene::window_surface(std::uint64_t id) noexcept {

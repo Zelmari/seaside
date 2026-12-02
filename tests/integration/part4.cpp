@@ -72,6 +72,7 @@ extern "C" bool projection_failed_pass_drained() __attribute__((weak));
 extern "C" wl_event_source *__real_wl_event_loop_add_timer(wl_event_loop *loop,
                                                            wl_event_loop_timer_func_t callback,
                                                            void *data);
+extern "C" int __real_wl_event_source_remove(wl_event_source *source);
 extern "C" int __real_wl_event_source_timer_update(wl_event_source *source, int delay);
 
 namespace {
@@ -100,24 +101,21 @@ constexpr std::uint32_t blue = 0x3030a0;
         }                                                                                          \
     } while (false)
 
-// Hold the Desktop deadline while the test prepares and examines pending windows.
-// Timeout checks can then arm the same Wayland timer with its original delay.
+// Only the desktop opening uses a 90 ms timer in these fixtures. Hold each
+// one independently, then run its actual callback with the original delay.
 struct OpeningDeadline {
-    explicit OpeningDeadline(const seaside::Desktop &owner) noexcept : desktop(&owner) {
-        active = this;
-    }
+    OpeningDeadline() noexcept { active = this; }
     ~OpeningDeadline() { active = nullptr; }
     OpeningDeadline(const OpeningDeadline &) = delete;
     OpeningDeadline &operator=(const OpeningDeadline &) = delete;
 
     bool start() const noexcept {
-        return timer && delay > 0 && __real_wl_event_source_timer_update(timer, delay) == 0;
+        return !timers.empty() && __real_wl_event_source_timer_update(timers.front(), delay) == 0;
     }
 
     static inline OpeningDeadline *active = nullptr;
-    const seaside::Desktop *desktop;
-    wl_event_source *timer = nullptr;
-    int delay = 0;
+    static constexpr int delay = 90;
+    std::vector<wl_event_source *> timers;
     unsigned arms = 0;
 };
 
@@ -1476,7 +1474,7 @@ bool check_idle_resize(const Fixture &fixture, Connection &connection, Client &c
 
 bool run_opening_transaction(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
-    OpeningDeadline deadline(desktop);
+    OpeningDeadline deadline;
     auto output = fixture.output();
     REQUIRE(output);
     REQUIRE(desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
@@ -1489,27 +1487,26 @@ bool run_opening_transaction(const Fixture &fixture) {
             second.configured.tiled_edges == all_tiled_edges);
     REQUIRE(connection.attach_configured(second, green));
     REQUIRE(wait_tiled(connection, first, 80, 90));
-    REQUIRE(!second.configured.activated);
-    // Keep the previous layout until the existing client submits its
-    // response. The new client already has a buffer at the right size.
-    REQUIRE(wait_pixel(connection, first, output.get(), 110, 55, red));
+    // The neighbor has not acknowledged or supplied its replacement buffer.
+    REQUIRE(deadline.arms == 0 && connection.roundtrip(second) && second.configured.activated);
     const auto right = desktop.windows().focused_window();
-    REQUIRE(right && right != left);
+    REQUIRE(right && right != left && desktop.keyboard_window() == right);
     const auto workspace = desktop.windows().focused_workspace();
     REQUIRE(workspace);
     const auto unchanged = desktop.dispatch(action(ActionKind::workspace, *workspace));
     REQUIRE(unchanged && !*unchanged);
-    seaside_scene_target pending{};
-    REQUIRE(fixture.scene.window_at(110, 45, pending) && pending.id == left);
-    REQUIRE(wait_pixel(connection, first, output.get(), 110, 55, red));
-    REQUIRE(!desktop.button(left, BTN_LEFT, true, 0, 110, 45));
-    REQUIRE(!desktop.button(left, BTN_LEFT, false, 0, 110, 45));
     seaside_scene_target shown{};
-    REQUIRE(fixture.scene.window_at(110, 45, shown) && shown.id == left);
-    REQUIRE(desktop.windows().focused_window() == left);
-    REQUIRE(connection.attach_configured(first, red));
+    REQUIRE(fixture.scene.window_at(110, 45, shown) && shown.id == right);
+    shown = {};
+    REQUIRE(fixture.scene.window_at(40, 45, shown) && shown.id == left && shown.sx == 80);
     REQUIRE(wait_pixel(connection, second, output.get(), 110, 55, green));
     REQUIRE(wait_pixel(connection, first, output.get(), 40, 55, red));
+    REQUIRE(!desktop.button(left, BTN_LEFT, true, 0, 40, 45));
+    REQUIRE(!desktop.button(left, BTN_LEFT, false, 0, 40, 45));
+    REQUIRE(desktop.keyboard_window() == left);
+    REQUIRE(connection.attach_configured(first, red));
+    shown = {};
+    REQUIRE(fixture.scene.window_at(40, 45, shown) && shown.id == left && shown.sx == 40);
 
     desktop.enable_frame_paced_resize();
     REQUIRE(begin_drag(fixture, *right, BTN_RIGHT, 110, 45));
@@ -1563,7 +1560,7 @@ bool run_opening_transaction(const Fixture &fixture) {
 
 bool run_workspace_during_opening(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
-    OpeningDeadline deadline(desktop);
+    OpeningDeadline deadline;
     auto output = fixture.output();
     REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
     Connection connection(fixture.display);
@@ -1573,11 +1570,16 @@ bool run_workspace_during_opening(const Fixture &fixture) {
     const auto workspace = desktop.windows().focused_workspace();
     REQUIRE(workspace);
     REQUIRE(connection.connect(second) && connection.open(second) &&
-            connection.attach_configured(second, green));
+            connection.attach(second, 8, 8, true, green));
     const auto right = desktop.windows().focused_window();
     REQUIRE(right && right != left && desktop.keyboard_window() == left);
+    const auto reselected = desktop.dispatch(action(ActionKind::workspace, *workspace));
+    REQUIRE(reselected && !*reselected);
+    seaside_scene_target pending{};
+    REQUIRE(fixture.scene.window_at(110, 45, pending) && pending.id == left);
+    REQUIRE(wait_pixel(connection, first, output.get(), 110, 45, red));
     // Reselect throughout the stall. The original opening timer must still fire
-    // while the neighbor withholds its resized buffer.
+    // while the newcomer withholds its requested size.
     REQUIRE(deadline.arms == 1 && deadline.start());
     const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (desktop.keyboard_window() == left && std::chrono::steady_clock::now() < limit) {
@@ -1588,14 +1590,108 @@ bool run_workspace_during_opening(const Fixture &fixture) {
     REQUIRE(deadline.arms == 1 && desktop.keyboard_window() == right);
     REQUIRE(wait_pixel(connection, second, output.get(), 110, 55, green));
     REQUIRE(connection.connect(third) && connection.open(third) &&
-            connection.attach_configured(third, blue));
+            connection.attach(third, 8, 8, true, blue));
     REQUIRE(desktop.keyboard_window() == right);
+    Client fourth;
+    REQUIRE(connection.connect(fourth) && connection.open(fourth) &&
+            connection.attach(fourth, 8, 8, true, green));
+    REQUIRE(deadline.arms == 2 && deadline.timers.size() == 1 &&
+            desktop.keyboard_window() == right);
     const auto switched = desktop.dispatch(action(ActionKind::workspace, 4));
-    REQUIRE(switched && *switched && !desktop.keyboard_window());
+    REQUIRE(switched && *switched && !desktop.keyboard_window() && deadline.timers.empty());
     seaside_scene_target empty{};
     REQUIRE(!fixture.scene.window_at(110, 55, empty));
     REQUIRE(wait_pixel(connection, third, output.get(), 110, 55, 0));
     desktop.remove_output(part3_output_handle(output.get()));
+    return true;
+}
+
+bool run_reversed_tile_maps(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    OpeningDeadline deadline;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    Connection connection(fixture.display);
+    Client first, earlier, later;
+    WindowId first_id{};
+    REQUIRE(map_tiled(fixture, connection, first, first_id, 160, 90, 0, red));
+    REQUIRE(connection.connect(earlier) && connection.open(earlier));
+    REQUIRE(connection.connect(later) && connection.open(later));
+    REQUIRE(wait_tiled(connection, earlier, 80, 90) && wait_tiled(connection, later, 80, 90));
+    REQUIRE(connection.attach_configured(later, blue));
+    REQUIRE(wait_pixel(connection, later, output.get(), 110, 70, blue));
+    // The earlier toplevel hasn't mapped. Recompute its initial prediction
+    // without clearing its tiled state or taking focus from the later one.
+    REQUIRE(wait_tiled(connection, earlier, 80, 45) && !earlier.configured.activated);
+    REQUIRE(connection.attach_configured(earlier, green));
+    REQUIRE(wait_pixel(connection, earlier, output.get(), 110, 70, green));
+    REQUIRE(wait_pixel(connection, later, output.get(), 110, 20, blue));
+    REQUIRE(deadline.arms == 0);
+    return true;
+}
+
+bool run_late_neighbor_after_close(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    Connection connection(fixture.display);
+    Client first, second;
+    WindowId left{};
+    REQUIRE(map_tiled(fixture, connection, first, left, 160, 90, 0, red));
+    REQUIRE(connection.connect(second) && connection.open(second));
+    REQUIRE(connection.attach_configured(second, green));
+    REQUIRE(wait_tiled(connection, first, 80, 90));
+    const auto split_serial = first.serial;
+    second.destroy_window();
+    REQUIRE(connection.roundtrip(second) && wait_tiled(connection, first, 160, 90));
+    REQUIRE(first.serial != split_serial && desktop.keyboard_window() == left);
+    // The old full-size buffer briefly matches the restored allocation. The
+    // in-flight split buffer must still fill the entire tile when it arrives.
+    xdg_surface_ack_configure(first.xdg, split_serial);
+    REQUIRE(connection.attach(first, 80, 90, false, blue));
+    seaside_scene_target hit{};
+    REQUIRE(wait_pixel(connection, first, output.get(), 150, 45, blue));
+    REQUIRE(fixture.scene.window_at(150, 45, hit) && hit.id == left && hit.sx == 75);
+    REQUIRE(connection.attach_configured(first, red));
+    hit = {};
+    REQUIRE(wait_pixel(connection, first, output.get(), 150, 45, red));
+    REQUIRE(fixture.scene.window_at(150, 45, hit) && hit.id == left && hit.sx == 150);
+    return true;
+}
+
+bool run_remote_workspace_during_opening(const Fixture &fixture, seaside::Config config) {
+    auto &desktop = fixture.desktop;
+    OpeningDeadline deadline;
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right);
+    auto *right_handle = part3_output_handle(right.get());
+    REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
+    REQUIRE(desktop.add_output(right_handle, "right", {160, 0, 160, 90}));
+    Connection connection(fixture.display);
+    Client visible, slow;
+    WindowId old{};
+    REQUIRE(map_tiled(fixture, connection, visible, old, 160, 90, 0, red));
+    REQUIRE(connection.connect(slow) && connection.open(slow));
+    REQUIRE(connection.attach(slow, 8, 8, true, green));
+    REQUIRE(desktop.keyboard_window() == old && deadline.timers.size() == 1);
+    // These are the geometry and config notifications for a rotation on B.
+    REQUIRE(desktop.update_output(right_handle, {160, 0, 90, 160}));
+    auto &monitor = config.monitors.output.emplace_back();
+    monitor.match.value = "right";
+    monitor.rotation = 90;
+    desktop.apply_config(config);
+    REQUIRE(desktop.keyboard_window() == old && deadline.timers.size() == 1);
+    REQUIRE(desktop.dispatch(action(ActionKind::workspace, 7)).value_or(false));
+    REQUIRE(!desktop.keyboard_window() && deadline.timers.size() == 1 && deadline.arms == 1);
+    seaside_scene_target hit{};
+    REQUIRE(fixture.scene.window_at(110, 45, hit) && hit.id == old);
+    REQUIRE(wait_pixel(connection, visible, left.get(), 110, 45, red));
+    REQUIRE(connection.attach(slow, 80, 90, false, green));
+    REQUIRE(wait_pixel(connection, slow, left.get(), 110, 45, green));
+    REQUIRE(!desktop.keyboard_window() && deadline.timers.empty());
+    desktop.remove_output(right_handle);
+    desktop.remove_output(part3_output_handle(left.get()));
     return true;
 }
 
@@ -2305,7 +2401,7 @@ bool run_tile_popup(const Fixture &fixture) {
 
 bool run_pending_opening_focus(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
-    OpeningDeadline deadline(desktop);
+    OpeningDeadline deadline;
     auto left = fixture.output();
     auto right = fixture.output();
     REQUIRE(left && right);
@@ -2334,7 +2430,7 @@ bool run_pending_opening_focus(const Fixture &fixture) {
     REQUIRE(second_id && second_id != first_id);
 
     REQUIRE(connection.connect(opening) && connection.open(opening));
-    REQUIRE(connection.attach_configured(opening, green));
+    REQUIRE(connection.attach(opening, 8, 8, true, green));
     REQUIRE(wait_tiled(connection, second, 80, 45));
 
     const auto opening_id = desktop.windows().focused_window();
@@ -2360,7 +2456,7 @@ bool run_pending_opening_focus(const Fixture &fixture) {
     REQUIRE(first.keys == 1 && second.keys == 1 && remote.keys == 1 && remote.close_requested);
     REQUIRE(remote.keyboard_surface == remote.surface);
 
-    REQUIRE(connection.attach_configured(second, blue));
+    REQUIRE(connection.attach(opening, 80, 45, false, green));
     REQUIRE(wait_pixel(connection, opening, left.get(), 110, 70, green));
     REQUIRE(desktop.windows().focused_window() == remote_id);
     remote.destroy_window();
@@ -2372,9 +2468,45 @@ bool run_pending_opening_focus(const Fixture &fixture) {
     return true;
 }
 
+bool run_superseded_opening(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    OpeningDeadline deadline;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client first, slow, ready;
+    WindowId first_id{};
+    REQUIRE(map_tiled(fixture, connection, first, first_id, 160, 90, 0, red));
+    seat.click(40, 45);
+    REQUIRE(connection.connect(slow) && connection.open(slow));
+    REQUIRE(connection.connect(ready) && connection.open(ready));
+    REQUIRE(ready.configured.width == 80 && ready.configured.height == 90);
+    REQUIRE(connection.attach(slow, 8, 8, true, blue));
+    REQUIRE(desktop.keyboard_window() == first_id && deadline.arms == 1);
+    // The prediction changed after its initial configure. Its first buffer
+    // already fits the actual tile; a further round trip buys nothing.
+    REQUIRE(connection.attach(ready, 80, 45, true, green));
+    const auto selected = desktop.windows().focused_window();
+    REQUIRE(selected && desktop.keyboard_window() == selected && deadline.timers.empty());
+    seat.key(KEY_A);
+    REQUIRE(connection.roundtrip(ready) && ready.keys == 1);
+    REQUIRE(wait_pixel(connection, ready, output.get(), 110, 70, green));
+    REQUIRE(wait_pixel(connection, slow, output.get(), 110, 20, blue));
+    REQUIRE(connection.roundtrip(first) && first.pointer_x == 80);
+    // A late buffer for the superseded two-tile layout should remain fitted.
+    REQUIRE(connection.attach(slow, 80, 90, false, blue));
+    REQUIRE(desktop.keyboard_window() == selected);
+    REQUIRE(connection.attach_configured(first, red));
+    REQUIRE(connection.wait(first, [&] { return first.pointer_x == 40; }));
+    desktop.remove_output(part3_output_handle(output.get()));
+    return !desktop.failed();
+}
+
 bool run_alt_tab_during_opening(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
-    OpeningDeadline deadline(desktop);
+    OpeningDeadline deadline;
     auto left = fixture.output();
     auto right = fixture.output();
     REQUIRE(left && right);
@@ -2407,7 +2539,7 @@ bool run_alt_tab_during_opening(const Fixture &fixture) {
 
 bool run_fullscreen_idle_focus(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
-    OpeningDeadline deadline(desktop);
+    OpeningDeadline deadline;
     auto left = fixture.output();
     auto right = fixture.output();
     REQUIRE(left && right);
@@ -2455,16 +2587,27 @@ bool run_fullscreen_idle_focus(const Fixture &fixture) {
     return true;
 }
 
-enum class OpeningFinish { right_first, left_first, close_right, close_focused, timeout };
+enum class OpeningFinish {
+    right_first,
+    left_first,
+    right_ready,
+    left_ready,
+    close_right,
+    close_focused,
+    remove_left,
+    timeout
+};
 
 template <OpeningFinish finish> bool run_overlapping_openings(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
-    OpeningDeadline deadline(desktop);
+    OpeningDeadline deadline;
     auto left = fixture.output();
     auto right = fixture.output();
     REQUIRE(left && right);
     REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
     REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
     Connection connection(fixture.display);
     Client a, b, c, d;
     WindowId left_old{}, right_old{};
@@ -2473,41 +2616,86 @@ template <OpeningFinish finish> bool run_overlapping_openings(const Fixture &fix
     desktop.button(0, BTN_LEFT, true, 0, 30, 45);
     REQUIRE(map_tiled(fixture, connection, a, left_old, 160, 90, 0, red));
     REQUIRE(connection.connect(c) && connection.connect(d));
-    REQUIRE(connection.open(c) && connection.attach_configured(c, green));
+    REQUIRE(connection.open(c));
+    REQUIRE(finish == OpeningFinish::left_ready ? connection.attach_configured(c, green)
+                                                : connection.attach(c, 8, 8, true, green));
     const auto left_new = desktop.windows().focused_window();
     REQUIRE(left_new && left_new != left_old && wait_tiled(connection, a, 80, 90));
     desktop.button(right_old, BTN_LEFT, true, 0, 210, 45);
-    REQUIRE(connection.open(d) && connection.attach_configured(d, green));
+    REQUIRE(connection.open(d));
+    REQUIRE(finish == OpeningFinish::right_ready ? connection.attach_configured(d, green)
+                                                 : connection.attach(d, 8, 8, true, green));
     const auto right_new = desktop.windows().focused_window();
     REQUIRE(right_new && right_new != right_old && wait_tiled(connection, b, 80, 90));
     auto target = [&](int x) {
         seaside_scene_target shown{};
         return fixture.scene.window_at(x, 45, shown) ? shown.id : 0;
     };
-    REQUIRE(target(110) == left_old && target(270) == right_old);
-    REQUIRE(deadline.arms == 1);
+    REQUIRE(target(110) == (finish == OpeningFinish::left_ready ? *left_new : left_old));
+    REQUIRE(target(270) == (finish == OpeningFinish::right_ready ? *right_new : right_old));
+    REQUIRE(
+        deadline.arms ==
+        (finish == OpeningFinish::right_ready || finish == OpeningFinish::left_ready ? 1U : 2U));
     if constexpr (finish == OpeningFinish::timeout) {
         REQUIRE(deadline.start());
         REQUIRE(connection.wait(c, [&] { return target(110) == *left_new; }));
+        REQUIRE(target(270) == right_old && desktop.keyboard_window() == right_old);
+        seat.key(KEY_A);
+        REQUIRE(connection.roundtrip(b) && connection.roundtrip(d));
+        REQUIRE(b.keys == 1 && d.keys == 0);
+        REQUIRE(deadline.timers.size() == 1 && deadline.start());
+        REQUIRE(connection.wait(d, [&] { return target(270) == *right_new; }));
+        seat.key(KEY_B);
+        REQUIRE(connection.roundtrip(d) && d.keys == 1);
     } else if constexpr (finish == OpeningFinish::close_right) {
         // Removing the second opening changes the right layout again. The
         // surviving left participant still owns its outstanding configure.
         d.destroy_window();
         REQUIRE(connection.roundtrip(d));
         REQUIRE(target(110) == left_old && target(270) == right_old);
-        REQUIRE(connection.attach_configured(a, red));
+        REQUIRE(connection.attach(c, 80, 90, false, green));
     } else if constexpr (finish == OpeningFinish::close_focused) {
         REQUIRE(desktop.keyboard_window() == right_old);
         b.destroy_window();
         REQUIRE(connection.roundtrip(b));
-        REQUIRE(!desktop.keyboard_window() && target(110) == left_old);
-        REQUIRE(connection.attach_configured(a, red));
+        // Without a previously displayed tile on the right there is nothing
+        // to retain; its newcomer can use its small buffer immediately.
+        REQUIRE(target(110) == left_old && target(270) == *right_new);
+        REQUIRE(connection.attach(c, 80, 90, false, green));
         REQUIRE(desktop.keyboard_window() == right_new);
+    } else if constexpr (finish == OpeningFinish::remove_left) {
+        desktop.remove_output(part3_output_handle(left.get()));
+        REQUIRE(target(110) == 0 && target(270) == right_old);
+        REQUIRE(connection.attach(c, 80, 90, false, green));
+        REQUIRE(desktop.keyboard_window() == right_old && target(270) == right_old);
+        REQUIRE(connection.attach(d, 80, 90, false, green));
+        REQUIRE(desktop.keyboard_window() == right_new && target(270) == *right_new);
+        desktop.remove_output(part3_output_handle(right.get()));
+        return !desktop.failed();
+    } else if constexpr (finish == OpeningFinish::right_ready) {
+        seat.key(KEY_A);
+        REQUIRE(desktop.keyboard_window() == right_new &&
+                desktop.dispatch(action(ActionKind::close_window)));
+        REQUIRE(connection.roundtrip(d) && d.keys == 1 && d.close_requested);
+        REQUIRE(wait_pixel(connection, d, right.get(), 110, 45, green));
+        REQUIRE(wait_pixel(connection, c, left.get(), 110, 45, red));
+        // A complete drag on the ready output must leave the slow one alone.
+        REQUIRE(begin_drag(fixture, *right_new, BTN_RIGHT, 270, 45));
+        desktop.motion(275, 45);
+        desktop.button(0, BTN_RIGHT, false, super, 275, 45);
+        REQUIRE(target(110) == left_old);
+        REQUIRE(connection.attach(c, 80, 90, false, green));
+        REQUIRE(desktop.keyboard_window() == right_new);
+    } else if constexpr (finish == OpeningFinish::left_ready) {
+        REQUIRE(desktop.keyboard_window() == right_old);
+        REQUIRE(connection.attach(d, 80, 90, false, green));
     } else {
         const bool right_first = finish == OpeningFinish::right_first;
-        REQUIRE(connection.attach_configured(right_first ? b : a, right_first ? blue : red));
-        REQUIRE(target(110) == left_old && target(270) == right_old);
-        REQUIRE(connection.attach_configured(right_first ? a : b, right_first ? red : blue));
+        REQUIRE(connection.attach(right_first ? d : c, 80, 90, false, green));
+        REQUIRE(target(110) == (right_first ? left_old : *left_new));
+        REQUIRE(target(270) == (right_first ? *right_new : right_old));
+        REQUIRE(desktop.keyboard_window() == (right_first ? *right_new : right_old));
+        REQUIRE(connection.attach(right_first ? c : d, 80, 90, false, green));
     }
     REQUIRE(target(110) == *left_new);
     REQUIRE(target(270) == (finish == OpeningFinish::close_right ? right_old : *right_new));
@@ -5137,23 +5325,18 @@ bool run_binding_reload(const Fixture &fixture) {
 
 } // namespace
 
-extern "C" wl_event_source *__wrap_wl_event_loop_add_timer(wl_event_loop *loop,
-                                                           wl_event_loop_timer_func_t callback,
-                                                           void *data) {
-    auto *timer = __real_wl_event_loop_add_timer(loop, callback, data);
-    if (auto *deadline = OpeningDeadline::active; deadline && data == deadline->desktop) {
-        deadline->timer = timer;
+extern "C" int __wrap_wl_event_source_remove(wl_event_source *source) {
+    if (auto *deadline = OpeningDeadline::active) {
+        std::erase(deadline->timers, source);
     }
-    return timer;
+    return __real_wl_event_source_remove(source);
 }
 
 extern "C" int __wrap_wl_event_source_timer_update(wl_event_source *source, int delay) {
-    if (auto *deadline = OpeningDeadline::active; deadline && source == deadline->timer) {
-        deadline->delay = delay;
-        if (delay > 0) {
-            ++deadline->arms;
-            return 0;
-        }
+    if (auto *deadline = OpeningDeadline::active; deadline && delay == OpeningDeadline::delay) {
+        ++deadline->arms;
+        deadline->timers.push_back(source);
+        return 0;
     }
     return __real_wl_event_source_timer_update(source, delay);
 }
@@ -5334,13 +5517,27 @@ int main(int argc, char **argv) {
                        run_fixture(transaction, run_tile_popup) &&
                        run_fixture(transaction, run_opening_transaction) &&
                        run_fixture(transaction, run_workspace_during_opening) &&
+                       run_fixture(transaction, run_reversed_tile_maps) &&
+                       run_fixture(transaction, run_late_neighbor_after_close) &&
+                       run_fixture(transaction,
+                                   [&](const Fixture &fixture) {
+                                       return run_remote_workspace_during_opening(fixture,
+                                                                                  transaction);
+                                   }) &&
                        run_fixture(transaction, run_pending_opening_focus) &&
+                       run_fixture(transaction, run_superseded_opening) &&
                        run_fixture(transaction, run_alt_tab_during_opening) &&
                        run_fixture(transaction, run_fullscreen_idle_focus) &&
                        run_fixture(transaction,
                                    run_overlapping_openings<OpeningFinish::right_first>) &&
                        run_fixture(transaction,
                                    run_overlapping_openings<OpeningFinish::left_first>) &&
+                       run_fixture(transaction,
+                                   run_overlapping_openings<OpeningFinish::right_ready>) &&
+                       run_fixture(transaction,
+                                   run_overlapping_openings<OpeningFinish::left_ready>) &&
+                       run_fixture(transaction,
+                                   run_overlapping_openings<OpeningFinish::remove_left>) &&
                        run_fixture(transaction,
                                    run_overlapping_openings<OpeningFinish::close_right>) &&
                        run_fixture(transaction,

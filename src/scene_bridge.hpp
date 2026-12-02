@@ -225,10 +225,12 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
                                 const struct seaside_scene_window_placement *placement);
 uint32_t seaside_scene_configure_tiled_window(struct seaside_scene_bridge *scene, uint64_t id,
                                               struct seaside_scene_rect geometry);
-uint32_t seaside_scene_window_commit_serial(const struct seaside_scene_bridge *scene, uint64_t id);
+bool seaside_scene_window_size_pending(const struct seaside_scene_bridge *scene, uint64_t id);
 struct seaside_scene_rect
 seaside_scene_window_content_geometry(const struct seaside_scene_bridge *scene, uint64_t id);
 void seaside_scene_set_fit_resize_buffer(struct seaside_scene_bridge *scene, uint64_t id, bool fit);
+void seaside_scene_set_window_activated(struct seaside_scene_bridge *scene, uint64_t id,
+                                        bool activated);
 struct wlr_surface *seaside_scene_window_surface(struct seaside_scene_bridge *scene, uint64_t id);
 bool seaside_scene_close_window(struct seaside_scene_bridge *scene, uint64_t id);
 struct seaside_scene_size_limits

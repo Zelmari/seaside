@@ -3352,9 +3352,9 @@ uint32_t seaside_scene_configure_tiled_window(struct seaside_scene_bridge *scene
     return view->size_configure_serial;
 }
 
-uint32_t seaside_scene_window_commit_serial(const struct seaside_scene_bridge *scene, uint64_t id) {
+bool seaside_scene_window_size_pending(const struct seaside_scene_bridge *scene, uint64_t id) {
     const struct scene_view *view = find_view(scene, id);
-    return view ? view->toplevel->base->current.configure_serial : 0;
+    return view && !configure_applied(view, view->size_configure_serial);
 }
 
 struct seaside_scene_rect
@@ -3374,6 +3374,17 @@ void seaside_scene_set_fit_resize_buffer(struct seaside_scene_bridge *scene, uin
         view->placement.fit_resize_buffer = fit;
         project_view_content(view);
         seaside_window_capture_cursor_changed(scene->capture);
+    }
+}
+
+void seaside_scene_set_window_activated(struct seaside_scene_bridge *scene, uint64_t id,
+                                        bool activated) {
+    auto *view = find_view(scene, id);
+    if (view && view->mapped && view->placement.activated != activated) {
+        view->placement.activated = activated;
+        place_popup_tree(view);
+        project_borders(view);
+        wlr_xdg_toplevel_set_activated(view->toplevel, activated);
     }
 }
 

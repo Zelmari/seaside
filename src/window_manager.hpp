@@ -92,7 +92,8 @@ class WindowManager final {
     bool toggle_pin(WindowId id);
     bool toggle_always_on_top(WindowId id);
     bool toggle_tiling(WindowId id);
-    void apply_layout_config(const Config &config);
+    // Returns whether the tiled layout settings or global tiling mode changed.
+    bool apply_layout_config(const Config &config);
     bool allow_edge_drag() const noexcept { return allow_edge_drag_; }
     bool move_window(WindowId id, Direction direction, int distance = 32);
     bool move_window_by(WindowId id, int dx, int dy);

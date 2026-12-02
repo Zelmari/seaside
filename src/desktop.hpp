@@ -59,6 +59,7 @@ class Desktop final {
     struct Output {
         std::string id;
         WindowRect work;
+        bool fullscreen = false;
     };
     struct PointerPosition {
         double x, y;
@@ -80,8 +81,22 @@ class Desktop final {
         std::pair<int, int> delta(double target_x, double target_y) const noexcept;
     };
     struct OpeningWindow {
+        OpeningWindow(Desktop &desktop, WorkspaceId workspace)
+            : desktop(desktop), workspace(workspace) {}
+        ~OpeningWindow();
+        OpeningWindow(const OpeningWindow &) = delete;
+        OpeningWindow &operator=(const OpeningWindow &) = delete;
+
+        Desktop &desktop;
+        WorkspaceId workspace;
+        wl_event_source *deadline = nullptr;
+        WindowId id = 0;
+        WindowRect geometry{};
+        std::uint32_t serial = 0;
+    };
+    struct PresentedWindow {
         WindowRect geometry;
-        std::uint32_t serial;
+        WorkspaceId workspace; // The displayed workspace, including for pinned windows.
     };
 
     static std::uint64_t on_window(void *self, const seaside_scene_window_event *event) noexcept;
@@ -90,10 +105,11 @@ class Desktop final {
     static void before_output_frame(void *self, wlr_output *output) noexcept;
     std::uint64_t window_event(const seaside_scene_window_event &event);
     void project(WindowId resize = 0, bool geometry_only = false);
+    void project_all();
+    void project_window(WindowId id, bool resize = false, bool geometry_only = false);
     void update_keyboard_focus(wlr_surface *layer_focus, WindowId focused) noexcept;
-    bool stage_opening(WorkspaceId workspace);
-    bool opening_ready() const;
-    void project_if_opening_ready();
+    bool stage_opening(WindowId id);
+    bool finish_opening(WorkspaceId workspace);
     void apply_drag_motion(double x, double y);
     wlr_output *window_output_handle(WindowId id) const noexcept;
     bool update_size_limits(WindowId id);
@@ -108,10 +124,9 @@ class Desktop final {
     std::function<void(WindowId, WorkspaceId)> attention_;
     FullscreenAspect fullscreen_aspect_ = FullscreenAspect::preserve;
     std::map<wlr_output *, Output> outputs_;
-    std::map<WindowId, WindowRect> presented_;
-    std::map<WindowId, OpeningWindow> opening_;
+    std::map<WindowId, PresentedWindow> presented_;
+    std::map<WorkspaceId, OpeningWindow> opening_;
     std::set<WindowId> fitting_;
-    wl_event_source *opening_deadline_ = nullptr;
     TtyInput *input_ = nullptr;
     std::optional<Drag> drag_;
     std::optional<PointerPosition> pointer_;

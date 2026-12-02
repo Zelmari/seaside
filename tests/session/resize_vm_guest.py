@@ -105,12 +105,12 @@ def run_resize(session, state):
         sizes = committed_sizes(log)
         return sizes[-1][0] if sizes and sizes[-1][1] == height else None
 
-    def covered(name, *, opening=False):
+    def covered(name):
         split = divider(sample_row(session, (x, y), width))
         if split is None:
             session.grab(output, name)
             raise RuntimeError(f"{name}: a pixel between the two tiles showed uncovered wallpaper")
-        require(opening or split < width, f"{name}: the second tile disappeared during the drag")
+        require(split < width, f"{name}: the second tile is missing")
         return split
 
     def settled(expected):
@@ -147,7 +147,6 @@ def run_resize(session, state):
         session.wait(lambda: last_width(left_log) == width and session.window(LEFT) is not None and
                      divider(sample_row(session, (x, y), width)) == width,
                      "the settled single tile")
-        left_focus = session.ctl("focus")
         channel = clients.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
         channel.settimeout(3)
         channel.connect(session.env["SEASIDE_SOCKET"])
@@ -157,45 +156,47 @@ def run_resize(session, state):
         with paused(left):
             right = clients.enter_context(fixture(session, right_log, NATIVE_CLIENT, RIGHT,
                                                   GREEN.hex(), "--delay-resize=750", interactive=True))
-            # The old client is stopped. Query immediately after the new client's
-            # map, before the compositor's 90 ms fallback can present the split.
+            # The old client cannot redraw. The new client's first buffer is
+            # already the right size, so focus and the split publish at map.
             deadline = time.monotonic() + 3
             early_events = []
             while time.monotonic() < deadline:
                 windows, events = ipc_request(stream, "query.windows")
                 early_events.extend(events)
-                if any(row["mapped"] and row["title"] == RIGHT for row in windows["windows"]):
+                right_window = next((row for row in windows["windows"]
+                                     if row["mapped"] and row["title"] == RIGHT), None)
+                if right_window:
                     break
             else:
                 raise RuntimeError("The second tile did not map")
-            pending_focus, events = ipc_request(stream, "query.focus")
-            require(pending_focus == left_focus and not early_events and not events,
-                    f"Keyboard focus advanced before presentation: {pending_focus}, "
-                    f"events={early_events + events}")
+            presented_focus, events = ipc_request(stream, "query.focus")
+            early_events.extend(events)
+            require(presented_focus["window_id"] == right_window["id"],
+                    f"Ready tile did not take focus at map: {presented_focus}")
             reselected, events = ipc_request(stream, "action.workspace_select",
-                                             {"workspace_id": pending_focus["workspace_id"]})
+                                             {"workspace_id": presented_focus["workspace_id"]})
+            early_events.extend(events)
             still_focused, focus_events = ipc_request(stream, "query.focus")
-            require(reselected["changed"] is False and still_focused == left_focus and
-                    not events and not focus_events,
-                    f"Workspace reselection published the pending opening: {still_focused}")
-            state["pending_focus"] = pending_focus
+            early_events.extend(focus_events)
+            require(reselected["changed"] is False and still_focused == presented_focus and
+                    early_events == [presented_focus],
+                    f"Opening focus disagreed with events: {still_focused}, {early_events}")
+            state["presented_focus"] = presented_focus
             samples = []
             deadline = time.monotonic() + 0.6
             while time.monotonic() < deadline:
-                samples.append(covered("opening", opening=True))
-            require(samples, "The opening trial took no frame samples")
+                samples.append(covered("opening"))
+            require(samples and all(abs(split - width // 2) <= 1 for split in samples),
+                    f"The paused neighbor did not fill its half of the split: {samples}")
             session.grab(output, "opening")
             state["opening_columns"] = samples
 
         initial = settled(width // 2)
         require(committed_sizes(right_log)[0] == (width - initial, height),
                 "The new tiled client did not receive its layout size on the first configure")
-        right_window = session.window(RIGHT)
-        presented_focus, events = ipc_request(stream, "query.focus")
-        require(right_window and presented_focus["window_id"] == right_window["id"] and
-                events == [presented_focus],
-                f"The opening focus query and events disagreed: {presented_focus}, {events}")
-        state["presented_focus"] = presented_focus
+        settled_focus, events = ipc_request(stream, "query.focus")
+        require(settled_focus == presented_focus and not events,
+                f"The neighbor's redraw changed focus: {settled_focus}, {events}")
         session.grab(output, "open-settled")
 
         span = width // 7
