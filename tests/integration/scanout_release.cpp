@@ -96,10 +96,15 @@ extern "C" bool __wrap_wlr_output_commit_state(struct wlr_output *output,
         CHECK(state->signal_timeline == timeline && state->signal_point > last_rejection);
         CHECK(state->buffer &&
               (!output->swapchain || !wlr_swapchain_has_buffer(output->swapchain, state->buffer)));
+        CHECK(!(state->committed & WLR_OUTPUT_STATE_DAMAGE));
         last_rejection = state->signal_point;
         rejections++;
         waiting_for_unplug = unplug_on_rejection;
         return false;
+    }
+    if (rejections && state->buffer) {
+        CHECK(state->committed & WLR_OUTPUT_STATE_DAMAGE);
+        CHECK(pixman_region32_not_empty(&state->damage));
     }
     return __real_wlr_output_commit_state(output, state);
 }
@@ -120,9 +125,9 @@ static void wait_for(const unsigned *counter, unsigned count) {
 }
 
 static void paint(struct seaside_scene_bridge *scene) {
-    auto *pixels = static_cast<uint8_t *>(calloc(160 * 90, 4));
+    auto *pixels = static_cast<uint8_t *>(calloc(80 * 45, 4));
     CHECK(pixels);
-    struct wlr_buffer *buffer = seaside_scene_create_image(160, 90, pixels, free, pixels);
+    struct wlr_buffer *buffer = seaside_scene_create_image(80, 45, pixels, free, pixels);
     CHECK(buffer);
     seaside_scene_set_wallpaper(scene, buffer);
 }

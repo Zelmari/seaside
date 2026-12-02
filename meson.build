@@ -89,6 +89,7 @@ idle_inhibit_code = custom_target(
 display_protocols = {}
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
+                    'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / (protocol + '.xml')
@@ -735,6 +736,7 @@ part4_fixture = executable(
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'src/window_screenshot.cpp',
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
+   display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -745,6 +747,13 @@ part4_fixture = executable(
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
 )
+projection_sync_model = shared_library('seaside-projection-sync-model',
+  'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)
+test('part8-projection-sync', part4_fixture, args: ['projection-sync'],
+  suite: ['integration', 'part8'], timeout: 20, depends: projection_sync_model,
+  env: {'LD_PRELOAD': projection_sync_model.full_path(), 'SEASIDE_TEST_PART': '8',
+        'SEASIDE_REQUIREMENTS': '6.1,6.2,11,12.2b'})
 test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
   suite: ['integration', 'part13'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.1'},

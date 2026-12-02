@@ -30,6 +30,8 @@ struct part3_output {
     bool sample_pixel;
     bool listening;
     bool render_locked;
+    bool has_previous_pixels;
+    uint32_t previous_pixels[OUTPUT_HEIGHT][OUTPUT_WIDTH];
 };
 static_assert(std::is_standard_layout_v<part3_output>);
 
@@ -81,6 +83,12 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                 memcpy(&pixel, (const unsigned char *)pixels + y * stride + x * sizeof(pixel),
                        sizeof(pixel));
                 pixel &= 0xFFFFFF;
+                if (observer->has_previous_pixels && pixel != observer->previous_pixels[y][x] &&
+                    (event->state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
+                    !pixman_region32_contains_point(&event->state->damage, x, y, nullptr)) {
+                    ++observer->snapshot.changes_outside_damage;
+                }
+                observer->previous_pixels[y][x] = pixel;
                 hash = (hash ^ pixel) * 1099511628211ull;
                 if (observer->sample_pixel && x == observer->sample_x && y == observer->sample_y) {
                     observer->sample.frames++;
@@ -92,6 +100,7 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
             }
         }
         observer->snapshot.pixel_hash = hash;
+        observer->has_previous_pixels = true;
     }
     wlr_buffer_end_data_ptr_access(buffer);
     if (black) {
@@ -126,7 +135,7 @@ struct wlr_renderer *part3_pixman_renderer_create(void) {
 
 struct part3_output *part3_output_create(struct wl_display *display, struct wlr_backend *backend,
                                          struct wlr_allocator *allocator,
-                                         struct wlr_renderer *renderer) {
+                                         struct wlr_renderer *renderer, int refresh) {
     auto *observer = static_cast<part3_output *>(calloc(1, sizeof(part3_output)));
     if (!observer) {
         return nullptr;
@@ -139,7 +148,7 @@ struct part3_output *part3_output_create(struct wl_display *display, struct wlr_
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_enabled(&state, true);
-    wlr_output_state_set_custom_mode(&state, OUTPUT_WIDTH, OUTPUT_HEIGHT, 60000);
+    wlr_output_state_set_custom_mode(&state, OUTPUT_WIDTH, OUTPUT_HEIGHT, refresh);
     bool committed = wlr_output_commit_state(observer->output, &state);
     wlr_output_state_finish(&state);
     if (!committed) {
@@ -173,7 +182,9 @@ void part3_output_allow_scanout(struct part3_output *output) {
 
 void part3_output_damage_whole(struct part3_output *output) {
     pixman_region32_t damage;
-    pixman_region32_init_rect(&damage, 0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+    int width, height;
+    wlr_output_transformed_resolution(output->output, &width, &height);
+    pixman_region32_init_rect(&damage, 0, 0, width, height);
     wlr_output_event_damage event{output->output, &damage};
     wl_signal_emit_mutable(&output->output->events.damage, &event);
     pixman_region32_fini(&damage);

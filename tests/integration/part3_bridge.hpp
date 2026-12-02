@@ -21,6 +21,7 @@ struct part3_output_snapshot {
     unsigned damaged_pixels;
     int damage_left, damage_top, damage_right, damage_bottom;
     uint64_t pixel_hash;
+    unsigned changes_outside_damage;
 };
 
 struct part3_output_pixel {
@@ -32,7 +33,7 @@ struct wlr_backend *part3_headless_backend_create(struct wl_display *display);
 struct wlr_renderer *part3_pixman_renderer_create(void);
 struct part3_output *part3_output_create(struct wl_display *display, struct wlr_backend *backend,
                                          struct wlr_allocator *allocator,
-                                         struct wlr_renderer *renderer);
+                                         struct wlr_renderer *renderer, int refresh = 60000);
 struct wlr_output *part3_output_handle(struct part3_output *output);
 void part3_output_allow_scanout(struct part3_output *output);
 void part3_output_damage_whole(struct part3_output *output);
