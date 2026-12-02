@@ -74,6 +74,7 @@ struct TtyDrmState {
     int cursor_hotspot_x, cursor_hotspot_y;
     uint64_t cursor_generation;
     uint64_t cursor_request;
+    uint32_t cursor_surface_seq;
     double cursor_x;
     double cursor_y;
     bool cursor_visible;
@@ -113,6 +114,7 @@ struct tty_output {
     int committed_x;
     int committed_y;
     uint64_t committed_cursor_request;
+    uint64_t committed_cursor_generation;
     bool committed_cursor_visible;
     int presented_x;
     int presented_y;
@@ -556,6 +558,7 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
     view->committed_x = (int)view->cursor->x;
     view->committed_y = (int)view->cursor->y;
     view->committed_cursor_request = drm->cursor_request;
+    view->committed_cursor_generation = view->cursor_generation;
     view->committed_cursor_visible = view->cursor_visible;
     view->commit_pending = true;
 }
@@ -612,7 +615,8 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
         ++drm->evidence.presented_moves;
     }
     if (view == drm->pointer_output && view->cursor_visible && view->committed_cursor_visible &&
-        view->committed_cursor_request == drm->cursor_request && drm->observer) {
+        view->committed_cursor_request == drm->cursor_request &&
+        view->committed_cursor_generation == drm->cursor_generation && drm->observer) {
         drm->observer->cursor_presented(view->output, &event->when);
     }
 }
@@ -1727,28 +1731,35 @@ bool TtyDrm::set_cursor_surface(wlr_surface *surface, int32_t hotspot_x, int32_t
     if (drm->evidence.failed || drm->fixture_mode) {
         return false;
     }
-    ++drm->cursor_request;
     if (!surface || !wlr_surface_has_buffer(surface)) {
+        ++drm->cursor_request;
         return set_cursor_image(drm, nullptr, 0, 0, true);
+    }
+    const bool wants_frame = !wl_list_empty(&surface->current.frame_callback_list);
+    // Don't invalidate an in-flight presentation for repeated set_cursor
+    // requests for the same image. A new frame callback must wait for its
+    // own commit, even when it reuses the very same converted pixels.
+    if (!unchanged_pixels ||
+        (wants_frame && surface->current.seq != drm->cursor_surface_seq &&
+         (surface->current.committed & WLR_SURFACE_STATE_FRAME_CALLBACK_LIST))) {
+        ++drm->cursor_request;
+    }
+    drm->cursor_surface_seq = surface->current.seq;
+    auto *view = drm->pointer_output;
+    if (wants_frame && available(view) && drm->evidence.active && !view->sleeping &&
+        drm->cursor_visible) {
+        wlr_output_schedule_frame(view->output);
     }
     if (hotspot_x < -MAX_CURSOR_IMAGE || hotspot_x > MAX_CURSOR_IMAGE ||
         hotspot_y < -MAX_CURSOR_IMAGE || hotspot_y > MAX_CURSOR_IMAGE) {
-        return set_cursor_shape(nullptr);
+        return set_cursor_image(drm, nullptr, 0, 0, false);
     }
     if (unchanged_pixels && drm->client_cursor) {
-        // Reuse our owned CPU copy, including for a hotspot-only request. A
-        // frame callback still needs a presentation even if no upload occurs.
-        const bool ok = set_cursor_image(drm, drm->client_cursor, hotspot_x, hotspot_y, false);
-        auto *view = drm->pointer_output;
-        if (ok && available(view) && drm->evidence.active && !view->sleeping &&
-            view->cursor_visible && !wl_list_empty(&surface->current.frame_callback_list)) {
-            wlr_output_schedule_frame(view->output);
-        }
-        return ok;
+        return set_cursor_image(drm, drm->client_cursor, hotspot_x, hotspot_y, false);
     }
     struct cursor_buffer *image = copy_cursor_surface(surface);
     if (!image) {
-        return set_cursor_shape(nullptr);
+        return set_cursor_image(drm, nullptr, 0, 0, false);
     }
     const bool displayed = set_cursor_image(drm, &image->base, hotspot_x, hotspot_y, false);
     wlr_buffer_drop(&image->base);
