@@ -1,4 +1,5 @@
 #include "scene_blur.hpp"
+#include "scene_blur_gles.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_scene_compat.hpp"
 #include "wlroots_bridge.hpp"
@@ -482,8 +483,10 @@ static bool read_backdrop(struct wlr_texture *texture, struct blur_image *image)
     return true;
 }
 
+static bool filter_image(struct blur_image *image, int radius, int passes);
+
 static bool render_backdrop(struct blur_pass &backdrop, struct wlr_output *output,
-                            struct blur_image *image) {
+                            struct blur_image *image, int radius, int passes) {
     struct wlr_renderer *renderer = output->renderer;
     struct wlr_allocator *allocator = output->allocator;
     for (auto &item : backdrop.items) {
@@ -538,7 +541,13 @@ static bool render_backdrop(struct blur_pass &backdrop, struct wlr_output *outpu
         }
         if (wlr_render_pass_submit(pass)) {
             struct wlr_texture *texture = wlr_texture_from_buffer(renderer, target);
-            rendered = texture && read_backdrop(texture, image);
+            // A handful of scan lines are cheaper to filter during the
+            // ordinary readback than to submit as separate GPU dispatches.
+            constexpr size_t min_gpu_pixel_passes = 4096;
+            rendered = texture &&
+                       ((image->pixels.size() * passes >= min_gpu_pixel_passes &&
+                         seaside_blur_filter_gles(texture, radius, passes, image->pixels.data())) ||
+                        (read_backdrop(texture, image) && filter_image(image, radius, passes)));
             wlr_texture_destroy(texture);
         }
     }
@@ -752,9 +761,8 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
             backdrop.unchanged &= backdrop.count == backdrop.items.size();
             backdrop.items.resize(backdrop.count);
             struct blur_image *image = backdrop.unchanged ? nullptr : new_image(width, height);
-            const bool ready =
-                backdrop.unchanged || (image && render_backdrop(backdrop, output, image) &&
-                                       filter_image(image, radius, passes));
+            const bool ready = backdrop.unchanged ||
+                               (image && render_backdrop(backdrop, output, image, radius, passes));
             if (ready && same_geometry) {
                 update_patch(patch, window, image, opacity);
                 applied = true;

@@ -239,13 +239,20 @@ work_foundation = static_library(
   dependencies: [wayland_server, threads], install: false,
 )
 
+blur_gpu_sources = []
+blur_gpu_deps = []
+if wlroots.get_variable(pkgconfig: 'have_gles2_renderer') == 'true'
+  blur_gpu_sources = ['src/scene_blur_gles.cpp']
+  blur_gpu_deps = [dependency('egl'), dependency('glesv2')]
+endif
+
 core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
-   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp'],
+   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp'] + blur_gpu_sources,
   include_directories: include_directories('src'),
-  dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib],
+  dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib] + blur_gpu_deps,
   link_with: work_foundation,
   install: false,
 )
@@ -258,6 +265,16 @@ blur_test = executable(
   link_with: core, install: false,
 )
 test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeout: 10)
+
+if blur_gpu_sources.length() > 0
+  blur_gles_test = executable(
+    'seaside-scene-blur-gles-test', 'tests/integration/scene_blur_gles.cpp',
+    include_directories: include_directories('src'),
+    dependencies: [wlroots, wayland_server, libdrm] + blur_gpu_deps,
+    link_with: core, install: false,
+  )
+  test('part11-gles-blur-parity', blur_gles_test, suite: ['integration', 'part11'], timeout: 15)
+endif
 
 capture_test = executable(
   'seaside-output-capture-test',
