@@ -383,6 +383,52 @@ TEST_F(IpcFixture, CoalescedBurstYieldsToOtherLoopWorkAndDrainsInOrder) {
     EXPECT_EQ(probe.handled, 24);
 }
 
+TEST_F(IpcFixture, BufferedPeersYieldBetweenContinuations) {
+    struct Probe {
+        std::map<int, int> handled;
+        std::map<int, int> at_marker;
+        bool scheduled = false;
+    } probe;
+    server->on_automation(
+        [&](int peer, std::string_view, const IpcJson &) -> IpcResult {
+            ++probe.handled[peer];
+            // Make unrelated work ready from inside a continuation, while
+            // both peers still have complete records pending in userspace.
+            if (!probe.scheduled && probe.handled[peer] == 5) {
+                probe.scheduled = true;
+                EXPECT_NE(wl_event_loop_add_idle(
+                              loop,
+                              [](void *data) {
+                                  auto &probe = *static_cast<Probe *>(data);
+                                  probe.at_marker = probe.handled;
+                              },
+                              &probe),
+                          nullptr);
+            }
+            return IpcJson::object();
+        },
+        {});
+    const int first = connect_to();
+    const int second = connect_to();
+    ASSERT_GE(first, 0);
+    ASSERT_GE(second, 0);
+    std::string burst;
+    for (int id = 1; id <= 24; ++id) {
+        burst += request(id, "automation.status");
+    }
+    send_all(first, burst);
+    send_all(second, burst);
+    for (int id = 1; id <= 24; ++id) {
+        EXPECT_EQ(receive(first)["id"], id);
+        EXPECT_EQ(receive(second)["id"], id);
+    }
+    ASSERT_EQ(probe.at_marker.size(), 2);
+    for (const auto &[peer, count] : probe.at_marker) {
+        EXPECT_GE(count, 1);
+        EXPECT_LE(count, 8);
+    }
+}
+
 TEST_F(IpcFixture, QueuesSubscriptionReplyBeforeEventsAndTracksSnapshotWatermark) {
     server->event("workspace.changed", {{"workspace_id", 1}});
     const int fd = connect_to();
