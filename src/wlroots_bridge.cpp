@@ -75,6 +75,12 @@ bool seaside_wlr_has_explicit_attachments() {
     return explicit_attachments != 0;
 }
 
+static void unref_attachment(const SyncState &state) {
+    wlr_drm_syncobj_timeline_unref(state.acquire_timeline);
+    wlr_drm_syncobj_timeline_unref(state.WLR_PRIVATE.release_timeline);
+    wlr_drm_syncobj_merger_unref(state.WLR_PRIVATE.release_merger);
+}
+
 static void finish_attachment(void *data) noexcept {
     auto *state = static_cast<SyncState *>(data);
     if (state->acquire_timeline) {
@@ -86,9 +92,7 @@ static void finish_attachment(void *data) noexcept {
                                             state->WLR_PRIVATE.release_point);
         }
     }
-    wlr_drm_syncobj_timeline_unref(state->acquire_timeline);
-    wlr_drm_syncobj_timeline_unref(state->WLR_PRIVATE.release_timeline);
-    wlr_drm_syncobj_merger_unref(state->WLR_PRIVATE.release_merger);
+    unref_attachment(*state);
 }
 
 static void move_attachment(void *destination, void *source) noexcept {
@@ -186,7 +190,11 @@ static bool prepare_cpu_upload(struct wlr_surface *surface, const SyncState &syn
         return true;
     }
     bool ready = false;
-    if (!wlr_drm_syncobj_timeline_check(sync.acquire_timeline, sync.acquire_point, 0, &ready)) {
+    // A zero-time TIMELINE_WAIT needs WAIT_FOR_SUBMIT to probe a point
+    // which hasn't materialized yet. EVENTFD instead takes flags=0 to
+    // notify on signal, including for a future point.
+    if (!wlr_drm_syncobj_timeline_check(sync.acquire_timeline, sync.acquire_point,
+                                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready)) {
         return false;
     }
     if (ready) {
@@ -195,9 +203,8 @@ static bool prepare_cpu_upload(struct wlr_surface *surface, const SyncState &syn
     auto *wait = new (std::nothrow) upload_wait{};
     auto *display = wl_client_get_display(wl_resource_get_client(surface->resource));
     if (!wait || !wlr_drm_syncobj_timeline_waiter_init(
-                     &wait->waiter, sync.acquire_timeline, sync.acquire_point,
-                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, wl_display_get_event_loop(display),
-                     upload_ready)) {
+                     &wait->waiter, sync.acquire_timeline, sync.acquire_point, 0,
+                     wl_display_get_event_loop(display), upload_ready)) {
         delete wait;
         return false;
     }
@@ -254,11 +261,20 @@ static void track_pending_attachment(struct wl_listener *listener, void *) noexc
 static void track_surface_commit(struct wl_listener *listener, void *) noexcept {
     struct surface_sync_tracking *tracking = wl_container_of(listener, tracking, commit);
     auto &state = tracking->current;
-    if (!state.acquire_timeline ||
-        !(tracking->surface->current.committed & WLR_SURFACE_STATE_BUFFER)) {
+    if (!(tracking->surface->current.committed & WLR_SURFACE_STATE_BUFFER)) {
         return;
     }
     auto *live = wlr_linux_drm_syncobj_v1_get_surface_state(tracking->surface);
+    if (!state.acquire_timeline) {
+        if (live && tracking->surface->current.buffer_width == 0) {
+            // wlroots 0.20 ignores a sync state with no incoming acquire
+            // timeline, including a NULL attach. Retire the live owner's
+            // references, leaving the merger's outstanding reads intact.
+            unref_attachment(*live);
+            *live = {};
+        }
+        return;
+    }
     auto &release = state.WLR_PRIVATE;
     release.committed = false;
     if (live && live->acquire_timeline == state.acquire_timeline &&
