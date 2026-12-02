@@ -4,6 +4,7 @@
 #include <wayland-server-core.h>
 
 struct wlr_output;
+struct wlr_output_cursor;
 struct wlr_surface;
 
 namespace seaside {
@@ -17,7 +18,8 @@ class CursorFrame {
     CursorFrame(const CursorFrame &) = delete;
     CursorFrame &operator=(const CursorFrame &) = delete;
 
-    void submit(wlr_surface *surface) noexcept;
+    void submit(const wlr_output_cursor &cursor, bool showing, wlr_surface *surface) noexcept;
+    bool visible_motion() const noexcept;
     void present(wlr_output *output, wlr_surface *current_surface, const timespec &when) noexcept;
     void discard() noexcept;
 
@@ -32,6 +34,10 @@ class CursorFrame {
     wl_listener destroy_{};
     wlr_surface *surface_ = nullptr;
     std::vector<Callback> callbacks_;
+    struct Position {
+        int x, y;
+        bool visible;
+    } submitted_{}, presented_{};
 };
 
 } // namespace seaside

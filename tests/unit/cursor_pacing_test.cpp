@@ -1,3 +1,4 @@
+#include "cursor_frame.hpp"
 #include "cursor_pacing.hpp"
 #include "wlr_compat.hpp"
 
@@ -73,6 +74,37 @@ class CursorPacingTrial : public testing::Test {
                                                                           wl_event_loop_destroy};
     Output primary{loop.get(), true}, secondary{loop.get(), false};
 };
+
+TEST(CursorQualification, HiddenMoveCannotQualifyWhenTheNextImageIsStagedBeforePresent) {
+    seaside::CursorFrame submitted;
+    wlr_output_cursor staged{};
+    staged.visible = true;
+    bool showing = true;
+    submitted.submit(staged, showing, nullptr);
+    submitted.present(nullptr, nullptr, {1, 0});
+
+    // Hiding uses a transparent hardware image. wlroots' on-output flag can
+    // stay true throughout both the hidden move and the subsequent show.
+    showing = false;
+    staged.x = 12;
+    submitted.submit(staged, showing, nullptr);
+    showing = true;
+    staged.x = 14;
+    EXPECT_FALSE(submitted.visible_motion());
+    submitted.present(nullptr, nullptr, {2, 0});
+
+    submitted.submit(staged, showing, nullptr);
+    EXPECT_FALSE(submitted.visible_motion()); // First visible baseline after showing.
+    submitted.present(nullptr, nullptr, {3, 0});
+    staged.x = 18;
+    submitted.submit(staged, showing, nullptr);
+    EXPECT_TRUE(submitted.visible_motion());
+    submitted.present(nullptr, nullptr, {4, 0});
+    staged.x = 22;
+    staged.visible = false; // Hotspot puts the entire image off-output.
+    submitted.submit(staged, showing, nullptr);
+    EXPECT_FALSE(submitted.visible_motion());
+}
 
 TEST_F(CursorPacingTrial, DamagedFramesStageTheLatestPixelOnTheirOwnOutput) {
     // 8 kHz reports; the fullscreen app produces one buffer every 16 ms.

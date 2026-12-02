@@ -36,9 +36,12 @@ void CursorFrame::discard() noexcept {
     callbacks_.clear();
 }
 
-void CursorFrame::submit(wlr_surface *surface) noexcept {
+void CursorFrame::submit(const wlr_output_cursor &cursor, bool showing,
+                         wlr_surface *surface) noexcept {
     discard();
-    if (!surface) {
+    submitted_ = {static_cast<int>(cursor.x), static_cast<int>(cursor.y),
+                  showing && cursor.visible};
+    if (!submitted_.visible || !surface) {
         return;
     }
     auto *list = &surface->current.frame_callback_list;
@@ -63,8 +66,14 @@ void CursorFrame::submit(wlr_surface *surface) noexcept {
     }
 }
 
+bool CursorFrame::visible_motion() const noexcept {
+    return submitted_.visible && presented_.visible &&
+           (submitted_.x != presented_.x || submitted_.y != presented_.y);
+}
+
 void CursorFrame::present(wlr_output *output, wlr_surface *current_surface,
                           const timespec &when) noexcept {
+    presented_ = submitted_;
     if (output && surface_ && surface_ == current_surface) {
         wlr_surface_output *entry, *next;
         wl_list_for_each_safe(entry, next, &surface_->current_outputs, link) {

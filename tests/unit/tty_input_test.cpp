@@ -1042,6 +1042,8 @@ static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_su
     auto *output = wlr_headless_add_output(backend, 100, 100);
     check(output, "could not create cursor presentation output");
     seaside::CursorFrame frame, other_output;
+    wlr_output_cursor plane{};
+    plane.visible = true;
     FrameReceipt receipts[9];
     receipts[0].request(cursor);
     wl_surface_commit(cursor);
@@ -1050,7 +1052,7 @@ static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_su
     // Each submission races a later same-surface image/hotspot and callback.
     // The older callback completes with this flip's timestamp, never the next.
     for (uint32_t i = 0; i < 8; ++i) {
-        frame.submit(input.cursor_frame_surface());
+        frame.submit(plane, true, input.cursor_frame_surface());
         wl_pointer_set_cursor(pointer, serial, cursor, i, 2);
         receipts[i + 1].request(cursor);
         wl_surface_attach(cursor, buffer, 0, 0);
@@ -1061,10 +1063,10 @@ static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_su
         check(receipts[i].count == 1 && receipts[i].msec == 1000 + i && !receipts[i + 1].count,
               "presentation starved its callback or acknowledged a later commit");
     }
-    frame.submit(input.cursor_frame_surface());
+    frame.submit(plane, true, input.cursor_frame_surface());
     frame.discard();
-    other_output.submit(input.cursor_frame_surface());
-    frame.submit(input.cursor_frame_surface());
+    other_output.submit(plane, true, input.cursor_frame_surface());
+    frame.submit(plane, true, input.cursor_frame_surface());
     other_output.present(nullptr, nullptr, {2, 0});
     frame.present(output, input.cursor_frame_surface(), {3, 0});
     round_trip(server, client);
@@ -1243,7 +1245,9 @@ static void exercise_wayland_cursor(void) {
     auto *destroyed_callback = destroyed_receipt.request(cursor);
     wl_surface_commit(cursor);
     round_trip(server, left.display);
-    destroyed_frame.submit(scene.input->cursor_frame_surface());
+    wlr_output_cursor plane{};
+    plane.visible = true;
+    destroyed_frame.submit(plane, true, scene.input->cursor_frame_surface());
     wl_surface_destroy(cursor);
     round_trip(server, left.display);
     destroyed_frame.present(nullptr, nullptr, {4, 0});

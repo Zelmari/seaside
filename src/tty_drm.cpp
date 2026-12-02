@@ -110,12 +110,7 @@ struct tty_output {
     int x, y, width, height;
     uint64_t committed_frames, presented_frames, discarded_frames, last_presentation_ns;
     const char *disabled_reason;
-    int committed_x;
-    int committed_y;
     CursorFrame cursor_frame;
-    bool committed_cursor_visible;
-    int presented_x;
-    int presented_y;
 };
 static_assert(std::is_standard_layout_v<tty_output>);
 
@@ -556,13 +551,10 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
     }
     ++view->committed_frames;
     view->commit_seq = view->output->commit_seq;
-    view->committed_x = (int)view->cursor->x;
-    view->committed_y = (int)view->cursor->y;
-    view->committed_cursor_visible = view->cursor_visible;
-    view->cursor_frame.submit(view == drm->pointer_output && view->committed_cursor_visible &&
-                                      drm->observer
-                                  ? drm->observer->cursor_frame_surface()
-                                  : nullptr);
+    auto *surface = view == drm->pointer_output && drm->observer
+                        ? drm->observer->cursor_frame_surface()
+                        : nullptr;
+    view->cursor_frame.submit(*view->cursor, view->cursor_visible, surface);
     view->commit_pending = true;
 }
 
@@ -593,9 +585,7 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
     }
     /* The first frame establishes a position. Coalesced motion that returns
      * to the last presented pixel does not prove the cursor changed on-screen. */
-    const bool position_changed =
-        view->cursor_presented && view->cursor_visible &&
-        (view->committed_x != view->presented_x || view->committed_y != view->presented_y);
+    const bool position_changed = view->cursor_presented && view->cursor_frame.visible_motion();
     if (!view->cursor_presented || (!view->movement_verified && position_changed)) {
         /* A staged wlroots cursor is insufficient. Match a real page flip,
          * then verify that the selected CRTC has a cursor-plane framebuffer. */
@@ -613,8 +603,6 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
         view->movement_verified = position_changed;
     }
     ++drm->evidence.presented_frames;
-    view->presented_x = view->committed_x;
-    view->presented_y = view->committed_y;
     if (position_changed) {
         ++drm->evidence.presented_moves;
     }
