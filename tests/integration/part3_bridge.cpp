@@ -12,6 +12,7 @@ extern "C" {
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/render/pixman.h>
+#include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_seat.h>
@@ -61,10 +62,34 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
     uint32_t format;
     size_t stride;
     struct wlr_buffer *buffer = event->state->buffer;
-    if (!buffer || !wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
-                                                     &pixels, &format, &stride)) {
+    if (!buffer) {
         observer->snapshot.invalid_frames++;
         return;
+    }
+    const bool mapped = wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+                                                         &pixels, &format, &stride);
+    uint32_t readback[OUTPUT_HEIGHT][OUTPUT_WIDTH];
+    if (!mapped) {
+        if (buffer->width != OUTPUT_WIDTH || buffer->height != OUTPUT_HEIGHT) {
+            observer->snapshot.invalid_frames++;
+            return;
+        }
+        auto *texture = wlr_texture_from_buffer(observer->output->renderer, buffer);
+        format = DRM_FORMAT_ARGB8888;
+        stride = sizeof(readback[0]);
+        const wlr_texture_read_pixels_options options{.data = readback,
+                                                      .format = format,
+                                                      .stride = sizeof(readback[0]),
+                                                      .dst_x = 0,
+                                                      .dst_y = 0,
+                                                      .src_box = {}};
+        const bool ok = texture && wlr_texture_read_pixels(texture, &options);
+        wlr_texture_destroy(texture);
+        if (!ok) {
+            observer->snapshot.invalid_frames++;
+            return;
+        }
+        pixels = readback;
     }
     bool black = true;
     bool client = true;
@@ -102,7 +127,8 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
         observer->snapshot.pixel_hash = hash;
         observer->has_previous_pixels = true;
     }
-    wlr_buffer_end_data_ptr_access(buffer);
+    if (mapped)
+        wlr_buffer_end_data_ptr_access(buffer);
     if (black) {
         observer->snapshot.black_frames++;
     } else if (client) {

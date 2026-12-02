@@ -755,6 +755,10 @@ test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], t
 projection_sync_model = shared_library('seaside-projection-sync-model',
   'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)
+if gles_dependencies.length() > 0
+  shared_library('seaside-projection-export-failure', 'tests/integration/projection_export_failure.cpp',
+    dependencies: gles_dependencies, build_by_default: false, install: false)
+endif
 test('part8-projection-sync', part4_fixture, args: ['projection-sync'],
   suite: ['integration', 'part8'], timeout: 20, depends: projection_sync_model,
   env: {'LD_PRELOAD': projection_sync_model.full_path(), 'SEASIDE_TEST_PART': '8',
