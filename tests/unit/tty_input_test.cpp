@@ -1,4 +1,5 @@
 #include "../integration/capture_fence_fixture.hpp"
+#include "cursor_frame.hpp"
 #include "tty_input.hpp"
 #include "wl_array_span.hpp"
 #include "wlr_compat.hpp"
@@ -23,6 +24,7 @@
 #include <wayland-client.h>
 
 extern "C" {
+#include <wlr/backend/headless.h>
 #include <wlr/backend/interface.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
@@ -1014,6 +1016,63 @@ static void create_pointer_seat(struct wl_display *server, struct wlr_backend *b
     wl_signal_emit_mutable(&backend->events.new_input, &pointer->base);
 }
 
+struct FrameReceipt {
+    unsigned count = 0;
+    uint32_t msec = 0;
+
+    wl_callback *request(wl_surface *surface) {
+        static const wl_callback_listener listener{
+            [](void *data, wl_callback *callback, uint32_t msec) {
+                auto *receipt = static_cast<FrameReceipt *>(data);
+                ++receipt->count;
+                receipt->msec = msec;
+                wl_callback_destroy(callback);
+            }};
+        auto *callback = wl_surface_frame(surface);
+        wl_callback_add_listener(callback, &listener, this);
+        return callback;
+    }
+};
+
+static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_surface *cursor,
+                                   wl_pointer *pointer, uint32_t serial, wl_buffer *buffer,
+                                   seaside::TtyInput &input) {
+    auto *backend = wlr_headless_backend_create(wl_display_get_event_loop(server));
+    check(backend, "could not create cursor presentation backend");
+    auto *output = wlr_headless_add_output(backend, 100, 100);
+    check(output, "could not create cursor presentation output");
+    seaside::CursorFrame frame, other_output;
+    FrameReceipt receipts[9];
+    receipts[0].request(cursor);
+    wl_surface_commit(cursor);
+    round_trip(server, client);
+
+    // Each submission races a later same-surface image/hotspot and callback.
+    // The older callback completes with this flip's timestamp, never the next.
+    for (uint32_t i = 0; i < 8; ++i) {
+        frame.submit(input.cursor_frame_surface());
+        wl_pointer_set_cursor(pointer, serial, cursor, i, 2);
+        receipts[i + 1].request(cursor);
+        wl_surface_attach(cursor, buffer, 0, 0);
+        wl_surface_commit(cursor);
+        round_trip(server, client);
+        frame.present(output, input.cursor_frame_surface(), {1, i * 1'000'000L});
+        round_trip(server, client);
+        check(receipts[i].count == 1 && receipts[i].msec == 1000 + i && !receipts[i + 1].count,
+              "presentation starved its callback or acknowledged a later commit");
+    }
+    frame.submit(input.cursor_frame_surface());
+    frame.discard();
+    other_output.submit(input.cursor_frame_surface());
+    frame.submit(input.cursor_frame_surface());
+    other_output.present(nullptr, nullptr, {2, 0});
+    frame.present(output, input.cursor_frame_surface(), {3, 0});
+    round_trip(server, client);
+    check(receipts[8].count == 1 && receipts[8].msec == 2000,
+          "discard or competing output presentation lost or duplicated a cursor callback");
+    wlr_backend_destroy(backend);
+}
+
 static void exercise_wayland_cursor(void) {
     struct wl_display *server = wl_display_create();
     struct wlr_backend backend = {};
@@ -1093,6 +1152,8 @@ static void exercise_wayland_cursor(void) {
     wl_surface_commit(cursor);
     round_trip(server, left.display);
     check(!scene.unchanged_cursor_pixels, "rotating the cursor reused stale pixels");
+    exercise_cursor_frames(server, left.display, cursor, left_seat->pointer,
+                           left_seat->pointer_serial, left.buffer, *scene.input);
 
     capture_test_enable_fences(renderer);
     wl_surface_attach(cursor, left.buffer, 0, 0);
@@ -1177,8 +1238,18 @@ static void exercise_wayland_cursor(void) {
     wl_pointer_set_cursor(left_seat->pointer, left_seat->pointer_serial, cursor, 8, 7);
     round_trip(server, left.display);
     check(scene.last_cursor_surface, "cursor surface could not be restored after refocus");
+    seaside::CursorFrame destroyed_frame;
+    FrameReceipt destroyed_receipt;
+    auto *destroyed_callback = destroyed_receipt.request(cursor);
+    wl_surface_commit(cursor);
+    round_trip(server, left.display);
+    destroyed_frame.submit(scene.input->cursor_frame_surface());
     wl_surface_destroy(cursor);
     round_trip(server, left.display);
+    destroyed_frame.present(nullptr, nullptr, {4, 0});
+    round_trip(server, left.display);
+    check(destroyed_receipt.count == 0, "destroyed cursor surface retained an in-flight callback");
+    wl_callback_destroy(destroyed_callback);
     check(!scene.last_cursor_surface && !scene.last_cursor_shape,
           "destroying the active cursor surface did not restore the desktop arrow");
 

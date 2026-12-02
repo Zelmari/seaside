@@ -27,7 +27,6 @@ extern "C" {
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_ext_data_control_v1.h>
-#include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_keyboard_group.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
@@ -101,6 +100,7 @@ struct TtyInputState {
     struct wlr_drm_syncobj_timeline_waiter cursor_waiter;
     struct wlr_drm_syncobj_timeline *cursor_wait_timeline;
     uint64_t cursor_wait_point;
+    bool cursor_buffer_ready;
     int32_t cursor_hotspot_x, cursor_hotspot_y;
     struct wl_listener pointer_grab_begin;
     struct wl_listener pointer_grab_end;
@@ -545,6 +545,7 @@ static void cursor_ready(wlr_drm_syncobj_timeline_waiter *waiter) noexcept {
 
 static void apply_cursor_surface(TtyInputState *input, bool unchanged_pixels) {
     auto *surface = input->cursor_surface;
+    input->cursor_buffer_ready = false;
     wlr_linux_drm_syncobj_surface_v1_state *sync = nullptr;
     if (surface && wlr_surface_has_buffer(surface)) {
         if (seaside_wlr_surface_waits_for_sync_replacement(surface)) {
@@ -581,6 +582,7 @@ static void apply_cursor_surface(TtyInputState *input, bool unchanged_pixels) {
             return;
         }
     }
+    input->cursor_buffer_ready = surface && wlr_surface_has_buffer(surface);
     input->observer->cursor_surface(surface, input->cursor_hotspot_x, input->cursor_hotspot_y,
                                     unchanged_pixels);
 }
@@ -685,22 +687,8 @@ static void handle_cursor_shapes_destroy(struct wl_listener *listener, void *dat
     forget_cursor_shapes(input);
 }
 
-void TtyInput::cursor_presented(struct wlr_output *output, const struct timespec *when) noexcept {
-    auto *input = state_.get();
-    struct wlr_surface *surface = input->cursor_surface;
-    if (!surface || !output || !when || input->cursor_wait_timeline) {
-        return;
-    }
-    struct wlr_surface_output *entry, *next;
-    wl_list_for_each_safe(entry, next, &surface->current_outputs, link) {
-        if (entry->output != output) {
-            wlr_surface_send_leave(surface, entry->output);
-        }
-    }
-    wlr_surface_send_enter(surface, output);
-    wlr_fractional_scale_v1_notify_scale(surface, output->scale);
-    wlr_surface_set_preferred_buffer_scale(surface, (int32_t)ceilf(output->scale));
-    wlr_surface_send_frame_done(surface, when);
+wlr_surface *TtyInput::cursor_frame_surface() const noexcept {
+    return state_->cursor_buffer_ready ? state_->cursor_surface : nullptr;
 }
 
 static void handle_pointer_focus_change(struct wl_listener *listener, void *data) noexcept {

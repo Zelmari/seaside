@@ -84,7 +84,7 @@ class TtyDrmObserver {
     virtual void output_removed(wlr_output *output) noexcept = 0;
     virtual void output_observed(wlr_output *output, const char *name, const char *identity,
                                  bool connected, const char *disabled_reason) noexcept = 0;
-    virtual void cursor_presented(wlr_output *output, const timespec *when) noexcept = 0;
+    virtual wlr_surface *cursor_frame_surface() const noexcept = 0;
 };
 
 struct TtyDrmRendering {

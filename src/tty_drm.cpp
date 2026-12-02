@@ -1,5 +1,6 @@
 
 #include "tty_drm.hpp"
+#include "cursor_frame.hpp"
 #include "cursor_layout.hpp"
 #include "cursor_pacing.hpp"
 #include "wlr_compat.hpp"
@@ -73,8 +74,6 @@ struct TtyDrmState {
     struct wlr_buffer *client_cursor;
     int cursor_hotspot_x, cursor_hotspot_y;
     uint64_t cursor_generation;
-    uint64_t cursor_request;
-    uint32_t cursor_surface_seq;
     double cursor_x;
     double cursor_y;
     bool cursor_visible;
@@ -113,8 +112,7 @@ struct tty_output {
     const char *disabled_reason;
     int committed_x;
     int committed_y;
-    uint64_t committed_cursor_request;
-    uint64_t committed_cursor_generation;
+    CursorFrame cursor_frame;
     bool committed_cursor_visible;
     int presented_x;
     int presented_y;
@@ -349,6 +347,7 @@ static void on_session_active(struct wl_listener *listener, void *data) noexcept
         struct tty_output *view;
         wl_list_for_each(view, &drm->outputs, link) {
             view->cursor_pacing.reset();
+            view->cursor_frame.discard();
             view->commit_pending = false;
             view->cursor_presented = false;
             view->movement_verified = false;
@@ -381,6 +380,7 @@ static void observe_output(const struct tty_output *view, bool connected) {
 }
 
 static void remove_usable_output(struct tty_output *view) {
+    view->cursor_frame.discard();
     view->cursor_pacing.detach();
     TtyDrmState *drm = view->owner;
     const bool notify = view->usable;
@@ -525,6 +525,7 @@ static bool has_hardware_cursor(const struct tty_output *view) {
 }
 
 static void reject_output(struct tty_output *view, const char *reason) {
+    view->cursor_frame.discard();
     view->cursor_pacing.reset();
     fprintf(stderr, "TTY DRM: disabling output %s: %s\n", view->output->name, reason);
     if (view->owner->fixture_mode) {
@@ -557,9 +558,11 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
     view->commit_seq = view->output->commit_seq;
     view->committed_x = (int)view->cursor->x;
     view->committed_y = (int)view->cursor->y;
-    view->committed_cursor_request = drm->cursor_request;
-    view->committed_cursor_generation = view->cursor_generation;
     view->committed_cursor_visible = view->cursor_visible;
+    view->cursor_frame.submit(view == drm->pointer_output && view->committed_cursor_visible &&
+                                      drm->observer
+                                  ? drm->observer->cursor_frame_surface()
+                                  : nullptr);
     view->commit_pending = true;
 }
 
@@ -581,6 +584,7 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
         ++view->discarded_frames;
     }
     if (drm->evidence.failed || !event->presented || !drm->evidence.active || view->rejected) {
+        view->cursor_frame.discard();
         return;
     }
     if (!has_hardware_cursor(view)) {
@@ -614,11 +618,10 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
     if (position_changed) {
         ++drm->evidence.presented_moves;
     }
-    if (view == drm->pointer_output && view->cursor_visible && view->committed_cursor_visible &&
-        view->committed_cursor_request == drm->cursor_request &&
-        view->committed_cursor_generation == drm->cursor_generation && drm->observer) {
-        drm->observer->cursor_presented(view->output, &event->when);
-    }
+    auto *current_surface = view == drm->pointer_output && view->cursor_visible && drm->observer
+                                ? drm->observer->cursor_frame_surface()
+                                : nullptr;
+    view->cursor_frame.present(view->output, current_surface, event->when);
 }
 
 static bool primary_card_path(const char *path) {
@@ -1431,6 +1434,7 @@ bool TtyDrm::set_output_power(wlr_output *output, bool on) noexcept {
             return false;
         }
         view->sleeping = true;
+        view->cursor_frame.discard();
         view->cursor_presented = false;
         view->movement_verified = false;
         view->cursor_plane_id = 0;
@@ -1698,7 +1702,6 @@ bool TtyDrm::set_cursor_shape(const char *shape) noexcept {
     if (drm->evidence.failed || drm->fixture_mode) {
         return false;
     }
-    ++drm->cursor_request;
     if (shape && strcmp(shape, "default") != 0) {
         if (!drm->cursor_theme) {
             drm->cursor_theme = wlr_xcursor_theme_load(nullptr, CURSOR_SIZE);
@@ -1732,19 +1735,9 @@ bool TtyDrm::set_cursor_surface(wlr_surface *surface, int32_t hotspot_x, int32_t
         return false;
     }
     if (!surface || !wlr_surface_has_buffer(surface)) {
-        ++drm->cursor_request;
         return set_cursor_image(drm, nullptr, 0, 0, true);
     }
     const bool wants_frame = !wl_list_empty(&surface->current.frame_callback_list);
-    // Don't invalidate an in-flight presentation for repeated set_cursor
-    // requests for the same image. A new frame callback must wait for its
-    // own commit, even when it reuses the very same converted pixels.
-    if (!unchanged_pixels ||
-        (wants_frame && surface->current.seq != drm->cursor_surface_seq &&
-         (surface->current.committed & WLR_SURFACE_STATE_FRAME_CALLBACK_LIST))) {
-        ++drm->cursor_request;
-    }
-    drm->cursor_surface_seq = surface->current.seq;
     auto *view = drm->pointer_output;
     if (wants_frame && available(view) && drm->evidence.active && !view->sleeping &&
         drm->cursor_visible) {

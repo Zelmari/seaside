@@ -292,7 +292,7 @@ endif
 tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon, glib,
                     cpp.find_library('m')]
 tty_foundation = static_library(
-  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp', 'src/cursor_pacing.cpp'],
+  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp', 'src/cursor_pacing.cpp', 'src/cursor_frame.cpp'],
   include_directories: include_directories('src'),
   dependencies: tty_dependencies, link_with: core, install: false,
 )

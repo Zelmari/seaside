@@ -674,10 +674,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
     }
 
-    void cursor_presented(wlr_output *output, const timespec *when) noexcept override {
-        if (!stopping_ && input_) {
-            input_->cursor_presented(output, when);
-        }
+    wlr_surface *cursor_frame_surface() const noexcept override {
+        return !stopping_ && input_ ? input_->cursor_frame_surface() : nullptr;
     }
 
     void pointer_cancelled() noexcept override {
