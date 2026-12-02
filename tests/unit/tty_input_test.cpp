@@ -1053,7 +1053,7 @@ static void exercise_cursor_frames(wl_display *server, wl_display *client, wl_su
     // The older callback completes with this flip's timestamp, never the next.
     for (uint32_t i = 0; i < 8; ++i) {
         frame.submit(plane, true, input.cursor_frame_surface());
-        wl_pointer_set_cursor(pointer, serial, cursor, i, 2);
+        wl_pointer_set_cursor(pointer, serial, cursor, static_cast<int32_t>(i), 2);
         receipts[i + 1].request(cursor);
         wl_surface_attach(cursor, buffer, 0, 0);
         wl_surface_commit(cursor);
