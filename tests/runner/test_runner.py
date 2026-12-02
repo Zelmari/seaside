@@ -956,7 +956,9 @@ class CodeCheckDiscoveryTests(unittest.TestCase):
 
     def test_missing_empty_malformed_or_inapplicable_database_never_runs_tools(self):
         samples = [None, "[]", "{}", "[", '[{"file":"test.cpp"}]', json.dumps([
-            {"directory": "/outside", "file": "test.cpp", "command": "g++ test.cpp"}])]
+            {"directory": "/outside", "file": "test.cpp", "command": "g++ test.cpp"}]),
+            json.dumps([{"directory": str(self.root), "file": "subprojects/wlroots/scene.c",
+                         "command": "cc scene.c"}])]
         for sample in samples:
             with self.subTest(sample=sample):
                 path = self.build / "compile_commands.json"
