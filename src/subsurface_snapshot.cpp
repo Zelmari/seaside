@@ -1,5 +1,6 @@
 #include "subsurface_snapshot.hpp"
 
+#include <cstring>
 #include <new>
 #include <optional>
 #include <utility>
@@ -22,6 +23,11 @@ bool effectively_synchronized(wlr_surface *surface) {
 }
 
 namespace {
+struct ModeWatch {
+    wl_protocol_logger *logger;
+    wl_listener display_destroy;
+    wl_list parents;
+};
 // wlroots 0.20 caches synchronized subsurfaces behind a single native lock.
 // Releasing it at parent apply would drain even children submitted *after*
 // that parent request. Seal each snapshot by locking the first future child
@@ -33,15 +39,20 @@ struct Snapshots {
     wl_listener request, destroy;
     wl_list boundaries;
     wl_event_source *recheck;
+    wl_event_source *idle;
+    ModeWatch *modes;
+    wl_list mode_link;
     std::vector<uint32_t> waiting;
 };
 
 struct Boundary {
+    Snapshots *parent;
     wlr_subsurface *sub;
     wl_list link;
     wl_listener child_request, role_destroy;
     uint32_t parent_seq, child_seq;
     std::optional<uint32_t> captured;
+    bool detached;
 };
 
 void release_captured(Boundary *boundary) {
@@ -61,25 +72,145 @@ void release(Boundary *boundary) {
     wlr_surface_unlock_cached(child, seq);
 }
 
-// No wlroots 0.20 signal exists for set_desync. Only an already submitted,
-// still-unclaimed child generation needs this check: the parent that sealed
-// it has applied but no following parent request has claimed it yet.
+void defer_recheck(Snapshots *state);
+
+bool unclaimed(const Boundary *boundary) {
+    auto *parent = boundary->parent->synced.surface;
+    return parent->current.seq == boundary->parent_seq &&
+           parent->pending.seq == boundary->parent_seq + 1;
+}
+
+void destroy_mode_watch(ModeWatch *watch) {
+    wl_protocol_logger_destroy(watch->logger);
+    wl_list_remove(&watch->display_destroy.link);
+    delete watch;
+}
+
+void stop_watching_modes(Snapshots *state) {
+    if (auto *watch = std::exchange(state->modes, nullptr)) {
+        wl_list_remove(&state->mode_link);
+        if (wl_list_empty(&watch->parents)) {
+            destroy_mode_watch(watch);
+        }
+    }
+}
+
+void display_destroy(wl_listener *listener, void *) {
+    ModeWatch *watch = wl_container_of(listener, watch, display_destroy);
+    Snapshots *state, *next;
+    wl_list_for_each_safe(state, next, &watch->parents, mode_link) {
+        state->modes = nullptr;
+        wl_list_remove(&state->mode_link);
+    }
+    destroy_mode_watch(watch);
+}
+
+// wlroots doesn't signal a mode change. Wayland does expose the actual
+// request before dispatch. Check effective mode after the handler returns,
+// including when the client changed/destroyed an ancestor's role.
+void mode_request(void *data, wl_protocol_logger_type direction,
+                  const wl_protocol_logger_message *msg) {
+    if (direction != WL_PROTOCOL_LOGGER_REQUEST || msg->arguments_count != 0) {
+        return;
+    }
+    const char *request = msg->message->name;
+    const char *interface = wl_resource_get_class(msg->resource);
+    const bool subsurface = std::strcmp(interface, "wl_subsurface") == 0;
+    const bool resync = subsurface && std::strcmp(request, "set_sync") == 0;
+    const bool desync = subsurface && std::strcmp(request, "set_desync") == 0;
+    const bool destroy = (subsurface || std::strcmp(interface, "wl_surface") == 0) &&
+                         std::strcmp(request, "destroy") == 0;
+    if (!resync && !desync && !destroy) {
+        return;
+    }
+    auto *watch = static_cast<ModeWatch *>(data);
+    Snapshots *state;
+    wl_list_for_each(state, &watch->parents, mode_link) {
+        if (wl_resource_get_client(state->synced.surface->resource) ==
+            wl_resource_get_client(msg->resource)) {
+            if (resync) {
+                // set_desync and set_sync may be delivered in one batch. A
+                // generation detached by the first request stays detached.
+                Boundary *boundary;
+                wl_list_for_each(boundary, &state->boundaries, link) {
+                    if (unclaimed(boundary) && !effectively_synchronized(boundary->sub->surface)) {
+                        boundary->detached = true;
+                    }
+                }
+            }
+            defer_recheck(state);
+        }
+    }
+}
+
+void watch_modes(Snapshots *state) {
+    if (state->modes) {
+        return;
+    }
+    auto *client = wl_resource_get_client(state->synced.surface->resource);
+    auto *display = wl_client_get_display(client);
+    ModeWatch *watch;
+    if (auto *listener = wl_display_get_destroy_listener(display, display_destroy)) {
+        watch = wl_container_of(listener, watch, display_destroy);
+    } else {
+        watch = new (std::nothrow) ModeWatch{};
+        if (!watch ||
+            !(watch->logger = wl_display_add_protocol_logger(display, mode_request, watch))) {
+            delete watch;
+            wl_client_post_no_memory(client);
+            return;
+        }
+        wl_list_init(&watch->parents);
+        watch->display_destroy.notify = display_destroy;
+        wl_display_add_destroy_listener(display, &watch->display_destroy);
+    }
+    wl_list_insert(&watch->parents, &state->mode_link);
+    state->modes = watch;
+}
+
+// Only a submitted child that no following parent has claimed needs a
+// mode-change notification. Otherwise release is driven by parent apply.
 void check_unclaimed(Snapshots *state) {
-    bool unclaimed = false;
+    bool needs_watch = false;
     Boundary *boundary, *next;
     wl_list_for_each_safe(boundary, next, &state->boundaries, link) {
-        auto *parent = state->synced.surface;
-        if (parent->current.seq == boundary->parent_seq &&
-            parent->pending.seq == boundary->parent_seq + 1) {
-            if (!effectively_synchronized(boundary->sub->surface)) {
+        if (unclaimed(boundary)) {
+            if (boundary->detached || !effectively_synchronized(boundary->sub->surface)) {
                 release(boundary);
             } else {
-                unclaimed = true;
+                needs_watch = true;
             }
         }
     }
-    if (unclaimed) {
-        wl_event_source_timer_update(state->recheck, state->waiting.empty() ? 100 : 8);
+    if (needs_watch) {
+        watch_modes(state);
+    } else {
+        stop_watching_modes(state);
+    }
+}
+
+void recheck(Snapshots *state) {
+    check_unclaimed(state);
+    for (uint32_t seq : std::exchange(state->waiting, {})) {
+        unlock_paced_commit(state->synced.surface, seq);
+    }
+}
+
+void defer_recheck(Snapshots *state) {
+    if (!state->idle) {
+        auto *client = wl_resource_get_client(state->synced.surface->resource);
+        auto *loop = wl_display_get_event_loop(wl_client_get_display(client));
+        state->idle = wl_event_loop_add_idle(
+            loop,
+            [](void *data) {
+                auto *parent = static_cast<Snapshots *>(data);
+                parent->idle = nullptr;
+                recheck(parent);
+            },
+            state);
+        if (!state->idle) {
+            wl_client_post_no_memory(client);
+        }
     }
 }
 
@@ -128,10 +259,10 @@ void on_apply(wlr_surface_synced *synced) {
             release(boundary);
         }
     }
-    if (!wl_list_empty(&state->boundaries) || !state->waiting.empty()) {
+    if (!wl_list_empty(&state->boundaries) || !state->waiting.empty() || state->modes) {
         // The queued successor can now be at the head. Recheck outside the
         // wlroots apply stack, after it removes the current cached state.
-        wl_event_source_timer_update(state->recheck, 1);
+        defer_recheck(state);
     }
 }
 
@@ -145,6 +276,11 @@ constexpr wlr_surface_synced_impl impl{
 
 void parent_request(wl_listener *listener, void *) {
     Snapshots *state = wl_container_of(listener, state, request);
+    if (state->modes) {
+        // Earlier requests in this batch may have desynchronized a child.
+        check_unclaimed(state);
+        stop_watching_modes(state);
+    }
     if (!wl_list_empty(&state->synced.surface->cached)) {
         seal_subsurface_snapshot(state->synced.surface);
     }
@@ -163,11 +299,7 @@ Snapshots *get_snapshots(wlr_surface *parent) {
     state->recheck = wl_event_loop_add_timer(
         wl_display_get_event_loop(display),
         [](void *data) {
-            auto *owner = static_cast<Snapshots *>(data);
-            check_unclaimed(owner);
-            for (uint32_t seq : std::exchange(owner->waiting, {})) {
-                unlock_paced_commit(owner->synced.surface, seq);
-            }
+            recheck(static_cast<Snapshots *>(data));
             return 0;
         },
         state);
@@ -190,6 +322,10 @@ Snapshots *get_snapshots(wlr_surface *parent) {
         }
         wl_list_remove(&owner->request.link);
         wl_list_remove(&owner->destroy.link);
+        stop_watching_modes(owner);
+        if (owner->idle) {
+            wl_event_source_remove(owner->idle);
+        }
         wl_event_source_remove(owner->recheck);
         wlr_surface_synced_finish(&owner->synced);
         delete owner;
@@ -207,6 +343,7 @@ void seal(Snapshots *state, wlr_subsurface *sub, uint32_t parent_seq, bool captu
         wl_resource_post_no_memory(sub->resource);
         return;
     }
+    boundary->parent = state;
     boundary->sub = sub;
     boundary->parent_seq = parent_seq;
     // wl_subsurface.set_desync can release wlroots' native lock before a
@@ -247,6 +384,9 @@ void seal(Snapshots *state, wlr_subsurface *sub, uint32_t parent_seq, bool captu
     wl_signal_add(&sub->surface->events.client_commit, &boundary->child_request);
     boundary->role_destroy.notify = [](wl_listener *listener, void *) {
         Boundary *gate = wl_container_of(listener, gate, role_destroy);
+        if (gate->parent->modes || !gate->parent->waiting.empty()) {
+            defer_recheck(gate->parent);
+        }
         release(gate);
     };
     wl_signal_add(&sub->events.destroy, &boundary->role_destroy);
@@ -322,6 +462,16 @@ void unlock_paced_commit(wlr_surface *surface, uint32_t seq) {
                 wl_event_source_timer_update(state->recheck, 8);
             }
             return;
+        }
+    }
+    // Our own releases are observable even if wlroots keeps the child
+    // cached. An unrelated subsystem's final unlock has no such signal.
+    if (auto *sub = wlr_subsurface_try_from_wlr_surface(surface)) {
+        if (auto *listener = wl_signal_get(&sub->parent->events.client_commit, parent_request)) {
+            Snapshots *parent = wl_container_of(listener, parent, request);
+            if (!parent->waiting.empty()) {
+                defer_recheck(parent);
+            }
         }
     }
     wlr_surface_unlock_cached(surface, seq);

@@ -317,7 +317,7 @@ void timestamp_error(uint32_t expected) {
     }
 }
 
-void desync_after_capture(Fixture &f) {
+void desync_after_capture(Fixture &f, bool after_parent_apply) {
     auto *parent = wl_compositor_create_surface(f.compositor);
     auto *child = wl_compositor_create_surface(f.compositor);
     auto *sub = wl_subcompositor_get_subsurface(f.subcompositor, child, parent);
@@ -334,11 +334,25 @@ void desync_after_capture(Fixture &f) {
                                      applied.not_before % 1'000'000'000);
     wl_surface_set_buffer_scale(parent, 2);
     wl_surface_commit(parent);
-    wl_subsurface_set_desync(sub);
+    if (!after_parent_apply) {
+        wl_subsurface_set_desync(sub);
+    }
     wl_surface_set_buffer_scale(child, 3);
     wl_surface_commit(child);
     f.dispatch();
     CHECK(applied.snapshots.empty() && applied.child->current.scale == 1);
+    if (after_parent_apply) {
+        while (monotonic_ns() < applied.not_before + 900'000'000 && applied.snapshots.empty()) {
+            CHECK(wl_event_loop_dispatch(f.loop, 100) == 0);
+        }
+        CHECK(applied.child->current.scale == 2);
+        wl_subsurface_set_desync(sub);
+        wl_subsurface_set_sync(sub);
+        f.dispatch();
+        // Restoring sync in the same batch can't reclaim a detached update.
+        // No parent commit, output frame or polling timeout is needed.
+        CHECK(applied.child->current.scale == 3);
+    }
     while (monotonic_ns() < applied.not_before + 900'000'000 && applied.child->current.scale != 3) {
         CHECK(wl_event_loop_dispatch(f.loop, 100) == 0);
     }
@@ -367,7 +381,8 @@ int main(int argc, char **argv) {
     CHECK(timed_subsurface(f, false));
     CHECK(timed_subsurface(f, true));
     CHECK(timed_subsurface(f, true, true));
-    desync_after_capture(f);
+    desync_after_capture(f, false);
+    desync_after_capture(f, true);
     timestamp_error(WP_COMMIT_TIMER_V1_ERROR_INVALID_TIMESTAMP);
     timestamp_error(WP_COMMIT_TIMER_V1_ERROR_TIMESTAMP_EXISTS);
     timestamp_error(WP_COMMIT_TIMER_V1_ERROR_SURFACE_DESTROYED);
