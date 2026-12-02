@@ -419,6 +419,13 @@ int main(void) {
     update_second(true);
     read_output(second_viewport, pixels);
     CHECK((rgb(pixels, 16, 50) & 0xff) > 0);
+    auto *replacement = wlr_pixman_renderer_create();
+    CHECK(replacement && wlr_output_init_render(second, allocator, replacement));
+    update_second(true);
+    update_second(false);
+    CHECK(wlr_output_init_render(second, allocator, renderer));
+    wlr_renderer_destroy(replacement);
+    update_second(true);
     seaside_scene_blur_remove_output(blur, second);
     update(false);
 

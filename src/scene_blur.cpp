@@ -75,6 +75,8 @@ struct blur_item {
 struct blur_patch {
     struct wl_list link;
     struct wlr_output *output;
+    struct wlr_renderer *renderer;
+    struct wl_listener renderer_destroy;
     struct wlr_scene_tree *tree;
     struct blur_image *image;
     pixman_region32_t region;
@@ -90,6 +92,7 @@ struct seaside_scene_blur {
 static_assert(std::is_standard_layout_v<seaside_scene_blur>);
 
 struct blur_pass {
+    const struct wlr_renderer *renderer;
     const struct wlr_scene_node *stop;
     const struct wlr_box *sample;
     double scale_x, scale_y;
@@ -208,10 +211,18 @@ static struct blur_image *new_image(int width, int height) {
 
 static void destroy_patch(struct blur_patch *patch) {
     wl_list_remove(&patch->link);
+    wl_list_remove(&patch->renderer_destroy.link);
     wlr_scene_node_destroy(&patch->tree->node);
     wlr_buffer_unlock(&patch->image->buffer);
     pixman_region32_fini(&patch->region);
     delete patch;
+}
+
+static void patch_renderer_destroy(wl_listener *listener, void *) noexcept {
+    blur_patch *patch = wl_container_of(listener, patch, renderer_destroy);
+    patch->renderer = nullptr;
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
 }
 
 void seaside_scene_blur_remove_output(struct seaside_scene_blur *blur, struct wlr_output *output) {
@@ -398,6 +409,10 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
         (surface && seaside_wlr_surface_waits_for_sync_replacement(surface->surface))) {
         // The regular scene pass owns these buffers' release fences.
         // A failed readback could leave a second GPU read in flight.
+        pass->failed = true;
+        return;
+    }
+    if (buffer->WLR_PRIVATE.texture && buffer->WLR_PRIVATE.texture->renderer != pass->renderer) {
         pass->failed = true;
         return;
     }
@@ -631,6 +646,9 @@ static struct blur_patch *create_patch(struct seaside_scene_blur *blur,
         return nullptr;
     }
     patch->output = output;
+    patch->renderer = output->renderer;
+    patch->renderer_destroy.notify = patch_renderer_destroy;
+    wl_signal_add(&patch->renderer->events.destroy, &patch->renderer_destroy);
     patch->sample = *sample;
     patch->image = image;
     wlr_buffer_lock(&image->buffer);
@@ -749,11 +767,12 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
         const struct wlr_box sample =
             sample_box(pixman_region32_extents(&coverage), viewport, radius * passes * scale);
         const int width = (sample.width - 1) / scale + 1, height = (sample.height - 1) / scale + 1;
-        const bool same_geometry = patch && patch->sample == sample &&
-                                   patch->image->buffer.width == width &&
+        const bool same_geometry = patch && patch->renderer == output->renderer &&
+                                   patch->sample == sample && patch->image->buffer.width == width &&
                                    patch->image->buffer.height == height &&
                                    pixman_region32_equal(&patch->region, &coverage);
-        blur_pass backdrop{.stop = &window->node,
+        blur_pass backdrop{.renderer = output->renderer,
+                           .stop = &window->node,
                            .sample = &sample,
                            .scale_x = (double)width / sample.width,
                            .scale_y = (double)height / sample.height,
