@@ -2,6 +2,7 @@
 
 #include "wlr_compat.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <new>
 #include <type_traits>
@@ -27,6 +28,7 @@ extern "C" {
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
+#include <wlr/util/transform.h>
 
 // Exported by the pinned wlroots 0.20 ABI (render/drm_syncobj_merger.h).
 // Share its merger with capture and native scene consumers, including after
@@ -104,18 +106,50 @@ static const wlr_surface_synced_impl attachment_impl{.state_size = sizeof(SyncSt
                                                      .move_state = move_attachment,
                                                      .commit = nullptr};
 
+bool seaside_wlr_fractional_viewport(const struct wlr_surface_state &state) {
+    const auto &src = state.viewport.src;
+    return state.viewport.has_src &&
+           (src.x != std::floor(src.x) || src.y != std::floor(src.y) ||
+            src.width != std::floor(src.width) || src.height != std::floor(src.height));
+}
+
 static void preserve_viewport_damage(struct wlr_surface_state &pending) {
-    const auto &src = pending.viewport.src;
-    // wlroots 0.20 converts wl_surface.damage using integer source extents.
-    // Preserve fractional texels before both SHM texture update and scene
-    // damage conversion, including on cached commits and same-size attaches.
-    if (pending.viewport.has_src && pixman_region32_not_empty(&pending.surface_damage) &&
-        (src.x != std::floor(src.x) || src.y != std::floor(src.y) ||
-         src.width != std::floor(src.width) || src.height != std::floor(src.height))) {
-        pending.committed |= WLR_SURFACE_STATE_BUFFER_DAMAGE;
-        pixman_region32_union_rect(&pending.buffer_damage, &pending.buffer_damage, 0, 0,
-                                   pending.buffer_width, pending.buffer_height);
+    if (!pixman_region32_not_empty(&pending.surface_damage) ||
+        !seaside_wlr_fractional_viewport(pending) || !pending.width || !pending.height) {
+        return;
     }
+    const auto &src = pending.viewport.src;
+    int width = pending.buffer_width, height = pending.buffer_height;
+    wlr_output_transform_coords(pending.transform, &width, &height);
+    const auto inverse = wlr_output_transform_invert(pending.transform);
+    // client_commit runs after wlroots clips surface_damage to the pending
+    // destination. Map each edge before rounding, allowing one texel for
+    // filtering at a fractional boundary. Clamp before integer conversion
+    // since the viewport protocol validates the source later in this signal.
+    const auto edge = [](int pos, double origin, double extent, int dst, int scale, int limit,
+                         bool upper) {
+        const double pixel = (origin + extent * pos / dst) * scale;
+        return static_cast<int>(std::clamp(upper ? std::ceil(pixel) + 1 : std::floor(pixel) - 1,
+                                           0.0, static_cast<double>(limit)));
+    };
+    int count;
+    const auto *rects = pixman_region32_rectangles(&pending.surface_damage, &count);
+    for (int i = 0; i < count; ++i) {
+        const auto &r = rects[i];
+        int x1 = edge(r.x1, src.x, src.width, pending.width, pending.scale, width, false);
+        int x2 = edge(r.x2, src.x, src.width, pending.width, pending.scale, width, true);
+        int y1 = edge(r.y1, src.y, src.height, pending.height, pending.scale, height, false);
+        int y2 = edge(r.y2, src.y, src.height, pending.height, pending.scale, height, true);
+        wlr_box box{x1, y1, x2 - x1, y2 - y1};
+        wlr_box_transform(&box, &box, inverse, width, height);
+        pixman_region32_union_rect(&pending.buffer_damage, &pending.buffer_damage, box.x, box.y,
+                                   box.width, box.height);
+    }
+    pending.committed |= WLR_SURFACE_STATE_BUFFER_DAMAGE;
+    // wlroots 0.20 unions these two regions after an integer-source
+    // conversion. The buffer region now contains the entire contribution;
+    // converting it twice could add a whole buffer-scale block.
+    pixman_region32_clear(&pending.surface_damage);
 }
 
 struct upload_wait {

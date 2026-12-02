@@ -257,9 +257,11 @@ static void invalidate_active_blur(struct seaside_scene_bridge *scene) {
     }
 }
 
-static void blur_surface_commit(struct wl_listener *listener, void *data) noexcept {
-    (void)data;
+static void damage_native_viewport(struct wlr_scene *scene, struct wlr_surface *surface);
+
+static void watched_surface_commit(struct wl_listener *listener, void *data) noexcept {
     struct blur_surface *surface = wl_container_of(listener, surface, commit);
+    damage_native_viewport(surface->scene->scene, static_cast<wlr_surface *>(data));
     invalidate_active_blur(surface->scene);
 }
 
@@ -282,10 +284,11 @@ static void blur_new_surface(struct wl_listener *listener, void *data) noexcept 
     struct wlr_surface *surface = static_cast<wlr_surface *>(data);
     struct blur_surface *watched = static_cast<blur_surface *>(calloc(1, sizeof(*watched)));
     if (!watched) {
+        wl_resource_post_no_memory(surface->resource);
         return;
     }
     watched->scene = scene;
-    watched->commit.notify = blur_surface_commit;
+    watched->commit.notify = watched_surface_commit;
     watched->destroy.notify = blur_surface_destroy;
     wl_list_insert(&scene->blur_surfaces, &watched->link);
     wl_signal_add(&surface->events.commit, &watched->commit);
@@ -846,14 +849,13 @@ static void update_projected_geometry(struct projected_surface *projected,
 // For a crop, retain the final fractional texel and the filter footprint on
 // either side. Work in the output's transformed pixel space, as for cursor
 // damage; the scene output maps that region to its buffer and damage history.
-static void damage_projected_crop(struct projected_surface *p) {
-    auto *surface = p->scene_surface->surface;
-    auto *display = p->display;
+static void damage_scene_crop(struct wlr_scene *scene, struct wlr_scene_buffer *display,
+                              struct wlr_surface *surface) {
     const int width = surface->current.buffer_width, height = surface->current.buffer_height;
     const wlr_fbox full{0, 0, static_cast<double>(width), static_cast<double>(height)};
     int lx, ly;
-    if (wlr_fbox_equal(&display->src_box, &full) || !display->primary_output ||
-        !pixman_region32_not_empty(&surface->buffer_damage) ||
+    if (wlr_fbox_empty(&display->src_box) || wlr_fbox_equal(&display->src_box, &full) ||
+        !display->primary_output || !pixman_region32_not_empty(&surface->buffer_damage) ||
         !wlr_scene_node_coords(&display->node, &lx, &ly)) {
         return;
     }
@@ -865,16 +867,16 @@ static void damage_projected_crop(struct projected_surface *p) {
     int count;
     const auto *rects = pixman_region32_rectangles(&oriented, &count);
     wlr_scene_output *viewport;
-    wl_list_for_each(viewport, &p->view->owner->scene->outputs, link) {
+    wl_list_for_each(viewport, &scene->outputs, link) {
         auto *output = viewport->output;
         int ow, oh;
         wlr_output_transformed_resolution(output, &ow, &oh);
         const double left = round((static_cast<double>(lx) - viewport->x) * output->scale);
         const double top = round((static_cast<double>(ly) - viewport->y) * output->scale);
         const double right =
-            round((static_cast<double>(lx) + p->width - viewport->x) * output->scale);
+            round((static_cast<double>(lx) + display->dst_width - viewport->x) * output->scale);
         const double bottom =
-            round((static_cast<double>(ly) + p->height - viewport->y) * output->scale);
+            round((static_cast<double>(ly) + display->dst_height - viewport->y) * output->scale);
         const double sx = (right - left) / crop.width, sy = (bottom - top) / crop.height;
         pixman_region32_t damage;
         pixman_region32_init(&damage);
@@ -909,6 +911,30 @@ static void damage_projected_crop(struct projected_surface *p) {
     pixman_region32_fini(&oriented);
 }
 
+static void damage_native_viewport(struct wlr_scene *scene, struct wlr_surface *surface) {
+    if (!pixman_region32_not_empty(&surface->buffer_damage) ||
+        !seaside_wlr_fractional_viewport(surface->current)) {
+        return;
+    }
+    // The native scene setter truncates fractional source extents, even to
+    // zero. Supplement its damage for a steady crop. Changes of geometry
+    // already invalidate the old and new node bounds in wlroots.
+    struct Context {
+        wlr_scene *scene;
+        wlr_surface *surface;
+    } context{scene, surface};
+    wlr_scene_node_for_each_buffer(
+        &scene->tree.node,
+        [](wlr_scene_buffer *buffer, int, int, void *data) {
+            const auto &ctx = *static_cast<Context *>(data);
+            auto *native = wlr_scene_surface_try_from_buffer(buffer);
+            if (native && native->surface == ctx.surface) {
+                damage_scene_crop(ctx.scene, buffer, ctx.surface);
+            }
+        },
+        &context);
+}
+
 static void update_projected_buffer(struct projected_surface *p) {
     auto *surface = p->scene_surface->surface;
     auto *native = p->scene_surface->buffer;
@@ -934,7 +960,7 @@ static void update_projected_buffer(struct projected_surface *p) {
             options.wait_point = sync->acquire_point;
         }
         wlr_scene_buffer_set_buffer_with_options(buffer, &surface->buffer->base, &options);
-        damage_projected_crop(p);
+        damage_scene_crop(p->view->owner->scene, buffer, surface);
     } else if (!surface->buffer) {
         wlr_scene_buffer_set_buffer(buffer, nullptr);
     }
