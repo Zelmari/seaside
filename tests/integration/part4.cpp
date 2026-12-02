@@ -830,7 +830,7 @@ bool run_workspace_launch(const Fixture &fixture) {
     Connection connection(fixture.display);
     Client foreground;
     REQUIRE(connection.connect(foreground) && foreground.layers && foreground.activation);
-    REQUIRE(foreground.fifo_available && !foreground.commit_timing_available);
+    REQUIRE(foreground.fifo_available && foreground.commit_timing_available);
     REQUIRE(foreground.data_devices && foreground.clipboard_control_available);
     REQUIRE(connection.open(foreground));
     REQUIRE(connection.attach(foreground, ordinary_width, ordinary_height, true, red));
@@ -841,7 +841,7 @@ bool run_workspace_launch(const Fixture &fixture) {
     Client app;
     REQUIRE(connection.connect_background(app, 2, [result](auto reply) { *result = reply; }));
     REQUIRE(!app.layers && !app.activation && !app.clipboard_control_available);
-    REQUIRE(app.data_devices && app.fifo_available && !app.commit_timing_available);
+    REQUIRE(app.data_devices && app.fifo_available && app.commit_timing_available);
     REQUIRE(connection.open(app));
     REQUIRE(!*result && desktop.keyboard_window() == foreground_id);
     REQUIRE(windows.state().workspace(2)->windows.size() == 1);

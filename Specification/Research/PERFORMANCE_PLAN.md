@@ -194,13 +194,14 @@ timestamps. Measure trace overhead and count failed commits, missing or
 discarded feedback, and dropped trace records separately.
 [Trace workflow](../USER_GUIDE.md#troubleshoot) · [Frame observer](../../src/session_entry.cpp) · [DRM output events](../../src/tty_drm.cpp) · [Presentation fixture](../../tests/integration/part3.cpp)
 
-`fifo-v1` is available; its waits are ignored on effectively synchronized
-subsurfaces. `commit-timing-v1` remains test-only on wlroots 0.20.2. When a
-grandchild switches to local desync under a synchronized parent, wlroots
-still caches its updates, but does not release its native lock on parent
-apply. Run `build/seaside-surface-pacing --qualify-commit-timing` to check:
-the timed root/leaf generations must be `2/2`, then `3/3`; this version
-produces `2/1`, then `3/1`.
+`fifo-v1` waits are ignored on effectively synchronized subsurfaces.
+`commit-timing-v1` uses the clock advertised by `wp_presentation`. On
+wlroots 0.20.2, Seaside records the child sequence at each parent request:
+a locally desynchronized grandchild under a synchronized parent must still
+advance with the generation that claimed it. `commit-timing-generations`
+checks the root/leaf pairs `2/2`, then `3/3`, including independent fences,
+late timer binding and mode changes. `part8-display-protocols` binds the
+production globals and checks the timed commit's presentation feedback.
 
 Normal FIFO advancement uses output presentation, and mode changes wake
 unclaimed child generations on request. If a due parent still has a child

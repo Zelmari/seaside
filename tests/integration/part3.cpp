@@ -1,5 +1,4 @@
 #include "commit-timing-v1-client-protocol.h"
-#include "commit_timing.hpp"
 #include "fifo-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "part3_bridge.hpp"
@@ -82,6 +81,7 @@ struct Client {
     wp_presentation *presentation = nullptr;
     wp_fifo_manager_v1 *fifo_manager = nullptr;
     wp_commit_timing_manager_v1 *timing = nullptr;
+    struct wp_presentation_feedback *timed_feedback = nullptr;
     uint64_t not_before_ns = 0;
     bool early = false;
     xdg_surface *xdg = nullptr;
@@ -119,7 +119,14 @@ void frame_presented(void *data, struct wp_presentation_feedback *feedback, std:
                      std::uint32_t, std::uint32_t) {
     auto &client = *static_cast<Client *>(data);
     const uint64_t seconds = (static_cast<uint64_t>(high) << 32) | low;
-    client.early |= seconds * 1'000'000'000 + nanoseconds < client.not_before_ns;
+    const uint64_t when = seconds * 1'000'000'000 + nanoseconds;
+    if (feedback == client.timed_feedback) {
+        std::printf("part8 timed presentation: target=%llu ns presented=%llu ns\n",
+                    static_cast<unsigned long long>(client.not_before_ns),
+                    static_cast<unsigned long long>(when));
+        client.early |= when < client.not_before_ns;
+        client.timed_feedback = nullptr;
+    }
     client.presented += nanoseconds < 1'000'000'000;
     wp_presentation_feedback_destroy(feedback);
 }
@@ -288,6 +295,9 @@ bool fifo_chain(Client &client, wl_surface *surface, wl_buffer *buffer) {
         }
         if (i != 1) {
             auto *feedback = wp_presentation_feedback(client.presentation, surface);
+            if (i == 0) {
+                client.timed_feedback = feedback;
+            }
             wp_presentation_feedback_add_listener(feedback, &feedback_listener, &client);
             wl_surface_attach(surface, buffer, 0, 0);
             wl_surface_damage_buffer(surface, 0, 0, client_width, client_height);
@@ -296,7 +306,7 @@ bool fifo_chain(Client &client, wl_surface *surface, wl_buffer *buffer) {
     }
     return wait_for(client,
                     [&] { return client.presented == start + 2 || client.feedback_discarded; }) &&
-           !client.feedback_discarded && !client.early;
+           !client.feedback_discarded && !client.timed_feedback && !client.early;
 }
 
 bool exercise_client(const char *socket, bool abrupt, bool hold, int completion_fd,
@@ -543,9 +553,6 @@ bool run_round(bool abrupt, int stop_signal, bool hold = false,
         return false;
     }
     if (!server->start(backend, renderer)) {
-        return false;
-    }
-    if (test_display_protocols && !seaside::create_commit_timing_manager(server->display())) {
         return false;
     }
     std::unique_ptr<part3_output, decltype(&part3_output_destroy)> output(
