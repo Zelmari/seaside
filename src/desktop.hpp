@@ -100,7 +100,7 @@ class Desktop final {
     void apply_drag_motion(double x, double y);
     wlr_output *window_output_handle(WindowId id) const noexcept;
     bool update_size_limits(WindowId id);
-    void discard_drag();
+    bool discard_drag();
     bool begin_client_drag(const seaside_scene_window_event &event);
     ResizeResult resize(WindowId id, Direction direction, int distance);
 

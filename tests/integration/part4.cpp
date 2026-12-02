@@ -1448,6 +1448,11 @@ bool run_opening_transaction(const Fixture &fixture) {
     REQUIRE(wait_pixel(connection, first, output.get(), 110, 55, red));
     REQUIRE(!desktop.button(left, BTN_LEFT, true, 0, 110, 45));
     REQUIRE(!desktop.button(left, BTN_LEFT, false, 0, 110, 45));
+    REQUIRE(begin_drag(fixture, left, BTN_LEFT, 110, 45));
+    const auto rejected =
+        desktop.dispatch(directional_action(ActionKind::move_window, Direction::up));
+    REQUIRE(!rejected && rejected.error() == seaside::DesktopActionError::invalid_state);
+    REQUIRE(wait_pixel(connection, first, output.get(), 110, 55, red));
     seaside_scene_target shown{};
     REQUIRE(fixture.scene.window_at(110, 45, shown) && shown.id == left);
     REQUIRE(desktop.windows().focused_window() == left);

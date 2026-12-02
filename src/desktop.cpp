@@ -505,16 +505,19 @@ bool Desktop::update_size_limits(WindowId id) {
                                     limits.max_height);
 }
 
-void Desktop::discard_drag() {
-    if (const auto drag = std::exchange(drag_, std::nullopt);
-        drag && drag->started && !drag->resize) {
+bool Desktop::discard_drag() {
+    const auto drag = std::exchange(drag_, std::nullopt);
+    if (!drag || !drag->started) {
+        return false;
+    }
+    if (!drag->resize) {
         windows_.cancel_move(drag->window);
     }
+    return true;
 }
 
 void Desktop::cancel_drag() noexcept try {
-    if (drag_) {
-        discard_drag();
+    if (discard_drag()) {
         project();
     }
 } catch (...) {
@@ -860,10 +863,11 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
             }
             return false;
         }
-        discard_drag();
-        // An invalid operation still owes the scene the placement restored by cancel_move.
+        const bool restore_drag = discard_drag();
+        // Only a started move/resize has placed a preview or sent a resizing configure.
+        // Projecting an armed drag's cancellation would publish unrelated pending openings.
         const auto reject = [&] {
-            if (had_drag) {
+            if (restore_drag) {
                 project();
             }
             return std::unexpected(Error::invalid_state);
@@ -884,7 +888,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         }
         case ActionKind::move_to_scratchpad:
             if (entry->home_workspace == scratchpad_workspace) {
-                if (had_drag) {
+                if (restore_drag) {
                     project();
                 }
                 return false;
@@ -915,7 +919,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
                 return reject();
             }
             changed = result == ResizeResult::changed;
-            if (!changed && !had_drag) {
+            if (!changed && !restore_drag) {
                 return false;
             }
             resized = changed ? id : 0;
@@ -929,8 +933,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         }
         if (!changed && action.kind != ActionKind::move_to_workspace &&
             action.kind != ActionKind::move_window && action.kind != ActionKind::resize_window) {
-            project();
-            return std::unexpected(Error::invalid_state);
+            return reject();
         }
         break;
     }
