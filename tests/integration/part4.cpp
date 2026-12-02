@@ -227,11 +227,8 @@ struct Client {
     }
 
     wl_display *display = nullptr;
-    bool owns_display = true;
     wl_registry *registry = nullptr;
     wl_compositor *compositor = nullptr;
-    unsigned compositor_version = 4;
-    std::vector<wl_output_transform> transform_hints;
     wl_subcompositor *subcompositor = nullptr;
     wp_viewporter *viewporter = nullptr;
     wp_linux_drm_syncobj_manager_v1 *sync_manager = nullptr;
@@ -240,13 +237,11 @@ struct Client {
     xdg_activation_v1 *activation = nullptr;
     zxdg_decoration_manager_v1 *decorations = nullptr;
     zxdg_toplevel_decoration_v1 *decoration = nullptr;
-    std::uint32_t decoration_mode = 0;
     zwlr_layer_shell_v1 *layers = nullptr;
     ext_output_image_capture_source_manager_v1 *capture_sources = nullptr;
     ext_image_copy_capture_manager_v1 *capture_sessions = nullptr;
     zwlr_screencopy_manager_v1 *screencopy = nullptr;
     wl_data_device_manager *data_devices = nullptr;
-    bool clipboard_control_available = false;
     wl_seat *seat = nullptr;
     wl_keyboard *keyboard = nullptr;
     wl_pointer *pointer = nullptr;
@@ -255,6 +250,14 @@ struct Client {
     std::array<wl_output *, 2> outputs{};
     wl_surface *keyboard_surface = nullptr;
     wl_surface *pointer_surface = nullptr;
+    wl_surface *surface = nullptr;
+    xdg_surface *xdg = nullptr;
+    xdg_toplevel *toplevel = nullptr;
+    std::vector<wl_output_transform> transform_hints;
+    double pointer_x = 0, pointer_y = 0;
+    std::function<void()> on_button_release;
+    unsigned compositor_version = 4;
+    std::uint32_t decoration_mode = 0;
     unsigned keys = 0;
     unsigned key_releases = 0;
     unsigned button_releases = 0;
@@ -263,18 +266,15 @@ struct Client {
     unsigned seat_globals = 0;
     unsigned seat_index = 1;
     unsigned pointer_motions = 0;
-    double pointer_x = 0, pointer_y = 0;
-    std::function<void()> on_button_release;
     std::uint32_t button_serial = 0;
-    wl_surface *surface = nullptr;
-    xdg_surface *xdg = nullptr;
-    xdg_toplevel *toplevel = nullptr;
     Configure pending;
     Configure configured;
     std::uint32_t serial = 0;
     std::uint32_t acked_serial = 0;
     unsigned configures = 0;
     unsigned frames = 0;
+    bool owns_display = true;
+    bool clipboard_control_available = false;
     bool close_requested = false;
 };
 
@@ -1887,7 +1887,8 @@ bool run_floating_delayed_commits(const Fixture &fixture) {
     Client client;
     REQUIRE(connection.connect(client) && connection.open(client));
     REQUIRE(connection.attach(client, ordinary_width, ordinary_height, true, red));
-    const auto id = desktop.keyboard_window().value();
+    const auto id = desktop.keyboard_window().value_or(0);
+    REQUIRE(id);
     const auto rect = desktop.windows().view(id).geometry;
     const double x = rect.x + rect.width - 4, y = rect.y + rect.height - 4;
     REQUIRE(begin_drag(fixture, id, BTN_RIGHT, x, y));
@@ -3418,7 +3419,8 @@ bool run_fitted_damage(const Fixture &fixture) {
     Client client;
     REQUIRE(connection.connect(client) && connection.open(client));
     REQUIRE(connection.attach(client, 48, 32, true, green));
-    const auto id = fixture.desktop.windows().focused_window().value();
+    const auto id = fixture.desktop.windows().focused_window().value_or(0);
+    REQUIRE(id);
     seaside_scene_window_placement placement{};
     placement.geometry = {5, 5, 120, 80};
     placement.output = {0, 0, 160, 90};
@@ -3521,7 +3523,8 @@ template <bool watch_after_map = false> bool run_fractional_viewport(const Fixtu
     Client client;
     REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
     REQUIRE(connection.attach(client, 48, 32, true, green));
-    const auto id = fixture.desktop.windows().focused_window().value();
+    const auto id = fixture.desktop.windows().focused_window().value_or(0);
+    REQUIRE(id);
     auto *surface = fixture.scene.window_surface(id);
     if constexpr (watch_after_map) {
         fixture.scene.watch_surfaces(surface->compositor);
@@ -3583,7 +3586,8 @@ bool run_native_clipped_viewport(const Fixture &fixture) {
             wp_viewport_set_source(viewport, wl_fixed_from_int(1), 0, wl_fixed_from_int(1),
                                    wl_fixed_from_int(32));
         REQUIRE(connection.attach(client, width, 32, width == 1, green));
-        const auto id = fixture.desktop.windows().focused_window().value();
+        const auto id = fixture.desktop.windows().focused_window().value_or(0);
+        REQUIRE(id);
         seaside_scene_window_placement placement{};
         placement.geometry = {0, 10, 160, 32};
         placement.clip = {0, 10, 120, 32};
@@ -3647,7 +3651,8 @@ bool run_native_crop_edges(const Fixture &fixture) {
             wp_viewport_set_source(viewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(32));
         }
         REQUIRE(connection.attach(client, width, 32, true, green));
-        const auto id = fixture.desktop.windows().focused_window().value();
+        const auto id = fixture.desktop.windows().focused_window().value_or(0);
+        REQUIRE(id);
         seaside_scene_window_placement placement{};
         placement.geometry = {0, 10, destination ? destination : width, 32};
         placement.clip = {0, 10, visible, 32};
@@ -3710,7 +3715,8 @@ bool run_projection_sync(const Fixture &fixture, SyncCase scenario) {
     Client client;
     REQUIRE(connection.connect(client) && client.sync_manager && connection.open(client));
     REQUIRE(connection.attach(client, 48, 32, true, green));
-    const auto id = fixture.desktop.windows().focused_window().value();
+    const auto id = fixture.desktop.windows().focused_window().value_or(0);
+    REQUIRE(id);
     Subsurface child;
     child.surface = wl_compositor_create_surface(client.compositor);
     child.role =
@@ -3821,7 +3827,8 @@ bool run_projection_drm(const Fixture &fixture) {
     Client client;
     REQUIRE(connection.connect(client) && client.sync_manager && connection.open(client));
     REQUIRE(connection.attach(client, 48, 32, true, green));
-    const auto id = fixture.desktop.windows().focused_window().value();
+    const auto id = fixture.desktop.windows().focused_window().value_or(0);
+    REQUIRE(id);
     auto *surface = fixture.scene.window_surface(id);
     seaside_scene_window_placement placement{};
     placement.geometry = {5, 5, 120, 80};

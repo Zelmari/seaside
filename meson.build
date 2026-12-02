@@ -271,9 +271,12 @@ core = static_library(
 )
 
 blur_test = executable(
-  'seaside-scene-blur-test', 'tests/integration/scene_blur.cpp',
+  'seaside-scene-blur-test', ['tests/integration/scene_blur.cpp', 'src/scene_blur.cpp'],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_client, wayland_server, pixman, libdrm, glib, cpp.find_library('m')],
+  # Keep the call to the modeled attachment separate from its definition so
+  # the fixture's linker wrap still observes it with Arch's global LTO flags.
+  cpp_args: ['-fno-lto'],
   link_args: ['-Wl,--wrap=wlr_allocator_create_buffer', '-Wl,--wrap=wlr_texture_read_pixels',
               '-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
               '-Wl,--wrap=seaside_wlr_attachment_sync'],

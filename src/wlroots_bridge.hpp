@@ -12,7 +12,6 @@ struct wlr_renderer;
 struct wlr_surface;
 struct wlr_linux_drm_syncobj_surface_v1_state;
 
-// The server ownership test wraps these definitions at link time.
 extern "C" {
 
 struct wlr_allocator *seaside_wlr_allocator_create(struct wlr_backend *backend,
