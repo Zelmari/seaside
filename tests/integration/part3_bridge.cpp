@@ -12,6 +12,7 @@ extern "C" {
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/render/pixman.h>
+#include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_seat.h>
@@ -30,12 +31,30 @@ struct part3_output {
     bool sample_pixel;
     bool listening;
     bool render_locked;
+    bool has_previous_pixels;
+    uint32_t previous_pixels[OUTPUT_HEIGHT][OUTPUT_WIDTH];
 };
 static_assert(std::is_standard_layout_v<part3_output>);
 
 static void output_commit(struct wl_listener *listener, void *data) noexcept {
     struct part3_output *observer = wl_container_of(listener, observer, commit);
     const auto *event = static_cast<const wlr_output_event_commit *>(data);
+    if ((event->state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
+        pixman_region32_not_empty(&event->state->damage)) {
+        auto &snapshot = observer->snapshot;
+        ++snapshot.damaged_frames;
+        const auto *bounds = pixman_region32_extents(&event->state->damage);
+        snapshot.damage_left = bounds->x1;
+        snapshot.damage_top = bounds->y1;
+        snapshot.damage_right = bounds->x2;
+        snapshot.damage_bottom = bounds->y2;
+        int count;
+        const auto *rects = pixman_region32_rectangles(&event->state->damage, &count);
+        for (int i = 0; i < count; ++i) {
+            snapshot.damaged_pixels +=
+                static_cast<unsigned>((rects[i].x2 - rects[i].x1) * (rects[i].y2 - rects[i].y1));
+        }
+    }
     if (!(event->state->committed & WLR_OUTPUT_STATE_BUFFER)) {
         return;
     }
@@ -43,10 +62,34 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
     uint32_t format;
     size_t stride;
     struct wlr_buffer *buffer = event->state->buffer;
-    if (!buffer || !wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
-                                                     &pixels, &format, &stride)) {
+    if (!buffer) {
         observer->snapshot.invalid_frames++;
         return;
+    }
+    const bool mapped = wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+                                                         &pixels, &format, &stride);
+    uint32_t readback[OUTPUT_HEIGHT][OUTPUT_WIDTH];
+    if (!mapped) {
+        if (buffer->width != OUTPUT_WIDTH || buffer->height != OUTPUT_HEIGHT) {
+            observer->snapshot.invalid_frames++;
+            return;
+        }
+        auto *texture = wlr_texture_from_buffer(observer->output->renderer, buffer);
+        format = DRM_FORMAT_ARGB8888;
+        stride = sizeof(readback[0]);
+        const wlr_texture_read_pixels_options options{.data = readback,
+                                                      .format = format,
+                                                      .stride = sizeof(readback[0]),
+                                                      .dst_x = 0,
+                                                      .dst_y = 0,
+                                                      .src_box = {}};
+        const bool ok = texture && wlr_texture_read_pixels(texture, &options);
+        wlr_texture_destroy(texture);
+        if (!ok) {
+            observer->snapshot.invalid_frames++;
+            return;
+        }
+        pixels = readback;
     }
     bool black = true;
     bool client = true;
@@ -56,6 +99,7 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
         black = false;
         client = false;
     } else {
+        uint64_t hash = 14695981039346656037ull;
         const unsigned width = (unsigned)(CLIENT_WIDTH * observer->output->scale + 0.5f);
         const unsigned height = (unsigned)(CLIENT_HEIGHT * observer->output->scale + 0.5f);
         for (unsigned y = 0; y < OUTPUT_HEIGHT; y++) {
@@ -64,6 +108,15 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                 memcpy(&pixel, (const unsigned char *)pixels + y * stride + x * sizeof(pixel),
                        sizeof(pixel));
                 pixel &= 0xFFFFFF;
+                if (observer->has_previous_pixels && pixel != observer->previous_pixels[y][x]) {
+                    ++observer->snapshot.changed_pixels;
+                    if ((event->state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
+                        !pixman_region32_contains_point(&event->state->damage, x, y, nullptr)) {
+                        ++observer->snapshot.changes_outside_damage;
+                    }
+                }
+                observer->previous_pixels[y][x] = pixel;
+                hash = (hash ^ pixel) * 1099511628211ull;
                 if (observer->sample_pixel && x == observer->sample_x && y == observer->sample_y) {
                     observer->sample.frames++;
                     observer->sample.rgb = pixel;
@@ -73,8 +126,11 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                 client = client && pixel == expected;
             }
         }
+        observer->snapshot.pixel_hash = hash;
+        observer->has_previous_pixels = true;
     }
-    wlr_buffer_end_data_ptr_access(buffer);
+    if (mapped)
+        wlr_buffer_end_data_ptr_access(buffer);
     if (black) {
         observer->snapshot.black_frames++;
     } else if (client) {
@@ -107,7 +163,7 @@ struct wlr_renderer *part3_pixman_renderer_create(void) {
 
 struct part3_output *part3_output_create(struct wl_display *display, struct wlr_backend *backend,
                                          struct wlr_allocator *allocator,
-                                         struct wlr_renderer *renderer) {
+                                         struct wlr_renderer *renderer, int refresh) {
     auto *observer = static_cast<part3_output *>(calloc(1, sizeof(part3_output)));
     if (!observer) {
         return nullptr;
@@ -120,7 +176,7 @@ struct part3_output *part3_output_create(struct wl_display *display, struct wlr_
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_enabled(&state, true);
-    wlr_output_state_set_custom_mode(&state, OUTPUT_WIDTH, OUTPUT_HEIGHT, 60000);
+    wlr_output_state_set_custom_mode(&state, OUTPUT_WIDTH, OUTPUT_HEIGHT, refresh);
     bool committed = wlr_output_commit_state(observer->output, &state);
     wlr_output_state_finish(&state);
     if (!committed) {
@@ -150,6 +206,16 @@ void part3_output_allow_scanout(struct part3_output *output) {
         wlr_output_lock_attach_render(output->output, false);
         output->render_locked = false;
     }
+}
+
+void part3_output_damage_whole(struct part3_output *output) {
+    pixman_region32_t damage;
+    int width, height;
+    wlr_output_transformed_resolution(output->output, &width, &height);
+    pixman_region32_init_rect(&damage, 0, 0, width, height);
+    wlr_output_event_damage event{output->output, &damage};
+    wl_signal_emit_mutable(&output->output->events.damage, &event);
+    pixman_region32_fini(&damage);
 }
 
 bool part3_output_set_scale(struct part3_output *output, float scale) {

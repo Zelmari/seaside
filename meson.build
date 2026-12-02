@@ -89,6 +89,7 @@ idle_inhibit_code = custom_target(
 display_protocols = {}
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
+                    'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / (protocol + '.xml')
@@ -240,10 +241,10 @@ work_foundation = static_library(
 )
 
 blur_gpu_sources = []
-blur_gpu_deps = []
+gles_dependencies = []
 if wlroots.get_variable(pkgconfig: 'have_gles2_renderer') == 'true'
   blur_gpu_sources = ['src/scene_blur_gles.cpp']
-  blur_gpu_deps = [dependency('egl'), dependency('glesv2')]
+  gles_dependencies = [dependency('egl'), dependency('glesv2')]
 endif
 
 core = static_library(
@@ -252,7 +253,7 @@ core = static_library(
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
    'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'] + blur_gpu_sources,
   include_directories: include_directories('src'),
-  dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib] + blur_gpu_deps,
+  dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib] + gles_dependencies,
   link_with: work_foundation,
   install: false,
 )
@@ -271,7 +272,7 @@ if blur_gpu_sources.length() > 0
   blur_gles_test = executable(
     'seaside-scene-blur-gles-test', 'tests/integration/scene_blur_gles.cpp',
     include_directories: include_directories('src'),
-    dependencies: [wlroots, wayland_server, libdrm] + blur_gpu_deps,
+    dependencies: [wlroots, wayland_server, libdrm] + gles_dependencies,
     link_with: core, install: false,
   )
   test('part11-gles-blur-parity', blur_gles_test, suite: ['integration', 'part11'], timeout: 15)
@@ -760,6 +761,7 @@ part4_fixture = executable(
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'src/window_screenshot.cpp',
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
+   display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -770,6 +772,17 @@ part4_fixture = executable(
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
 )
+projection_sync_model = shared_library('seaside-projection-sync-model',
+  'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)
+if gles_dependencies.length() > 0
+  shared_library('seaside-projection-export-failure', 'tests/integration/projection_export_failure.cpp',
+    dependencies: gles_dependencies, build_by_default: false, install: false)
+endif
+test('part8-projection-sync', part4_fixture, args: ['projection-sync'],
+  suite: ['integration', 'part8'], timeout: 20, depends: projection_sync_model,
+  env: {'LD_PRELOAD': projection_sync_model.full_path(), 'SEASIDE_TEST_PART': '8',
+        'SEASIDE_REQUIREMENTS': '6.1,6.2,11,12.2b'})
 test('part13-workspace-launch', part4_fixture, args: ['workspace-launch'],
   suite: ['integration', 'part13'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.1'},
@@ -807,6 +820,10 @@ test('part6-headless-attention', part4_fixture, args: ['attention'], suite: ['in
   timeout: 30, env: {'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '6.1,8.1,10.4,12.2b'},
 )
 test('part8-fullscreen-aspect', part4_fixture, args: ['fullscreen-aspect'],
+  suite: ['integration', 'part8'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
+)
+test('part8-native-viewport', part4_fixture, args: ['native-viewport'],
   suite: ['integration', 'part8'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
 )

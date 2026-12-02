@@ -1,5 +1,6 @@
 #include "automation.hpp"
 #include "desktop.hpp"
+#include "linux-drm-syncobj-v1-client-protocol.h"
 #include "live_config.hpp"
 #include "output_capture.hpp"
 #include "part3_bridge.hpp"
@@ -9,7 +10,9 @@
 #include "storage_fd.hpp"
 #include "test_directory.hpp"
 #include "tty_input.hpp"
+#include "viewporter-client-protocol.h"
 #include "window_screenshot.hpp"
+#include "wlr_compat.hpp"
 #include "wlr_layer_shell_client_compat.hpp"
 #include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
@@ -44,11 +47,24 @@
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 extern "C" {
+#include <wlr/render/drm_syncobj.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_seat.h>
 }
 
+extern "C" unsigned projection_test_consumers() __attribute__((weak));
+extern "C" unsigned projection_test_releases() __attribute__((weak));
+extern "C" void projection_test_reset() __attribute__((weak));
+extern "C" void projection_test_complete_consumer() __attribute__((weak));
+extern "C" void projection_test_block_upload(bool available) __attribute__((weak));
+extern "C" void projection_test_submit_upload() __attribute__((weak));
+extern "C" void projection_test_complete_upload() __attribute__((weak));
+extern "C" void projection_fail_next_export() __attribute__((weak));
+extern "C" bool projection_failed_pass_drained() __attribute__((weak));
 extern "C" wl_event_source *__real_wl_event_loop_add_timer(wl_event_loop *loop,
                                                            wl_event_loop_timer_func_t callback,
                                                            void *data);
@@ -155,6 +171,12 @@ struct Client {
         if (subcompositor) {
             wl_subcompositor_destroy(subcompositor);
         }
+        if (viewporter) {
+            wp_viewporter_destroy(viewporter);
+        }
+        if (sync_manager) {
+            wp_linux_drm_syncobj_manager_v1_destroy(sync_manager);
+        }
         if (compositor) {
             wl_compositor_destroy(compositor);
         }
@@ -190,6 +212,8 @@ struct Client {
     wl_registry *registry = nullptr;
     wl_compositor *compositor = nullptr;
     wl_subcompositor *subcompositor = nullptr;
+    wp_viewporter *viewporter = nullptr;
+    wp_linux_drm_syncobj_manager_v1 *sync_manager = nullptr;
     wl_shm *shm = nullptr;
     xdg_wm_base *shell = nullptr;
     xdg_activation_v1 *activation = nullptr;
@@ -421,6 +445,12 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
         client.compositor = static_cast<wl_compositor *>(
             wl_registry_bind(registry, name, &wl_compositor_interface, 4));
+    } else if (std::strcmp(interface, wp_linux_drm_syncobj_manager_v1_interface.name) == 0) {
+        client.sync_manager = static_cast<wp_linux_drm_syncobj_manager_v1 *>(
+            wl_registry_bind(registry, name, &wp_linux_drm_syncobj_manager_v1_interface, 1));
+    } else if (std::strcmp(interface, wp_viewporter_interface.name) == 0) {
+        client.viewporter = static_cast<wp_viewporter *>(
+            wl_registry_bind(registry, name, &wp_viewporter_interface, 1));
     } else if (std::strcmp(interface, wl_subcompositor_interface.name) == 0) {
         client.subcompositor = static_cast<wl_subcompositor *>(
             wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
@@ -653,6 +683,21 @@ class Connection {
         return queue_buffer(client, client.surface, nullptr, 0, width, height, rgb);
     }
 
+    bool repaint_surface(Client &client, int width, int height, std::uint32_t rgb) {
+        const WindowRect whole{0, 0, INT32_MAX, INT32_MAX};
+        return queue_buffer(client, client.surface, nullptr, 0, width, height, rgb, nullptr, 0,
+                            &whole) &&
+               roundtrip(client);
+    }
+
+    bool paint_patch(Client &client, wl_surface *surface, int width, int height,
+                     std::uint32_t background, WindowRect patch, std::uint32_t color,
+                     const WindowRect *surface_damage = nullptr) {
+        return queue_buffer(client, surface, nullptr, 0, width, height, background, &patch, color,
+                            surface_damage) &&
+               roundtrip(client);
+    }
+
     bool attach_configured(Client &client, std::uint32_t rgb = 0) {
         return attach(client, client.configured.width, client.configured.height, true, rgb);
     }
@@ -709,7 +754,8 @@ class Connection {
     }
 
     bool queue_buffer(Client &client, wl_surface *surface, xdg_surface *xdg, std::uint32_t serial,
-                      int width, int height, std::uint32_t rgb) {
+                      int width, int height, std::uint32_t rgb, const WindowRect *patch = nullptr,
+                      std::uint32_t patch_color = 0, const WindowRect *surface_damage = nullptr) {
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
             return false;
         }
@@ -723,7 +769,7 @@ class Connection {
             close(fd);
             return false;
         }
-        if (rgb) {
+        if (rgb || patch) {
             void *data =
                 mmap(nullptr, static_cast<std::size_t>(length), PROT_WRITE, MAP_SHARED, fd, 0);
             if (data == MAP_FAILED) {
@@ -731,6 +777,12 @@ class Connection {
                 return false;
             }
             std::fill_n(static_cast<std::uint32_t *>(data), width * height, rgb);
+            if (patch) {
+                for (int y = patch->y; y < patch->y + patch->height; ++y) {
+                    auto *row = static_cast<std::uint32_t *>(data) + y * width;
+                    std::fill_n(row + patch->x, patch->width, patch_color);
+                }
+            }
             munmap(data, static_cast<std::size_t>(length));
         }
         auto *pool = wl_shm_create_pool(client.shm, fd, length);
@@ -742,7 +794,13 @@ class Connection {
             xdg_surface_ack_configure(xdg, serial);
         }
         wl_surface_attach(surface, buffer, 0, 0);
-        wl_surface_damage_buffer(surface, 0, 0, width, height);
+        const auto damage = patch ? *patch : WindowRect{0, 0, width, height};
+        if (surface_damage) {
+            wl_surface_damage(surface, surface_damage->x, surface_damage->y, surface_damage->width,
+                              surface_damage->height);
+        } else {
+            wl_surface_damage_buffer(surface, damage.x, damage.y, damage.width, damage.height);
+        }
         wl_surface_commit(surface);
         wl_buffer_destroy(buffer);
         return true;
@@ -780,20 +838,16 @@ struct Fixture {
     wlr_allocator *allocator;
     wlr_renderer *renderer;
 
-    Output output() const {
-        return Output(part3_output_create(display, backend, allocator, renderer),
+    Output output(int refresh = 60000) const {
+        return Output(part3_output_create(display, backend, allocator, renderer, refresh),
                       part3_output_destroy);
     }
 };
 
-template <typename Scenario> bool run_fixture(const seaside::Config &config, Scenario scenario) {
-    auto server = seaside::Server::create();
-    REQUIRE(server);
-    auto *display = (*server)->display();
-    auto scene = seaside::Scene::create(display);
-    REQUIRE(scene);
-    auto *backend = part3_headless_backend_create(display);
-    auto *renderer = part3_pixman_renderer_create();
+bool start_fixture_server(seaside::Server &server, bool gpu) {
+    auto *backend = part3_headless_backend_create(server.display());
+    auto *renderer =
+        gpu && backend ? wlr_renderer_autocreate(backend) : part3_pixman_renderer_create();
     if (!backend || !renderer) {
         if (backend) {
             seaside_wlr_backend_destroy(backend);
@@ -803,9 +857,31 @@ template <typename Scenario> bool run_fixture(const seaside::Config &config, Sce
         }
         return false;
     }
-    REQUIRE((*server)->start(backend, renderer));
+    return server.start(backend, renderer).has_value();
+}
+
+enum class SceneSetup { server_first, tty_order, watch_after_map };
+
+template <typename Scenario>
+bool run_fixture(const seaside::Config &config, Scenario scenario, bool gpu = false,
+                 SceneSetup setup = SceneSetup::server_first) {
+    auto server = seaside::Server::create();
+    REQUIRE(server);
+    auto *display = (*server)->display();
+    if (setup == SceneSetup::server_first) {
+        REQUIRE(start_fixture_server(**server, gpu));
+    }
+    auto scene = seaside::Scene::create(display, (*server)->compositor());
+    REQUIRE(scene);
+    if (setup != SceneSetup::server_first) {
+        REQUIRE(start_fixture_server(**server, gpu));
+        if (setup == SceneSetup::tty_order) {
+            (*scene)->watch_surfaces((*server)->compositor());
+        }
+    }
     seaside::Desktop desktop(**scene, config);
-    return scenario({display, **scene, desktop, backend, (*server)->allocator(), renderer});
+    return scenario({display, **scene, desktop, (*server)->backend(), (*server)->allocator(),
+                     (*server)->renderer()});
 }
 
 bool run_workspace_launch(const Fixture &fixture) {
@@ -1205,6 +1281,21 @@ bool wait_pixel(Connection &connection, Client &client, part3_output *output, un
                      expected, pixel.rgb, pixel.frames);
     }
     return ready;
+}
+
+bool matches_full_repaint(Connection &connection, Client &client, part3_output *output) {
+    const auto partial = part3_output_get_snapshot(output);
+    REQUIRE(partial.changes_outside_damage == 0);
+    part3_output_damage_whole(output);
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output).damaged_frames > partial.damaged_frames;
+    }));
+    const auto full = part3_output_get_snapshot(output);
+    REQUIRE(full.pixel_hash == partial.pixel_hash);
+    REQUIRE(full.damaged_frames == partial.damaged_frames + 1 && full.damage_left == 0 &&
+            full.damage_top == 0 && full.damage_right == 160 && full.damage_bottom == 90);
+    REQUIRE(full.damaged_pixels - partial.damaged_pixels == 160 * 90);
+    return true;
 }
 
 bool run_edge_drag(const Fixture &fixture) {
@@ -2700,6 +2791,7 @@ bool run_fullscreen_aspect(const Fixture &fixture) {
     REQUIRE(scene.window_at(65, 45, target) && target.id == id &&
             target.surface == scene.window_surface(id) && target.sx == 20 && target.sy == 30);
     REQUIRE(scene.window_at(32, 45, target) && target.sx == -2 && target.sy == 30);
+    const auto before_input = part3_output_get_snapshot(output.get());
     auto *input = wl_compositor_create_region(client.compositor);
     wl_region_add(input, 10, 20, 25, 25);
     wl_surface_set_input_region(client.surface, input);
@@ -2716,12 +2808,77 @@ bool run_fullscreen_aspect(const Fixture &fixture) {
     REQUIRE(scene.window_at(83, 6, target) && target.id == id &&
             target.surface != scene.window_surface(id) && target.sx == 2 && target.sy == 2);
 
+    // Wait through a presentation opportunity without scheduling a pixel sample.
+    const auto frames = client.frames;
+    wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.wait(client, [&] { return client.frames > frames; }));
+    const auto after_input = part3_output_get_snapshot(output.get());
+    std::printf("projected input/callback: %u damaged commits, %u pixels\n",
+                after_input.damaged_frames - before_input.damaged_frames,
+                after_input.damaged_pixels - before_input.damaged_pixels);
+    REQUIRE(after_input.damaged_frames == before_input.damaged_frames &&
+            after_input.pixel_hash == before_input.pixel_hash);
+
+    REQUIRE(connection.paint_patch(client, client.surface, 60, 60, green, {20, 30, 4, 4}, red));
+    REQUIRE(wait_pixel(connection, client, output.get(), 68, 48, red));
+    const auto painted = part3_output_get_snapshot(output.get());
+    std::printf("projected patch: %u damaged commits, %u pixels [%d,%d .. %d,%d)\n",
+                painted.damaged_frames - after_input.damaged_frames,
+                painted.damaged_pixels - after_input.damaged_pixels, painted.damage_left,
+                painted.damage_top, painted.damage_right, painted.damage_bottom);
+    REQUIRE(painted.damaged_frames == after_input.damaged_frames + 1);
+    REQUIRE(painted.damage_left >= 63 && painted.damage_left <= 65 && painted.damage_top >= 43 &&
+            painted.damage_top <= 45 && painted.damage_right >= 71 && painted.damage_right <= 73 &&
+            painted.damage_bottom >= 51 && painted.damage_bottom <= 53);
+    REQUIRE(wait_pixel(connection, client, output.get(), 72, 52, green));
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+
+    const auto before_child = part3_output_get_snapshot(output.get());
+    REQUIRE(connection.paint_patch(client, child.surface, 8, 8, blue, {2, 2, 4, 4}, red));
+    REQUIRE(wait_pixel(connection, client, output.get(), 86, 9, red));
+    const auto child_patch = part3_output_get_snapshot(output.get());
+    std::printf("desync child patch: %u damaged commits, %u pixels [%d,%d .. %d,%d)\n",
+                child_patch.damaged_frames - before_child.damaged_frames,
+                child_patch.damaged_pixels - before_child.damaged_pixels, child_patch.damage_left,
+                child_patch.damage_top, child_patch.damage_right, child_patch.damage_bottom);
+    REQUIRE(child_patch.damaged_frames == before_child.damaged_frames + 1 &&
+            child_patch.damage_left >= 81 && child_patch.damage_left <= 83 &&
+            child_patch.damage_right >= 89 && child_patch.damage_right <= 91 &&
+            child_patch.damage_top >= 4 && child_patch.damage_top <= 6 &&
+            child_patch.damage_bottom >= 12 && child_patch.damage_bottom <= 14);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+
+    const auto before_restack = part3_output_get_snapshot(output.get());
+    wl_subsurface_place_below(child.role, client.surface);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client) &&
+            wait_pixel(connection, client, output.get(), 86, 9, green));
+    const auto restacked = part3_output_get_snapshot(output.get());
+    REQUIRE(restacked.damaged_pixels - before_restack.damaged_pixels == 12 * 12);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+    wl_subsurface_place_above(child.role, client.surface);
+    wl_subsurface_set_position(child.role, 14, 2);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client) &&
+            wait_pixel(connection, client, output.get(), 62, 9, red));
+    wl_subsurface_set_position(child.role, 30, 2);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client) &&
+            wait_pixel(connection, client, output.get(), 62, 9, green));
+
     Popup popup;
     REQUIRE(connection.open_popup(client, popup));
     REQUIRE(wait_pixel(connection, client, output.get(), 53, 18, 0));
     target = {};
     REQUIRE(scene.window_at(53, 18, target) && target.id == id && target.sx == 2 && target.sy == 2);
     REQUIRE(scene.window_at(47, 18, target) && target.sx == -2 && target.sy == 2);
+    const auto before_popup_patch = part3_output_get_snapshot(output.get());
+    REQUIRE(connection.paint_patch(client, popup.surface, 12, 8, 0, {2, 2, 4, 4}, red));
+    REQUIRE(wait_pixel(connection, client, output.get(), 55, 20, red));
+    const auto popup_patch = part3_output_get_snapshot(output.get());
+    REQUIRE(popup_patch.damaged_pixels - before_popup_patch.damaged_pixels <= 64);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
 
     auto stretch = seaside::default_config();
     stretch.window.tiling = false;
@@ -2748,7 +2905,106 @@ bool run_fullscreen_aspect(const Fixture &fixture) {
     REQUIRE(desktop.windows().view(id).geometry == ordinary);
     REQUIRE(connection.attach_configured(client, green));
     REQUIRE(hit(scene, ordinary, id));
+    REQUIRE(wait_pixel(connection, client, output.get(), ordinary.x + 3, ordinary.y + 3, green));
     REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
+bool run_fitted_damage(const Fixture &fixture) {
+    auto output = fixture.output();
+    auto *handle = part3_output_handle(output.get());
+    REQUIRE(handle && fixture.desktop.add_output(handle, "HEADLESS-1", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client));
+    REQUIRE(connection.attach(client, 48, 32, true, green));
+    const auto id = fixture.desktop.windows().focused_window().value();
+    seaside_scene_window_placement placement{};
+    placement.geometry = {5, 5, 120, 80};
+    placement.output = {0, 0, 160, 90};
+    placement.clip = {10, 5, 49, 80};
+    placement.visible = placement.tiled = placement.fit_resize_buffer = true;
+    fixture.scene.place_window(id, placement);
+    REQUIRE(wait_pixel(connection, client, output.get(), 58, 32, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), 59, 32, 0));
+    const auto before = part3_output_get_snapshot(output.get());
+
+    auto *input = wl_compositor_create_region(client.compositor);
+    wl_region_add(input, 20, 10, 4, 4);
+    wl_surface_set_input_region(client.surface, input);
+    wl_region_destroy(input);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client));
+    seaside_scene_target target{};
+    REQUIRE(!fixture.scene.window_at(30, 32, target));
+    REQUIRE(fixture.scene.window_at(58, 32, target) && target.id == id);
+    const auto frames = client.frames;
+    wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.wait(client, [&] { return client.frames > frames; }));
+    REQUIRE(part3_output_get_snapshot(output.get()).damaged_frames == before.damaged_frames);
+
+    // 49 destination pixels cover [2, 21.6) source texels. The last
+    // contributing column is lost if the crop width is truncated to 19.
+    REQUIRE(connection.paint_patch(client, client.surface, 48, 32, green, {21, 10, 1, 3}, red));
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output.get()).damaged_frames > before.damaged_frames;
+    }));
+    const auto patch = part3_output_get_snapshot(output.get());
+    std::printf("fitted crop edge: %u damaged commits, %u pixels [%d,%d .. %d,%d)\n",
+                patch.damaged_frames - before.damaged_frames,
+                patch.damaged_pixels - before.damaged_pixels, patch.damage_left, patch.damage_top,
+                patch.damage_right, patch.damage_bottom);
+    REQUIRE(patch.damaged_frames == before.damaged_frames + 1 && patch.damage_left >= 50 &&
+            patch.damage_right == 59 && patch.damage_top >= 24 && patch.damage_bottom <= 43 &&
+            patch.pixel_hash != before.pixel_hash);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+    placement.clip = placement.output;
+    fixture.scene.place_window(id, placement);
+    REQUIRE(wait_pixel(connection, client, output.get(), 102, 32, green));
+
+    wl_surface_set_buffer_transform(client.surface, WL_OUTPUT_TRANSFORM_90);
+    wl_surface_set_buffer_scale(client.surface, 2);
+    REQUIRE(connection.attach(client, 64, 96, false, green));
+    REQUIRE(part3_output_set_scale(output.get(), 1.25F) &&
+            part3_output_set_transform(output.get(), WL_OUTPUT_TRANSFORM_90) &&
+            fixture.desktop.update_output(handle, {0, 0, 72, 128}));
+    placement.output = {0, 0, 72, 128};
+    placement.clip = {10, 5, 49, 80};
+    fixture.scene.place_window(id, placement);
+    auto initial_frames = part3_output_get_snapshot(output.get()).damaged_frames;
+    part3_output_damage_whole(output.get());
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output.get()).damaged_frames > initial_frames;
+    }));
+    const auto before_rotated = part3_output_get_snapshot(output.get());
+    // Buffer transform 90 and scale 2 map this to the same surface-local patch.
+    REQUIRE(connection.paint_patch(client, client.surface, 64, 96, green, {20, 52, 6, 2}, red));
+    REQUIRE(connection.wait(client, [&] {
+        return part3_output_get_snapshot(output.get()).damaged_frames >
+               before_rotated.damaged_frames;
+    }));
+    const auto rotated = part3_output_get_snapshot(output.get());
+    std::printf("rotated/scaled fitted crop: %u pixels [%d,%d .. %d,%d)\n",
+                rotated.damaged_pixels - before_rotated.damaged_pixels, rotated.damage_left,
+                rotated.damage_top, rotated.damage_right, rotated.damage_bottom);
+    REQUIRE(rotated.pixel_hash != before_rotated.pixel_hash &&
+            rotated.damaged_pixels - before_rotated.damaged_pixels < 200);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+    REQUIRE(client.viewporter);
+    auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+    wp_viewport_set_source(viewport, wl_fixed_from_int(4), wl_fixed_from_int(4),
+                           wl_fixed_from_double(0.75), wl_fixed_from_int(4));
+    wp_viewport_set_destination(viewport, 48, 32);
+    REQUIRE(connection.repaint_surface(client, 64, 96, blue));
+    REQUIRE(wait_pixel(connection, client, output.get(), 40, 25, blue));
+    const auto before_replacement = part3_output_get_snapshot(output.get());
+    REQUIRE(connection.repaint_surface(client, 64, 96, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), 40, 25, green));
+    REQUIRE(part3_output_get_snapshot(output.get()).damaged_frames >
+            before_replacement.damaged_frames);
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+    wp_viewport_destroy(viewport);
     return true;
 }
 
@@ -2756,6 +3012,376 @@ struct Confinement {
     unsigned entered = 0;
     unsigned exited = 0;
 };
+
+template <bool watch_after_map = false> bool run_fractional_viewport(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
+    REQUIRE(connection.attach(client, 48, 32, true, green));
+    const auto id = fixture.desktop.windows().focused_window().value();
+    auto *surface = fixture.scene.window_surface(id);
+    if constexpr (watch_after_map) {
+        fixture.scene.watch_surfaces(surface->compositor);
+    }
+    auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+    wp_viewport_set_source(viewport, wl_fixed_from_double(240.25), wl_fixed_from_double(200.25),
+                           wl_fixed_from_double(0.75), wl_fixed_from_int(32));
+    wp_viewport_set_destination(viewport, 12, 32);
+    for (int scale : {1, 2}) {
+        wl_surface_set_buffer_scale(client.surface, scale);
+        for (int factor : {1, 2}) {
+            REQUIRE(connection.repaint_surface(client, 768, 512, green));
+            seaside_scene_window_placement placement{};
+            placement.geometry = {10, 10, factor * 12, factor * 32};
+            placement.output = placement.clip = {0, 0, 160, 90};
+            placement.visible = placement.tiled = true;
+            placement.fit_resize_buffer = factor != 1;
+            fixture.scene.place_window(id, placement);
+            const int sample_y = 10 + 12 * factor;
+            REQUIRE(wait_pixel(connection, client, output.get(), 15, sample_y, green));
+            REQUIRE(matches_full_repaint(connection, client, output.get()));
+            const auto before = part3_output_get_snapshot(output.get());
+            // Replace a few source rows. The subpixel-wide sample affects
+            // the whole width of this stripe in surface coordinates.
+            const WindowRect stripe{0, 10, 12, 5};
+            REQUIRE(connection.paint_patch(client, client.surface, 768, 512, green,
+                                           {240 * scale - 1, 211 * scale, 4 * scale, 3 * scale},
+                                           red, &stripe));
+            const auto bounds = *pixman_region32_extents(&surface->buffer_damage);
+            REQUIRE(bounds.x2 - bounds.x1 <= 6 && bounds.y2 - bounds.y1 <= 14);
+            REQUIRE(wait_pixel(connection, client, output.get(), 15, sample_y, red));
+            const auto patch = part3_output_get_snapshot(output.get());
+            const auto pixels = patch.damaged_pixels - before.damaged_pixels;
+            REQUIRE(pixels > 0 && pixels < 12u * factor * 32u * factor * 2 / 3);
+            REQUIRE(matches_full_repaint(connection, client, output.get()));
+            std::printf("subpixel stripe scale=%d %s: buffer [%d,%d .. %d,%d), output %u pixels\n",
+                        scale, factor == 1 ? "native" : "projected", bounds.x1, bounds.y1,
+                        bounds.x2, bounds.y2, pixels);
+        }
+    }
+    wp_viewport_destroy(viewport);
+    return true;
+}
+
+bool run_native_clipped_viewport(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
+    auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+    wp_viewport_set_destination(viewport, 160, 32);
+    for (const int width : {1, 3}) {
+        // Either stretch the entire one-column buffer, or select its
+        // equivalent integral column in a larger buffer. Only the compositor
+        // clip makes the native scene source fractional: 120 / 160 = 0.75.
+        if (width == 3)
+            wp_viewport_set_source(viewport, wl_fixed_from_int(1), 0, wl_fixed_from_int(1),
+                                   wl_fixed_from_int(32));
+        REQUIRE(connection.attach(client, width, 32, width == 1, green));
+        const auto id = fixture.desktop.windows().focused_window().value();
+        seaside_scene_window_placement placement{};
+        placement.geometry = {0, 10, 160, 32};
+        placement.clip = {0, 10, 120, 32};
+        placement.output = {0, 0, 160, 90};
+        placement.visible = placement.tiled = true;
+        fixture.scene.place_window(id, placement);
+        REQUIRE(wait_pixel(connection, client, output.get(), 119, 22, green));
+        REQUIRE(wait_pixel(connection, client, output.get(), 120, 22, 0));
+        REQUIRE(matches_full_repaint(connection, client, output.get()));
+        const auto before = part3_output_get_snapshot(output.get());
+        REQUIRE(connection.paint_patch(client, client.surface, width, 32, green, {0, 11, width, 3},
+                                       red));
+        REQUIRE(wait_pixel(connection, client, output.get(), 119, 22, red));
+        const auto patch = part3_output_get_snapshot(output.get());
+        const auto pixels = patch.damaged_pixels - before.damaged_pixels;
+        const auto changed = patch.changed_pixels - before.changed_pixels;
+        REQUIRE(changed == 120 * 3);
+        REQUIRE(patch.damaged_frames == before.damaged_frames + 1 &&
+                patch.pixel_hash != before.pixel_hash);
+        REQUIRE(patch.damage_left == 0 && patch.damage_right == 120 && patch.damage_top >= 19 &&
+                patch.damage_top <= 21 && patch.damage_bottom >= 24 && patch.damage_bottom <= 26);
+        REQUIRE(pixels >= 120 * 3 && pixels <= 120 * 7);
+        REQUIRE(wait_pixel(connection, client, output.get(), 0, 22, red));
+        REQUIRE(wait_pixel(connection, client, output.get(), 120, 22, 0));
+        REQUIRE(matches_full_repaint(connection, client, output.get()));
+        std::printf(
+            "native %s viewport clipped to 0.75 texel: %u changed, %u damaged [%d,%d .. %d,%d)\n",
+            width == 1 ? "destination-only" : "integral-source", changed, pixels, patch.damage_left,
+            patch.damage_top, patch.damage_right, patch.damage_bottom);
+    }
+    wp_viewport_destroy(viewport);
+    return true;
+}
+
+bool run_viewport_checks(const seaside::Config &config, bool gpu, SceneSetup setup) {
+    return run_fixture(config, run_fullscreen_aspect, gpu, setup) &&
+           run_fixture(config, run_fitted_damage, gpu, setup) &&
+           run_fixture(config, run_fractional_viewport<>, gpu, setup) &&
+           run_fixture(config, run_native_clipped_viewport, gpu, setup);
+}
+
+bool run_native_crop_edges(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
+    Connection connection(fixture.display);
+    struct Edge {
+        int width, destination, visible, column;
+        unsigned max_damage;
+    };
+    // First damage a column just outside the crop, then the last column
+    // inside a crop. The final full-buffer source is an uncropped control.
+    for (auto [width, destination, visible, column, max_damage] :
+         {Edge{2, 160, 80, 1, 80 * 7}, Edge{300, 0, 79, 78, 3 * 7}, Edge{79, 0, 79, 78, 3}}) {
+        Client client;
+        REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
+        auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+        if (destination) {
+            wp_viewport_set_destination(viewport, destination, 32);
+        } else {
+            wp_viewport_set_source(viewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(32));
+        }
+        REQUIRE(connection.attach(client, width, 32, true, green));
+        const auto id = fixture.desktop.windows().focused_window().value();
+        seaside_scene_window_placement placement{};
+        placement.geometry = {0, 10, destination ? destination : width, 32};
+        placement.clip = {0, 10, visible, 32};
+        placement.output = {0, 0, 160, 90};
+        placement.visible = placement.tiled = true;
+        fixture.scene.place_window(id, placement);
+        REQUIRE(wait_pixel(connection, client, output.get(), visible, 22, 0));
+        REQUIRE(wait_pixel(connection, client, output.get(), visible - 1, 22, green));
+        REQUIRE(matches_full_repaint(connection, client, output.get()));
+
+        const auto before = part3_output_get_snapshot(output.get());
+        const auto frames = client.frames;
+        wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+        REQUIRE(connection.paint_patch(client, client.surface, width, 32, green, {column, 11, 1, 3},
+                                       red));
+        REQUIRE(connection.wait(client, [&] { return client.frames > frames; }));
+        const auto patch = part3_output_get_snapshot(output.get());
+        const auto edge = part3_output_get_pixel(output.get()).rgb;
+        const bool matches = matches_full_repaint(connection, client, output.get());
+        const auto full = part3_output_get_snapshot(output.get());
+        const auto pixels = patch.damaged_pixels - before.damaged_pixels;
+        const auto changed = patch.changed_pixels - before.changed_pixels;
+        std::printf("native width=%d destination=%d visible=%d column=%d: %u changed, %u damaged "
+                    "[%d,%d .. %d,%d), edge %06x; full adds %u changes, edge %06x\n",
+                    width, destination, visible, column, changed, pixels, patch.damage_left,
+                    patch.damage_top, patch.damage_right, patch.damage_bottom, edge,
+                    full.changed_pixels - patch.changed_pixels,
+                    part3_output_get_pixel(output.get()).rgb);
+        REQUIRE(matches && full.changed_pixels == patch.changed_pixels);
+        REQUIRE(patch.damaged_frames == before.damaged_frames + 1 && pixels <= max_damage);
+        REQUIRE(patch.damage_left >= 0 && patch.damage_right == visible && patch.damage_top >= 19 &&
+                patch.damage_bottom <= 26);
+        if (destination) {
+            REQUIRE(edge != red && edge != green && changed > 0 && changed <= 40 * 3);
+        } else {
+            REQUIRE(edge == red && changed == 3);
+        }
+        REQUIRE(wait_pixel(connection, client, output.get(), visible, 22, 0));
+        wp_viewport_destroy(viewport);
+    }
+    return true;
+}
+
+enum class SyncCase { applied, cached, live_detach };
+
+bool run_projection_sync(const Fixture &fixture, SyncCase scenario) {
+    const bool cached = scenario == SyncCase::cached;
+    const bool live_detach = scenario == SyncCase::live_detach;
+    REQUIRE(projection_test_reset && projection_test_consumers && projection_test_releases);
+    projection_test_reset();
+    fixture.renderer->features.timeline = true;
+    seaside::StorageFd fd(memfd_create("model-syncobj", MFD_CLOEXEC));
+    REQUIRE(fd.get() >= 0 && wlr_linux_drm_syncobj_manager_v1_create(fixture.display, 1, fd.get()));
+    auto left = fixture.output();
+    auto right = fixture.output(75000);
+    REQUIRE(fixture.desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
+    REQUIRE(
+        fixture.desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && client.sync_manager && connection.open(client));
+    REQUIRE(connection.attach(client, 48, 32, true, green));
+    const auto id = fixture.desktop.windows().focused_window().value();
+    Subsurface child;
+    child.surface = wl_compositor_create_surface(client.compositor);
+    child.role =
+        wl_subcompositor_get_subsurface(client.subcompositor, child.surface, client.surface);
+    if (!cached) {
+        wl_subsurface_set_desync(child.role);
+    }
+    REQUIRE(connection.attach_subsurface(client, child, 40, 30, red));
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client));
+    seaside_scene_window_placement placement{};
+    placement.geometry = {100, 5, 120, 80};
+    placement.clip = placement.output = {0, 0, 320, 90};
+    placement.visible = placement.tiled = placement.fit_resize_buffer = true;
+    fixture.scene.place_window(id, placement);
+    REQUIRE(wait_pixel(connection, client, left.get(), 150, 25, red));
+    REQUIRE(wait_pixel(connection, client, right.get(), 10, 25, red));
+
+    auto *timeline = wp_linux_drm_syncobj_manager_v1_import_timeline(client.sync_manager, fd.get());
+    auto *object = wp_linux_drm_syncobj_manager_v1_get_surface(client.sync_manager, child.surface);
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(object, timeline, 0, 11);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(object, timeline, 0, 19);
+    if (cached || live_detach)
+        projection_test_block_upload(live_detach);
+    REQUIRE(connection.attach_subsurface(client, child, 40, 30, blue));
+    if (!live_detach) {
+        wp_linux_drm_syncobj_surface_v1_destroy(object);
+        object = wp_linux_drm_syncobj_manager_v1_get_surface(client.sync_manager, child.surface);
+    }
+    wp_linux_drm_syncobj_timeline_v1_destroy(timeline);
+    REQUIRE(connection.roundtrip(client) && projection_test_releases() == 0);
+    // Retire any reads before destruction. The attachment must still retain
+    // its release merger even when no frame is in flight.
+    while (projection_test_consumers())
+        projection_test_complete_consumer();
+    REQUIRE(projection_test_releases() == 0);
+    const auto frames = client.frames;
+    wl_callback_add_listener(wl_surface_frame(child.surface), &frame_listener, &client);
+    wl_surface_commit(child.surface);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client));
+    fixture.scene.place_window(id, placement);
+    if (cached) {
+        projection_test_submit_upload();
+        REQUIRE(connection.roundtrip(client));
+    }
+    if (cached || live_detach) {
+        REQUIRE(wait_pixel(connection, client, left.get(), 150, 25, red));
+        REQUIRE(!projection_test_consumers());
+        projection_test_complete_upload();
+    }
+    part3_output_damage_whole(left.get());
+    part3_output_damage_whole(right.get());
+    REQUIRE(connection.wait(
+        client, [&] { return client.frames > frames && projection_test_consumers() == 2; }));
+    REQUIRE(client.frames == frames + 1 && projection_test_releases() == 0);
+    REQUIRE(wait_pixel(connection, client, left.get(), 150, 25, blue));
+    REQUIRE(wait_pixel(connection, client, right.get(), 10, 25, blue));
+    if (!cached && !live_detach) {
+        while (projection_test_consumers()) {
+            projection_test_complete_consumer();
+        }
+        // The native node's metadata-only commit also sees the recreated,
+        // empty object. Leaving projection must retain the same attachment.
+        placement.geometry = {140, 5, 48, 32};
+        placement.fit_resize_buffer = false;
+        fixture.scene.place_window(id, placement);
+        wl_surface_commit(child.surface);
+        REQUIRE(connection.roundtrip(client));
+        part3_output_damage_whole(left.get());
+        part3_output_damage_whole(right.get());
+        REQUIRE(connection.wait(client, [&] { return projection_test_consumers() == 2; }));
+        REQUIRE(projection_test_releases() == 0);
+    }
+    if (live_detach) {
+        wl_surface_attach(child.surface, nullptr, 0, 0);
+        wl_surface_commit(child.surface);
+    } else {
+        wp_linux_drm_syncobj_surface_v1_destroy(object);
+        REQUIRE(connection.attach_subsurface(client, child, 40, 30, green));
+    }
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client) && projection_test_releases() == 0);
+    projection_test_complete_consumer();
+    REQUIRE(projection_test_releases() == 0);
+    projection_test_complete_consumer();
+    REQUIRE(projection_test_releases() == 1);
+    if (live_detach)
+        wp_linux_drm_syncobj_surface_v1_destroy(object);
+    std::printf("explicit %s attachment: acquire 11, two sampling outputs, one callback, release "
+                "19 after %s and both reads\n",
+                cached ? "cached" : "applied",
+                live_detach ? "live-controller detach" : "replacement");
+    return true;
+}
+
+// Opt-in render-node test. Only the one failed fence export is interposed;
+// protocol, EGL, SHM upload, scene render and timeline operations are real.
+bool run_projection_drm(const Fixture &fixture) {
+    const int fd = wlr_renderer_get_drm_fd(fixture.renderer);
+    REQUIRE(projection_fail_next_export && projection_failed_pass_drained);
+    REQUIRE(fd >= 0 && fixture.renderer->features.timeline);
+    REQUIRE(wlr_linux_drm_syncobj_manager_v1_create(fixture.display, 1, fd));
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "gpu", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && client.sync_manager && connection.open(client));
+    REQUIRE(connection.attach(client, 48, 32, true, green));
+    const auto id = fixture.desktop.windows().focused_window().value();
+    auto *surface = fixture.scene.window_surface(id);
+    seaside_scene_window_placement placement{};
+    placement.geometry = {5, 5, 120, 80};
+    placement.output = placement.clip = {0, 0, 160, 90};
+    placement.visible = placement.tiled = placement.fit_resize_buffer = true;
+    fixture.scene.place_window(id, placement);
+    const auto seq = surface->current.seq;
+    const std::unique_ptr<wlr_drm_syncobj_timeline, decltype(&wlr_drm_syncobj_timeline_unref)>
+        timeline(wlr_drm_syncobj_timeline_create(fd), wlr_drm_syncobj_timeline_unref);
+    REQUIRE(timeline);
+    seaside::StorageFd exported(wlr_drm_syncobj_timeline_export(timeline.get()));
+    REQUIRE(exported.get() >= 0);
+    auto *points =
+        wp_linux_drm_syncobj_manager_v1_import_timeline(client.sync_manager, exported.get());
+    auto *object = wp_linux_drm_syncobj_manager_v1_get_surface(client.sync_manager, client.surface);
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(object, points, 0, 11);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(object, points, 0, 19);
+    REQUIRE(connection.attach(client, 48, 32, false, blue));
+    REQUIRE(surface->current.seq == seq && !wl_list_empty(&surface->cached));
+    bool ready;
+    // Optional externally controlled sync_file: materialization must wake
+    // wlroots' availability waiter, but must not unlock the SHM upload.
+    if (const char *pending = std::getenv("SEASIDE_TEST_PENDING_SYNC_FILE")) {
+        const char *notify = std::getenv("SEASIDE_TEST_SIGNAL_PIPE");
+        REQUIRE(notify &&
+                wlr_drm_syncobj_timeline_import_sync_file(timeline.get(), 11, std::stoi(pending)));
+        REQUIRE(wlr_drm_syncobj_timeline_check(timeline.get(), 11,
+                                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, &ready) &&
+                ready);
+        REQUIRE(connection.roundtrip(client) && surface->current.seq == seq);
+        REQUIRE(wlr_drm_syncobj_timeline_check(timeline.get(), 11,
+                                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready) &&
+                !ready);
+        std::puts("DRM: submitted unsignalled sync_file kept SHM pending after availability "
+                  "notification");
+        projection_fail_next_export();
+        REQUIRE(write(std::stoi(notify), "s", 1) == 1);
+    } else {
+        projection_fail_next_export();
+        REQUIRE(wlr_drm_syncobj_timeline_signal(timeline.get(), 11));
+    }
+    REQUIRE(connection.wait(client, [&] { return projection_failed_pass_drained(); }));
+    REQUIRE(surface->current.seq != seq && seaside_wlr_attachment_sync(surface));
+    REQUIRE(wlr_drm_syncobj_timeline_check(timeline.get(), 19,
+                                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready) &&
+            !ready);
+    wl_surface_attach(client.surface, nullptr, 0, 0);
+    wl_surface_commit(client.surface);
+    REQUIRE(connection.roundtrip(client));
+    REQUIRE(connection.wait(client, [&] {
+        return wlr_drm_syncobj_timeline_check(timeline.get(), 19,
+                                              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready) &&
+               ready;
+    }));
+    wp_linux_drm_syncobj_surface_v1_destroy(object);
+    wp_linux_drm_syncobj_timeline_v1_destroy(points);
+    std::puts("DRM: future SHM acquire stayed cached; failed GLES fence export drained on the "
+              "drawing context; NULL detach released point 19 with controller live");
+    return true;
+}
 
 bool map_pointer_clients(const Fixture &fixture, Connection &connection, Client &passive,
                          Client &capture, int width, int height) {
@@ -4180,9 +4806,46 @@ int main(int argc, char **argv) {
         config.window.border_width = 0;
         return run_fixture(config, run_layer_shell) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    if (argc == 3 && scenario == "projection-drm") {
+        config.window.tiling = false;
+        return setenv("WLR_RENDER_DRM_DEVICE", argv[2], 1) == 0 &&
+                       setenv("WLR_RENDERER", "gles2", 1) == 0 &&
+                       run_fixture(config, run_projection_drm, true)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 4 && scenario == "viewport-drm") {
+        config.window.tiling = false;
+        return (std::string_view(argv[3]) == "gles2" || std::string_view(argv[3]) == "vulkan") &&
+                       setenv("WLR_RENDER_DRM_DEVICE", argv[2], 1) == 0 &&
+                       setenv("WLR_RENDERER", argv[3], 1) == 0 &&
+                       run_viewport_checks(config, true, SceneSetup::server_first) &&
+                       run_viewport_checks(config, true, SceneSetup::tty_order)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "projection-sync") {
+        config.window.tiling = false;
+        for (auto test : {SyncCase::applied, SyncCase::cached, SyncCase::live_detach}) {
+            if (!run_fixture(config,
+                             [test](const Fixture &f) { return run_projection_sync(f, test); }))
+                return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && scenario == "fullscreen-aspect") {
         config.window.tiling = false;
-        return run_fixture(config, run_fullscreen_aspect) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_viewport_checks(config, false, SceneSetup::server_first) ? EXIT_SUCCESS
+                                                                            : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "native-viewport") {
+        config.window.tiling = false;
+        return run_fixture(config, run_native_crop_edges, false, SceneSetup::tty_order) &&
+                       run_viewport_checks(config, false, SceneSetup::tty_order) &&
+                       run_fixture(config, run_fractional_viewport<true>, false,
+                                   SceneSetup::watch_after_map)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "fullscreen-confinement") {
         config.window.tiling = false;

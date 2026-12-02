@@ -761,9 +761,8 @@ struct intersection_search {
 static void test_buffer_intersection(struct wlr_scene_buffer *buffer, int x, int y,
                                      void *data) noexcept {
     struct intersection_search *search = static_cast<intersection_search *>(data);
-    struct wlr_scene_surface *surface = wlr_scene_surface_try_from_buffer(buffer);
-    if (!search->intersects && surface && surface->surface == search->surface && buffer->buffer &&
-        buffer->primary_output && wlr_scene_node_coords(&buffer->node, &x, &y)) {
+    if (!search->intersects && seaside_scene_buffer_surface(buffer) == search->surface &&
+        buffer->buffer && buffer->primary_output && wlr_scene_node_coords(&buffer->node, &x, &y)) {
         // A popup's scene tree can be anchored under a translated parent.
         // Compare its absolute buffer bounds to the output layout coordinates.
         const struct seaside_scene_rect viewport = search->viewport;
