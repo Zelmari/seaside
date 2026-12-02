@@ -191,7 +191,7 @@ Scene::create(wl_display *display, wlr_compositor *compositor) noexcept {
         return std::unexpected(SceneError::allocation);
     }
     set_scene_appearance_observer(owner->bridge_.get(), owner->appearance_.get());
-    seaside_scene_watch_surfaces(owner->bridge_.get(), compositor);
+    owner->watch_surfaces(compositor);
     return owner;
 }
 
@@ -246,6 +246,10 @@ wlr_surface *Scene::layer_keyboard_focus(wlr_output *focused_output) noexcept {
 
 wlr_output *Scene::visible_output(wlr_surface *surface) const noexcept {
     return seaside_scene_visible_output(bridge_.get(), surface);
+}
+
+void Scene::watch_surfaces(wlr_compositor *compositor) noexcept {
+    seaside_scene_watch_surfaces(bridge_.get(), compositor);
 }
 
 void Scene::set_linux_dmabuf(wlr_linux_dmabuf_v1 *dmabuf) noexcept {

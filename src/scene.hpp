@@ -30,6 +30,8 @@ class Scene final {
     std::expected<void, SceneError> add_output(wlr_output *output) noexcept;
     bool place_output(wlr_output *output, int x, int y) noexcept;
     void remove_output(wlr_output *output) noexcept;
+    // Attach once the compositor exists, before dispatching client surfaces.
+    void watch_surfaces(wlr_compositor *compositor) noexcept;
     void set_linux_dmabuf(wlr_linux_dmabuf_v1 *dmabuf) noexcept;
     void set_titlebars(bool visible) noexcept;
     void set_border_colors(std::uint32_t active, std::uint32_t inactive) noexcept;

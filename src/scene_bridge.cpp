@@ -297,6 +297,7 @@ static_assert(std::is_standard_layout_v<scene_image>);
 
 struct blur_surface {
     struct seaside_scene_bridge *scene;
+    struct wlr_surface *source;
     struct wl_list link;
     struct wl_listener commit, unmap, destroy;
 };
@@ -352,14 +353,14 @@ static void invalidate_blur(struct seaside_scene_bridge *scene, wlr_surface *sou
     }
 }
 
-static void blur_surface_commit(struct wl_listener *listener, void *data) noexcept {
+static void blur_surface_commit(struct wl_listener *listener, void *) noexcept {
     struct blur_surface *surface = wl_container_of(listener, surface, commit);
-    invalidate_blur(surface->scene, static_cast<wlr_surface *>(data));
+    invalidate_blur(surface->scene, surface->source);
 }
 
-static void blur_surface_unmap(struct wl_listener *listener, void *data) noexcept {
+static void blur_surface_unmap(struct wl_listener *listener, void *) noexcept {
     struct blur_surface *surface = wl_container_of(listener, surface, unmap);
-    invalidate_blur(surface->scene, static_cast<wlr_surface *>(data), true);
+    invalidate_blur(surface->scene, surface->source, true);
 }
 
 static void remove_blur_surface(struct blur_surface *surface) {
@@ -370,9 +371,9 @@ static void remove_blur_surface(struct blur_surface *surface) {
     free(surface);
 }
 
-static void blur_surface_destroy(struct wl_listener *listener, void *data) noexcept {
+static void blur_surface_destroy(struct wl_listener *listener, void *) noexcept {
     struct blur_surface *surface = wl_container_of(listener, surface, destroy);
-    invalidate_blur(surface->scene, static_cast<wlr_surface *>(data), true);
+    invalidate_blur(surface->scene, surface->source, true);
     remove_blur_surface(surface);
 }
 
@@ -384,6 +385,7 @@ static void blur_new_surface(struct wl_listener *listener, void *data) noexcept 
         return;
     }
     watched->scene = scene;
+    watched->source = surface;
     watched->commit.notify = blur_surface_commit;
     watched->unmap.notify = blur_surface_unmap;
     watched->destroy.notify = blur_surface_destroy;
@@ -2202,8 +2204,8 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
 
 void seaside_scene_watch_surfaces(struct seaside_scene_bridge *scene,
                                   struct wlr_compositor *compositor) {
-    if (compositor && wl_list_empty(&scene->blur_new_surface.listener.link)) {
-
+    if (scene && scene->attached && compositor &&
+        wl_list_empty(&scene->blur_new_surface.listener.link)) {
         scene->blur_new_surface.connect(compositor->events.new_surface, *scene, blur_new_surface);
         scene->blur_compositor_destroy.connect(compositor->events.destroy, *scene,
                                                blur_compositor_destroy);

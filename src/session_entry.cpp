@@ -1621,7 +1621,7 @@ run_session(seaside::LoadedConfig config, seaside::Wallpaper wallpaper, seaside:
     if (!server || !(*server)->install_shutdown_signals()) {
         return std::unexpected("display-or-signals");
     }
-    auto scene = seaside::Scene::create((*server)->display(), (*server)->compositor());
+    auto scene = seaside::Scene::create((*server)->display());
     const auto socket = (*server)->listen();
     if (!scene || !socket) {
         return std::unexpected("scene-or-wayland-socket");
@@ -1648,6 +1648,7 @@ run_session(seaside::LoadedConfig config, seaside::Wallpaper wallpaper, seaside:
     if (!(*server)->start(rendering.backend.release(), rendering.renderer.release())) {
         return std::unexpected("backend-start");
     }
+    (*scene)->watch_surfaces((*server)->compositor());
     (*scene)->set_linux_dmabuf((*server)->dmabuf());
     if (!session.configure(std::move(config), store, std::move(wallpaper), runtime)) {
         return std::unexpected("configuration-or-ipc");

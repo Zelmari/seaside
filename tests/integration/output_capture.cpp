@@ -1,12 +1,12 @@
 
 #include "output_capture.hpp"
 #include "capture_fence_fixture.hpp"
-#include "scene_bridge.hpp"
+#include "scene.hpp"
+#include "server.hpp"
 #include "tearing-control-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "window_screenshot.hpp"
 #include "wlr_compat.hpp"
-#include "wlroots_bridge.hpp"
 #include <algorithm>
 #include <array>
 #include <drm_fourcc.h>
@@ -48,8 +48,6 @@ extern "C" {
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
-#include <wlr/types/wlr_subcompositor.h>
-#include <wlr/types/wlr_viewporter.h>
 }
 #include <xf86drm.h>
 
@@ -890,14 +888,20 @@ struct window_placement {
     uint64_t next_id;
 };
 
-static void place_window(struct seaside_scene_bridge *scene, uint64_t id, int x, int y,
-                         bool visible) noexcept {
+static seaside_scene_window_placement placement_at(uint64_t id, int x, int y,
+                                                   bool visible) noexcept {
     seaside_scene_window_placement placement{};
     placement.geometry = {x, y, 20, 14};
     placement.output = {0, 0, WIDTH, HEIGHT};
     placement.clip = {0, 0, WIDTH, HEIGHT};
     placement.stacking = id;
     placement.visible = visible;
+    return placement;
+}
+
+static void place_window(struct seaside_scene_bridge *scene, uint64_t id, int x, int y,
+                         bool visible) noexcept {
+    const auto placement = placement_at(id, x, y, visible);
     seaside_scene_place_window(scene, id, &placement);
 }
 
@@ -951,20 +955,17 @@ struct output_pixels {
     }
 };
 
-static bool check_blur_recovery(CaptureFixture *fixture) {
-    auto *scene = seaside_scene_create(fixture->server);
-    // Model only the protocol state/absence; all frame scheduling, culling,
-    // rendering, SHM release and Wayland commits run through the real bridge.
-    fixture->renderer->features.timeline = true;
-    auto *compositor = seaside_wlr_compositor_create(fixture->server, fixture->renderer);
-    fixture->renderer->features.timeline = false;
-    CHECK(scene && compositor);
-    seaside_scene_watch_surfaces(scene, compositor);
+static bool check_blur_recovery(CaptureFixture *fixture, seaside::Scene &scene) {
     wl_list_remove(&fixture->output_frame.link);
     wl_list_init(&fixture->output_frame.link);
-    window_placement placement{scene, 0};
-    seaside_scene_set_window_handler(scene, window_event, &placement);
-    CHECK(seaside_scene_add_output(scene, fixture->output));
+    uint64_t next_id = 0;
+    scene.set_window_handler(
+        [](void *data, const seaside_scene_window_event *event) -> uint64_t {
+            return event->kind == SEASIDE_WINDOW_CREATED ? ++*static_cast<uint64_t *>(data) : 0;
+        },
+        &next_id);
+    const ScopeExit clear_handler{[&] noexcept { scene.set_window_handler(nullptr, nullptr); }};
+    CHECK(scene.add_output(fixture->output));
     output_pixels output{};
     std::array<uint32_t, WIDTH * HEIGHT> wallpaper;
     for (int i = 0; i < WIDTH * HEIGHT; ++i) {
@@ -982,20 +983,20 @@ static bool check_blur_recovery(CaptureFixture *fixture) {
         close_painted_window(&lower);
         release_buffer(&transparent);
         release_buffer(&reused);
-        seaside_scene_destroy(scene);
+        scene.set_wallpaper({});
     }};
     auto *image = seaside_scene_create_image(
         WIDTH, HEIGHT, reinterpret_cast<const uint8_t *>(wallpaper.data()), [](void *) {}, nullptr);
     CHECK(image);
-    seaside_scene_set_wallpaper(scene, image);
+    scene.set_wallpaper(seaside::SceneImage(image));
     CHECK(sync_client(fixture) && sync_client(fixture) && fixture->compositor && fixture->shell);
     CHECK(map_painted_window(fixture, &lower, "covered source", CURSOR_RGB));
     CHECK(map_painted_window(fixture, &glass, "glass", 0));
     CHECK(map_painted_window(fixture, &cover, "cover", BACKGROUND_RGB));
-    CHECK(sync_client(fixture) && placement.next_id == 3);
-    place_window(scene, 1, 0, 8, true);
-    place_window(scene, 2, 20, 8, true);
-    place_window(scene, 3, 0, 8, true);
+    CHECK(sync_client(fixture) && next_id == 3);
+    scene.place_window(1, placement_at(1, 0, 8, true));
+    scene.place_window(2, placement_at(2, 20, 8, true));
+    scene.place_window(3, placement_at(3, 0, 8, true));
     transparent.width = reused.width = 20;
     transparent.height = reused.height = 14;
     transparent.format = WL_SHM_FORMAT_ARGB8888;
@@ -1019,16 +1020,46 @@ static bool check_blur_recovery(CaptureFixture *fixture) {
     wlr_output_state_set_scale(&state, 1.25f);
     CHECK(wlr_output_commit_state(fixture->output, &state));
     wlr_output_state_finish(&state);
-    seaside_scene_set_blur(scene, true, 1, 2);
+    scene.set_blur(true, 1, 2);
     CHECK(pump_for(fixture, 80) && output.valid);
     const auto red = output.pixels;
-    auto *source = seaside_scene_window_surface(scene, 1);
+    auto *source = scene.window_surface(1);
     CHECK(source);
+    auto server_surface = [&](wl_surface *surface) {
+        auto *resource =
+            wl_client_get_object(wl_resource_get_client(source->resource),
+                                 wl_proxy_get_id(reinterpret_cast<wl_proxy *>(surface)));
+        return resource ? wlr_surface_from_resource(resource) : nullptr;
+    };
+    // A mapped child below the opaque cover is neither visible nor a blur
+    // dependency. Its role-only unmap must not wake a blocked output.
+    auto *unrelated = wl_compositor_create_surface(fixture->compositor);
+    CHECK(unrelated);
+    auto *unrelated_role =
+        wl_subcompositor_get_subsurface(fixture->subcompositor, unrelated, cover.surface);
+    const ScopeExit close_unrelated{[&] noexcept {
+        if (unrelated_role) {
+            wl_subsurface_destroy(unrelated_role);
+        }
+        wl_surface_destroy(unrelated);
+    }};
+    CHECK(unrelated_role);
+    wl_subsurface_place_below(unrelated_role, cover.surface);
+    CHECK(paint(fixture, unrelated, 4, 4, BACKGROUND_RGB));
+    wl_surface_commit(cover.surface);
+    CHECK(pump_for(fixture, 80) && output.pixels == red);
+    auto *unrelated_surface = server_surface(unrelated);
+    CHECK(unrelated_surface && unrelated_surface->mapped);
     capture_test_set_explicit_surface(source);
     CHECK(paint(fixture, lower.surface, 20, 14, SECOND_RGB) && pump_for(fixture, 80));
     const auto blocked = output.pixels;
     CHECK(output.valid && red != blocked && released);
     const unsigned settled = output.frames;
+    const auto blocked_seq = fixture->output->commit_seq;
+    wl_subsurface_destroy(unrelated_role);
+    unrelated_role = nullptr;
+    CHECK(pump_for(fixture, 80) && !unrelated_surface->mapped &&
+          fixture->output->commit_seq == blocked_seq);
     CHECK(paint(fixture, lower.surface, 20, 14, CURSOR_RGB) && pump_for(fixture, 80) &&
           output.frames == settled);
     capture_test_set_explicit_surface(nullptr); // orphaned until the next attachment
@@ -1043,9 +1074,9 @@ static bool check_blur_recovery(CaptureFixture *fixture) {
     CHECK(pump_for(fixture, 80) && output.valid && output.frames > settled);
     const auto blue = output.pixels;
     CHECK(blue != blocked && blue != red);
-    seaside_scene_set_blur(scene, false, 0, 2);
+    scene.set_blur(false, 0, 2);
     CHECK(pump_for(fixture, 80) && output.pixels == blocked);
-    seaside_scene_set_blur(scene, true, 1, 2);
+    scene.set_blur(true, 1, 2);
     CHECK(pump_for(fixture, 80) && output.pixels == blue);
 
     // The same resource also invalidates a *live* cache: use an identical
@@ -1075,11 +1106,8 @@ static bool check_blur_recovery(CaptureFixture *fixture) {
     CHECK(paint(fixture, child, 8, 8, SECOND_RGB));
     wl_surface_commit(lower.surface);
     CHECK(pump_for(fixture, 80));
-    auto *resource = wl_client_get_object(wl_resource_get_client(source->resource),
-                                          wl_proxy_get_id(reinterpret_cast<wl_proxy *>(child)));
-    CHECK(resource);
-    auto *child_surface = wlr_surface_from_resource(resource);
-    CHECK(child_surface->mapped);
+    auto *child_surface = server_surface(child);
+    CHECK(child_surface && child_surface->mapped);
     capture_test_set_explicit_surface(child_surface);
     CHECK(paint(fixture, child, 8, 8, SECOND_RGB) && pump_for(fixture, 80) &&
           output.pixels == blocked);
@@ -1430,8 +1458,7 @@ static bool check_selected_window(CaptureFixture *fixture, bool screenshot) noex
         }
     }};
 
-    CHECK(scene && wlr_compositor_create(fixture->server, 6, fixture->renderer));
-    CHECK(wlr_subcompositor_create(fixture->server) && wlr_viewporter_create(fixture->server));
+    CHECK(scene);
     CHECK(seaside_scene_enable_window_capture(scene, fixture->allocator, fixture->renderer,
                                               fixture->capture->copy_manager()));
     wl_list_remove(&fixture->output_frame.link);
@@ -1712,6 +1739,15 @@ static bool check_selected_window(CaptureFixture *fixture, bool screenshot) noex
 static bool check_display_destroy() noexcept {
     std::unique_ptr<wl_display, decltype(&wl_display_destroy)> display(wl_display_create(),
                                                                        wl_display_destroy);
+    CHECK(display);
+    // Embedders may supply a compositor at scene creation and tear down its
+    // display first. Both owners must then be safe to destroy.
+    auto *compositor = wlr_compositor_create(display.get(), 6, nullptr);
+    CHECK(compositor);
+    auto &listeners = compositor->events.new_surface.listener_list;
+    const int before = wl_list_length(&listeners);
+    auto scene = seaside::Scene::create(display.get(), compositor);
+    CHECK(scene && wl_list_length(&listeners) == before + 1);
     auto created = seaside::OutputCapture::create(display.get());
     if (!created) {
         return false;
@@ -1723,7 +1759,18 @@ static bool check_display_destroy() noexcept {
 
 static bool run_capture(bool part7, bool screenshot, bool blur_recovery) noexcept {
     CHECK(check_display_destroy());
+    auto server = seaside::Server::create();
+    CHECK(server);
     CaptureFixture fixture{};
+    fixture.server = (*server)->display();
+    std::unique_ptr<seaside::Scene> scene;
+    if (blur_recovery) {
+        // TTY startup creates the scene before the renderer and compositor.
+        CHECK(!(*server)->compositor());
+        auto created = seaside::Scene::create(fixture.server);
+        CHECK(created);
+        scene = std::move(*created);
+    }
     std::optional<seaside::OutputCapture> capture;
     struct capture_client hidden{}, embedded{}, resumed{};
 
@@ -1795,30 +1842,31 @@ static bool run_capture(bool part7, bool screenshot, bool blur_recovery) noexcep
         }
         capture.reset();
         remove_output(&fixture);
-        if (fixture.backend) {
-            wlr_backend_destroy(fixture.backend);
-        }
-        if (fixture.allocator) {
-            wlr_allocator_destroy(fixture.allocator);
-        }
-        if (fixture.renderer) {
-            wlr_renderer_destroy(fixture.renderer);
-        }
-        if (fixture.server) {
-            wl_display_destroy(fixture.server);
-        }
     }};
 
-    fixture.server = wl_display_create();
-    CHECK(fixture.server);
-    fixture.backend = wlr_headless_backend_create(wl_display_get_event_loop(fixture.server));
-    CHECK(fixture.backend);
-    fixture.renderer = wlr_pixman_renderer_create();
-    CHECK(fixture.renderer);
-    fixture.allocator = wlr_allocator_autocreate(fixture.backend, fixture.renderer);
-    CHECK(fixture.allocator);
-    CHECK(wlr_renderer_init_wl_shm(fixture.renderer, fixture.server));
-    CHECK(wlr_backend_start(fixture.backend));
+    std::unique_ptr<wlr_backend, decltype(&wlr_backend_destroy)> backend(
+        wlr_headless_backend_create(wl_display_get_event_loop(fixture.server)),
+        wlr_backend_destroy);
+    std::unique_ptr<wlr_renderer, decltype(&wlr_renderer_destroy)> renderer(
+        wlr_pixman_renderer_create(), wlr_renderer_destroy);
+    CHECK(backend && renderer);
+    // Enable explicit-buffer lifetime tracking at startup. No real GPU fence
+    // is used: the fixture supplies acquire state on the chosen SHM surface.
+    renderer->features.timeline = blur_recovery;
+    CHECK((*server)->start(backend.release(), renderer.release()));
+    fixture.backend = (*server)->backend();
+    fixture.renderer = (*server)->renderer();
+    fixture.renderer->features.timeline = false;
+    fixture.allocator = (*server)->allocator();
+    auto *compositor = (*server)->compositor();
+    CHECK(compositor);
+    auto &surface_listeners = compositor->events.new_surface.listener_list;
+    const int before_watch = wl_list_length(&surface_listeners);
+    if (scene) {
+        scene->watch_surfaces(compositor);
+        scene->watch_surfaces(compositor);
+        CHECK(wl_list_length(&surface_listeners) == before_watch + 1);
+    }
     auto created_capture = seaside::OutputCapture::create(fixture.server);
     CHECK(created_capture);
     capture.emplace(std::move(*created_capture));
@@ -1845,7 +1893,12 @@ static bool run_capture(bool part7, bool screenshot, bool blur_recovery) noexcep
     CHECK(!fixture.capture->client_ready(getpid(), getuid() + 1));
     CHECK(add_output(&fixture));
     if (blur_recovery) {
-        return check_blur_recovery(&fixture);
+        CHECK(check_blur_recovery(&fixture, *scene));
+        scene.reset();
+        CHECK(wl_list_length(&surface_listeners) == before_watch);
+        puts("blur recovery PASS startup=scene-before-server-start output=90deg@1.25 "
+             "reference-pixels=match unrelated-unmap=idle blocker-unmap=one-commit");
+        return true;
     }
     CHECK(fixture.capture->add_output(fixture.output, 0, 0));
     CHECK(!fixture.capture->client_ready(getpid(), getuid()));
