@@ -261,7 +261,8 @@ blur_test = executable(
   'seaside-scene-blur-test', 'tests/integration/scene_blur.cpp',
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_client, wayland_server, pixman, libdrm, glib, cpp.find_library('m')],
-  link_args: ['-Wl,--wrap=wlr_allocator_create_buffer', '-Wl,--wrap=wlr_texture_read_pixels'],
+  link_args: ['-Wl,--wrap=wlr_allocator_create_buffer', '-Wl,--wrap=wlr_texture_read_pixels',
+              '-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state'],
   link_with: core, install: false,
 )
 test('part11-backdrop-blur', blur_test, suite: ['integration', 'part11'], timeout: 10)

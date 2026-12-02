@@ -1,5 +1,6 @@
 #include "scene_blur.hpp"
 #include "wlr_scene_compat.hpp"
+#include "wlroots_bridge.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,8 +19,10 @@ extern "C" {
 #include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 }
 
@@ -36,7 +39,18 @@ enum { WIDTH = 160, HEIGHT = 90, GLASS_WIDTH = 80, GLASS_HEIGHT = 50 };
 // Only direct calls from Seaside/the fixture are wrapped, not wlroots'
 // internal output swapchain operations.
 static int allocations, reads;
+static wlr_surface *explicit_surface;
+static wlr_drm_syncobj_timeline timeline;
 extern "C" {
+wlr_linux_drm_syncobj_surface_v1_state *
+__real_wlr_linux_drm_syncobj_v1_get_surface_state(wlr_surface *);
+wlr_linux_drm_syncobj_surface_v1_state *
+__wrap_wlr_linux_drm_syncobj_v1_get_surface_state(wlr_surface *surface) {
+    static wlr_linux_drm_syncobj_surface_v1_state state{};
+    state.acquire_timeline = &timeline;
+    return surface == explicit_surface ? &state
+                                       : __real_wlr_linux_drm_syncobj_v1_get_surface_state(surface);
+}
 wlr_buffer *__real_wlr_allocator_create_buffer(wlr_allocator *, int, int, const wlr_drm_format *);
 wlr_buffer *__wrap_wlr_allocator_create_buffer(wlr_allocator *allocator, int width, int height,
                                                const wlr_drm_format *format) {
@@ -80,7 +94,11 @@ struct lower_client {
 
     void init(wl_display *display, wlr_renderer *renderer, wlr_scene_tree *tree) {
         server = display;
-        CHECK(wlr_compositor_create(display, 4, renderer));
+        // Install the product's surface replacement tracker. No real GPU
+        // timeline or explicitly synchronized render pass is needed here.
+        renderer->features.timeline = true;
+        CHECK(seaside_wlr_compositor_create(display, renderer));
+        renderer->features.timeline = false;
         CHECK(wlr_renderer_init_wl_shm(renderer, display));
         int sockets[2];
         CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
@@ -297,6 +315,22 @@ int main(void) {
     read_output(viewport, pixels);
     CHECK(rgb(pixels, 40, 52) == red_halo);
     wlr_scene_node_set_position(&lower.node->node, 16, 40);
+    update(true);
+    // The scene node no longer carries a wait point. Both a live explicit
+    // surface and the retained buffer after its sync object disappears must
+    // retire the patch rather than sampling the source again.
+    explicit_surface = wlr_scene_surface_try_from_buffer(lower.node)->surface;
+    auto expect_decline = [&] {
+        const int before_alloc = allocations, before_read = reads;
+        CHECK(!seaside_scene_blur_update(&blur, &scene->tree, window, content, output, &geometry, 1,
+                                         2));
+        CHECK(allocations == before_alloc && reads == before_read);
+    };
+    expect_decline();
+    lower.paint(0xff0000ff);
+    explicit_surface = nullptr;
+    expect_decline();
+    lower.paint(0xff00ff00);
     update(true);
     lower.finish();
     update(true);

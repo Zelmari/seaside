@@ -19,6 +19,7 @@ extern "C" {
 #include <wlr/render/allocator.h>
 #include <wlr/render/drm_format_set.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/transform.h>
 }
@@ -391,7 +392,9 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
         return;
     }
     auto *surface = wlr_scene_surface_try_from_buffer(buffer);
-    if (buffer->WLR_PRIVATE.wait_timeline ||
+    const auto *sync =
+        surface ? wlr_linux_drm_syncobj_v1_get_surface_state(surface->surface) : nullptr;
+    if (buffer->WLR_PRIVATE.wait_timeline || (sync && sync->acquire_timeline) ||
         (surface && seaside_wlr_surface_waits_for_sync_replacement(surface->surface))) {
         // The regular scene pass owns these buffers' release fences.
         // A failed readback could leave a second GPU read in flight.
