@@ -72,7 +72,8 @@ def main():
             if isinstance(invocation, list) and any(not isinstance(arg, str) for arg in invocation):
                 raise ValueError('Invalid compiler argument list')
             source = (Path(row['directory']) / row['file']).resolve()
-            if source.is_relative_to(ROOT) and not source.is_relative_to(build_dir):
+            if (source.is_relative_to(ROOT) and not source.is_relative_to(build_dir)
+                    and not source.is_relative_to(ROOT / 'subprojects')):
                 if source.suffix in ('.c', '.cpp', '.cc', '.cxx'):
                     sources.add(source)
         if not sources:

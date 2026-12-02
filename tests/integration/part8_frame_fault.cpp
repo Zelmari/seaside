@@ -2,6 +2,7 @@
 #include "wlr_compat.hpp"
 
 extern "C" {
+#include <wlr/interfaces/wlr_output.h>
 #include <wlr/types/wlr_output.h>
 }
 
@@ -22,4 +23,9 @@ extern "C" bool __wrap_wlr_output_commit_state(struct wlr_output *output,
 void part8_reject_next_frame(struct wlr_output *output) {
     reject_next = output;
     wlr_output_schedule_frame(output);
+}
+
+void part8_reject_frame_now(struct wlr_output *output) {
+    part8_reject_next_frame(output);
+    wlr_output_send_frame(output);
 }

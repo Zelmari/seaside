@@ -7,16 +7,22 @@ pkgbase = seaside
 	license = MIT
 	license = MPL-2.0
 	license = OFL-1.1
+	license = HPND-sell-variant
+	license = LGPL-2.1-or-later
+	license = LicenseRef-XFree86-1.0
 	makedepends = clang
 	makedepends = dbus
 	makedepends = git
+	makedepends = glslang
 	makedepends = gtest>=1.14.0
+	makedepends = hwdata
 	makedepends = meson>=1.3.0
 	makedepends = ninja
 	makedepends = nlohmann-json>=3.11.0
 	makedepends = pkgconf
 	makedepends = python
 	makedepends = rust
+	makedepends = vulkan-headers
 	makedepends = wayland-protocols
 	makedepends = wlr-protocols
 	depends = bash

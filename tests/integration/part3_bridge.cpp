@@ -2,15 +2,18 @@
 #include "wlr_compat.hpp"
 
 #include <drm_fourcc.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <type_traits>
+#include <unistd.h>
 #include <wayland-server-core.h>
 
 extern "C" {
 #include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
+#include <wlr/render/gles2.h>
 #include <wlr/render/pixman.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
@@ -74,7 +77,9 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
             observer->snapshot.invalid_frames++;
             return;
         }
-        auto *texture = wlr_texture_from_buffer(observer->output->renderer, buffer);
+        auto *client_buffer = wlr_client_buffer_get(buffer);
+        auto *texture = client_buffer ? client_buffer->texture
+                                      : wlr_texture_from_buffer(observer->output->renderer, buffer);
         format = DRM_FORMAT_ARGB8888;
         stride = sizeof(readback[0]);
         const wlr_texture_read_pixels_options options{.data = readback,
@@ -84,7 +89,9 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
                                                       .dst_y = 0,
                                                       .src_box = {}};
         const bool ok = texture && wlr_texture_read_pixels(texture, &options);
-        wlr_texture_destroy(texture);
+        if (!client_buffer) {
+            wlr_texture_destroy(texture);
+        }
         if (!ok) {
             observer->snapshot.invalid_frames++;
             return;
@@ -159,6 +166,18 @@ struct wlr_backend *part3_headless_backend_create(struct wl_display *display) {
 
 struct wlr_renderer *part3_pixman_renderer_create(void) {
     return wlr_pixman_renderer_create();
+}
+
+struct wlr_renderer *part3_render_node_renderer(const char *path) {
+    const int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        return nullptr;
+    }
+    auto *renderer = drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER
+                         ? wlr_gles2_renderer_create_with_drm_fd(fd)
+                         : nullptr;
+    close(fd);
+    return renderer;
 }
 
 struct part3_output *part3_output_create(struct wl_display *display, struct wlr_backend *backend,

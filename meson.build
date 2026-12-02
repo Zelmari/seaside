@@ -38,7 +38,19 @@ endif
 
 add_project_arguments('-DWLR_USE_UNSTABLE', language: ['c', 'cpp'])
 
-wlroots = dependency('wlroots-0.20', version: ['>=0.20.2', '<0.21.0'], include_type: 'system')
+# The private scene implementation separates transform and DMA-BUF feedback.
+# Both the installed compositor and its headless fixtures use this dependency.
+wlroots_tree = 'subprojects/wlroots-0.20.2'
+applied_patch = wlroots_tree / 'scanout-transform.patch'
+current_patch = fs.read('subprojects/packagefiles/wlroots/scanout-transform.patch')
+if fs.exists(wlroots_tree) and (not fs.is_file(applied_patch) or fs.read(applied_patch) != current_patch)
+  error('Stale private wlroots extraction: move subprojects/wlroots-0.20.2 aside, then rerun Meson. See Specification/CONTRIBUTING.md for the non-destructive refresh.')
+endif
+private_wlroots = subproject('wlroots', default_options: [
+  'examples=false', 'backends=drm,libinput,x11', 'renderers=gles2,vulkan',
+  'xwayland=enabled', 'session=enabled', 'color-management=enabled', 'libliftoff=enabled',
+])
+wlroots = private_wlroots.get_variable('wlroots').as_system('system')
 wayland_server = dependency('wayland-server')
 wayland_client = dependency('wayland-client')
 wayland_protocols = dependency('wayland-protocols')
@@ -242,7 +254,7 @@ work_foundation = static_library(
 
 blur_gpu_sources = []
 gles_dependencies = []
-if wlroots.get_variable(pkgconfig: 'have_gles2_renderer') == 'true'
+if wlroots.get_variable('have_gles2_renderer') == 'true'
   blur_gpu_sources = ['src/scene_blur_gles.cpp']
   gles_dependencies = [dependency('egl'), dependency('glesv2')]
 endif
@@ -647,6 +659,8 @@ seaside = executable(
               desktop_foundation, ipc_foundation, idle_foundation, trace_foundation,
               automation_foundation],
   link_depends: bridge_binary,
+  install_rpath: '$ORIGIN' / fs.relative_to(get_option('prefix') / get_option('libdir') / 'seaside',
+                                           get_option('prefix') / get_option('bindir')),
   install: true,
 )
 install_data('packaging/seaside-portals.conf', install_dir: get_option('datadir') / 'xdg-desktop-portal')
@@ -663,6 +677,15 @@ install_data('packaging/xwayland-bridge/LICENSE', 'packaging/xwayland-bridge/OFL
 install_data(bridge_patches,
   install_dir: get_option('datadir') / 'doc' / 'seaside' / 'xwayland-bridge')
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses' / 'seaside')
+wlroots_license_dir = get_option('datadir') / 'licenses/seaside/wlroots'
+configure_file(
+  input: private_wlroots.get_variable('seaside_notice_sources'),
+  output: 'THIRD-PARTY.txt',
+  command: [python, files('packaging/wlroots/notices.py'), '@INPUT@'],
+  capture: true, install_dir: wlroots_license_dir,
+)
+install_data('packaging/wlroots/HWDATA.txt', 'packaging/wlroots/LGPL-2.1.txt',
+  install_dir: wlroots_license_dir)
 install_data('Specification/SEASIDE_CONFIG_EXAMPLE.toml',
   rename: 'config.example.toml', install_dir: get_option('datadir') / 'doc' / 'seaside',
 )
@@ -758,14 +781,15 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
 
 part4_fixture = executable(
   'seaside-part4-fixture',
-  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'src/window_screenshot.cpp',
+  ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   capture_source_client, capture_copy_client, capture_copy_code, legacy_capture_client,
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
-  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
+  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update', '-Wl,--wrap=wlr_output_commit_state'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation], install: false,
 )
@@ -826,6 +850,10 @@ test('part8-fullscreen-aspect', part4_fixture, args: ['fullscreen-aspect'],
 test('part8-native-viewport', part4_fixture, args: ['native-viewport'],
   suite: ['integration', 'part8'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,7.2,12.2b'},
+)
+test('part8-scanout-transform', part4_fixture, args: ['scanout-transform'],
+  suite: ['integration', 'part8'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.2,7.2,12.2b'},
 )
 test('part12-fullscreen-confinement', part4_fixture, args: ['fullscreen-confinement'],
   suite: ['integration', 'part12'], timeout: 30,

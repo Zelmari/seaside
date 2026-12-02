@@ -130,6 +130,13 @@ python3 tests/hardware/part8_display.py 'fullscreen before sharing' --seconds 5
   presentation feedback, KMS state, fallback reasons, idle work, frame pacing
   and missed presentations with matched workloads. Use external equipment for
   physical input-to-photon timing if it is measured.
+- [ ] **Rotated hardware zero-copy:** use a v6 client that presents an
+  asymmetric DMA-BUF in the hinted orientation; correlate presentation
+  `zero_copy` with the actual KMS primary plane and displayed orientation.
+  `part8-scanout-transform` verifies protocol events, pixels and wlroots'
+  scene path with SHM. `seaside-part4-fixture scanout-transform-render-node
+  /dev/dri/renderD128` also exercises composition DMA-BUF feedback using GLES2
+  and headless outputs; neither test observes a KMS plane.
 - [ ] Run fullscreen Steam/Proton and native clients on a VRR-capable monitor.
   Verify fixed refresh with VRR off, per-output fullscreen VRR, and `always`
   where supported. Use a client that sets an async hint to verify supported

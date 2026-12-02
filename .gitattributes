@@ -1,1 +1,3 @@
 packaging/source-revision export-subst
+# Unified diff context lines preserve the upstream indentation and blank lines.
+subprojects/packagefiles/wlroots/*.patch whitespace=-blank-at-eol,-space-before-tab

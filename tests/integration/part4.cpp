@@ -1,6 +1,8 @@
 #include "automation.hpp"
 #include "desktop.hpp"
 #include "linux-drm-syncobj-v1-client-protocol.h"
+#include "ext-image-capture-source-v1-client-protocol.h"
+#include "ext-image-copy-capture-v1-client-protocol.h"
 #include "live_config.hpp"
 #include "output_capture.hpp"
 #include "part3_bridge.hpp"
@@ -13,6 +15,7 @@
 #include "viewporter-client-protocol.h"
 #include "window_screenshot.hpp"
 #include "wlr_compat.hpp"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "wlr_layer_shell_client_compat.hpp"
 #include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
@@ -36,6 +39,7 @@
 #include <memory>
 #include <png.h>
 #include <poll.h>
+#include <span>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -153,6 +157,15 @@ struct Client {
         if (layers) {
             zwlr_layer_shell_v1_destroy(layers);
         }
+        if (capture_sources) {
+            ext_output_image_capture_source_manager_v1_destroy(capture_sources);
+        }
+        if (capture_sessions) {
+            ext_image_copy_capture_manager_v1_destroy(capture_sessions);
+        }
+        if (screencopy) {
+            zwlr_screencopy_manager_v1_destroy(screencopy);
+        }
         if (data_devices) {
             wl_data_device_manager_destroy(data_devices);
         }
@@ -211,6 +224,8 @@ struct Client {
     bool owns_display = true;
     wl_registry *registry = nullptr;
     wl_compositor *compositor = nullptr;
+    unsigned compositor_version = 4;
+    std::vector<wl_output_transform> transform_hints;
     wl_subcompositor *subcompositor = nullptr;
     wp_viewporter *viewporter = nullptr;
     wp_linux_drm_syncobj_manager_v1 *sync_manager = nullptr;
@@ -221,6 +236,9 @@ struct Client {
     zxdg_toplevel_decoration_v1 *decoration = nullptr;
     std::uint32_t decoration_mode = 0;
     zwlr_layer_shell_v1 *layers = nullptr;
+    ext_output_image_capture_source_manager_v1 *capture_sources = nullptr;
+    ext_image_copy_capture_manager_v1 *capture_sessions = nullptr;
+    zwlr_screencopy_manager_v1 *screencopy = nullptr;
     wl_data_device_manager *data_devices = nullptr;
     bool clipboard_control_available = false;
     wl_seat *seat = nullptr;
@@ -248,6 +266,7 @@ struct Client {
     Configure pending;
     Configure configured;
     std::uint32_t serial = 0;
+    std::uint32_t acked_serial = 0;
     unsigned configures = 0;
     unsigned frames = 0;
     bool close_requested = false;
@@ -444,7 +463,8 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     auto &client = *static_cast<Client *>(data);
     if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
         client.compositor = static_cast<wl_compositor *>(
-            wl_registry_bind(registry, name, &wl_compositor_interface, 4));
+            wl_registry_bind(registry, name, &wl_compositor_interface,
+                             std::min(version, client.compositor_version)));
     } else if (std::strcmp(interface, wp_linux_drm_syncobj_manager_v1_interface.name) == 0) {
         client.sync_manager = static_cast<wp_linux_drm_syncobj_manager_v1 *>(
             wl_registry_bind(registry, name, &wp_linux_drm_syncobj_manager_v1_interface, 1));
@@ -469,6 +489,17 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     } else if (std::strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
         client.layers = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
             registry, name, &zwlr_layer_shell_v1_interface, std::min(version, 5u)));
+    } else if (std::strcmp(interface, ext_output_image_capture_source_manager_v1_interface.name) ==
+               0) {
+        client.capture_sources =
+            static_cast<ext_output_image_capture_source_manager_v1 *>(wl_registry_bind(
+                registry, name, &ext_output_image_capture_source_manager_v1_interface, 1));
+    } else if (std::strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
+        client.screencopy = static_cast<zwlr_screencopy_manager_v1 *>(
+            wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface, 1));
+    } else if (std::strcmp(interface, ext_image_copy_capture_manager_v1_interface.name) == 0) {
+        client.capture_sessions = static_cast<ext_image_copy_capture_manager_v1 *>(
+            wl_registry_bind(registry, name, &ext_image_copy_capture_manager_v1_interface, 1));
     } else if (std::strcmp(interface, wl_data_device_manager_interface.name) == 0 && version >= 3) {
         client.data_devices = static_cast<wl_data_device_manager *>(
             wl_registry_bind(registry, name, &wl_data_device_manager_interface, 3));
@@ -562,6 +593,20 @@ void frame_done(void *data, wl_callback *callback, std::uint32_t) {
 }
 const wl_callback_listener frame_listener{.done = frame_done};
 
+void watch_transforms(wl_surface *surface, std::vector<wl_output_transform> &events) {
+    static const wl_surface_listener hints{
+        .enter = [](void *, wl_surface *, wl_output *) {},
+        .leave = [](void *, wl_surface *, wl_output *) {},
+        .preferred_buffer_scale = [](void *, wl_surface *, int32_t) {},
+        .preferred_buffer_transform =
+            [](void *data, wl_surface *, uint32_t transform) {
+                static_cast<std::vector<wl_output_transform> *>(data)->push_back(
+                    static_cast<wl_output_transform>(transform));
+            },
+    };
+    wl_surface_add_listener(surface, &hints, &events);
+}
+
 class Connection {
   public:
     explicit Connection(wl_display *server) : server_(server) {}
@@ -647,6 +692,7 @@ class Connection {
 
     bool open(Client &client, int minimum_width = 0, bool negotiate_decoration = false) {
         client.surface = wl_compositor_create_surface(client.compositor);
+        watch_transforms(client.surface, client.transform_hints);
         client.xdg = xdg_wm_base_get_xdg_surface(client.shell, client.surface);
         xdg_surface_add_listener(client.xdg, &surface_listener, &client);
         client.toplevel = xdg_surface_get_toplevel(client.xdg);
@@ -702,6 +748,40 @@ class Connection {
         return attach(client, client.configured.width, client.configured.height, true, rgb);
     }
 
+    // Four distinct logical corners let the output observer catch a missing
+    // or reversed rotation. Buffer dimensions are physical; configures aren't.
+    bool paint_corners(Client &client, bool obey_hint) {
+        const auto transform = obey_hint && !client.transform_hints.empty()
+                                   ? client.transform_hints.back()
+                                   : WL_OUTPUT_TRANSFORM_NORMAL;
+        const int width = client.configured.width, height = client.configured.height;
+        const bool rotated =
+            transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270;
+        const int stride = rotated ? height : width;
+        std::vector<uint32_t> pixels(width * height);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                int bx = x, by = y;
+                if (transform == WL_OUTPUT_TRANSFORM_90) {
+                    bx = y;
+                    by = width - 1 - x;
+                } else if (transform == WL_OUTPUT_TRANSFORM_270) {
+                    bx = height - 1 - y;
+                    by = x;
+                }
+                pixels[by * stride + bx] = y < height / 2 ? (x < width / 2 ? red : green)
+                                                          : (x < width / 2 ? blue : 0xffffff);
+            }
+        }
+        wl_surface_set_buffer_transform(client.surface, transform);
+        const auto frames = client.frames;
+        wl_callback_add_listener(wl_surface_frame(client.surface), &frame_listener, &client);
+        const auto serial = client.serial == client.acked_serial ? 0 : client.serial;
+        return queue_buffer(client, client.surface, client.xdg, serial, stride,
+                            rotated ? width : height, 0, nullptr, 0, nullptr, pixels) &&
+               wait(client, [&] { return client.frames > frames; });
+    }
+
     bool attach_subsurface(Client &client, Subsurface &subsurface, int width, int height,
                            std::uint32_t rgb) {
         return attach(client, subsurface.surface, nullptr, 0, width, height, rgb);
@@ -755,7 +835,8 @@ class Connection {
 
     bool queue_buffer(Client &client, wl_surface *surface, xdg_surface *xdg, std::uint32_t serial,
                       int width, int height, std::uint32_t rgb, const WindowRect *patch = nullptr,
-                      std::uint32_t patch_color = 0, const WindowRect *surface_damage = nullptr) {
+                      std::uint32_t patch_color = 0, const WindowRect *surface_damage = nullptr,
+                      std::span<const std::uint32_t> pixels = {}) {
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
             return false;
         }
@@ -769,14 +850,18 @@ class Connection {
             close(fd);
             return false;
         }
-        if (rgb || patch) {
+        if (rgb || patch || !pixels.empty()) {
             void *data =
                 mmap(nullptr, static_cast<std::size_t>(length), PROT_WRITE, MAP_SHARED, fd, 0);
             if (data == MAP_FAILED) {
                 close(fd);
                 return false;
             }
-            std::fill_n(static_cast<std::uint32_t *>(data), width * height, rgb);
+            if (pixels.empty()) {
+                std::fill_n(static_cast<std::uint32_t *>(data), width * height, rgb);
+            } else {
+                std::copy(pixels.begin(), pixels.end(), static_cast<std::uint32_t *>(data));
+            }
             if (patch) {
                 for (int y = patch->y; y < patch->y + patch->height; ++y) {
                     auto *row = static_cast<std::uint32_t *>(data) + y * width;
@@ -792,6 +877,9 @@ class Connection {
         close(fd);
         if (serial) {
             xdg_surface_ack_configure(xdg, serial);
+            if (surface == client.surface) {
+                client.acked_serial = serial;
+            }
         }
         wl_surface_attach(surface, buffer, 0, 0);
         const auto damage = patch ? *patch : WindowRect{0, 0, width, height};
@@ -844,9 +932,10 @@ struct Fixture {
     }
 };
 
-bool start_fixture_server(seaside::Server &server, bool gpu) {
+bool start_fixture_server(seaside::Server &server, bool gpu, const char *render_node) {
     auto *backend = part3_headless_backend_create(server.display());
     auto *renderer =
+        render_node ? part3_render_node_renderer(render_node) :
         gpu && backend ? wlr_renderer_autocreate(backend) : part3_pixman_renderer_create();
     if (!backend || !renderer) {
         if (backend) {
@@ -864,20 +953,24 @@ enum class SceneSetup { server_first, tty_order, watch_after_map };
 
 template <typename Scenario>
 bool run_fixture(const seaside::Config &config, Scenario scenario, bool gpu = false,
-                 SceneSetup setup = SceneSetup::server_first) {
+                 SceneSetup setup = SceneSetup::server_first, const char *render_node = nullptr) {
     auto server = seaside::Server::create();
     REQUIRE(server);
     auto *display = (*server)->display();
     if (setup == SceneSetup::server_first) {
-        REQUIRE(start_fixture_server(**server, gpu));
+        REQUIRE(start_fixture_server(**server, gpu, render_node));
     }
     auto scene = seaside::Scene::create(display, (*server)->compositor());
     REQUIRE(scene);
     if (setup != SceneSetup::server_first) {
-        REQUIRE(start_fixture_server(**server, gpu));
+        REQUIRE(start_fixture_server(**server, gpu, render_node));
         if (setup == SceneSetup::tty_order) {
             (*scene)->watch_surfaces((*server)->compositor());
         }
+    }
+    if (render_node) {
+        REQUIRE((*server)->dmabuf());
+        (*scene)->set_linux_dmabuf((*server)->dmabuf());
     }
     seaside::Desktop desktop(**scene, config);
     return scenario({display, **scene, desktop, (*server)->backend(), (*server)->allocator(),
@@ -3708,6 +3801,314 @@ bool run_window_stacking(const Fixture &fixture) {
     return true;
 }
 
+bool map_overlay_on_scanout_retry(const Fixture &fixture, Connection &connection, Client &game,
+                                  Layer &overlay, wlr_output *portrait) {
+    zwlr_layer_surface_v1_add_listener(overlay.role, &layer_listener, &overlay);
+    wl_surface_commit(overlay.surface);
+    REQUIRE(connection.wait(game, [&] { return overlay.serial != 0; }));
+    // The mapping commit queues layer arrangement at idle. Interleave a
+    // rejected scanout before that arrangement; its retry runs just after it.
+    struct MapFault {
+        uint32_t game_id;
+        wlr_output *output;
+        bool fired = false, rejected = false, normal_sent = false;
+        bool retried = false, normal_at_retry = false;
+    } fault{wl_proxy_get_id(reinterpret_cast<wl_proxy *>(game.surface)), portrait};
+    auto reject_before_map = [](void *data, wl_protocol_logger_type direction,
+                                const wl_protocol_logger_message *message) {
+        auto &fault = *static_cast<MapFault *>(data);
+        if (!fault.fired && direction == WL_PROTOCOL_LOGGER_REQUEST &&
+            std::strcmp(message->message->name, "sync") == 0) {
+            fault.fired = true;
+            part8_reject_frame_now(fault.output);
+        }
+        if (fault.rejected && direction == WL_PROTOCOL_LOGGER_EVENT &&
+            wl_resource_get_id(message->resource) == fault.game_id &&
+            std::strcmp(message->message->name, "preferred_buffer_transform") == 0) {
+            fault.normal_sent = message->arguments[0].u == WL_OUTPUT_TRANSFORM_NORMAL;
+        }
+    };
+    const std::unique_ptr<wl_protocol_logger, decltype(&wl_protocol_logger_destroy)> logger(
+        wl_display_add_protocol_logger(fixture.display, reject_before_map, &fault),
+        wl_protocol_logger_destroy);
+    fixture.scene.set_frame_observer(
+        [](void *data, wlr_output *output, const seaside_scene_frame_observation *frame) {
+            auto &fault = *static_cast<MapFault *>(data);
+            if (output != fault.output || !fault.fired || fault.retried ||
+                std::string_view(frame->event) != "commit" || !frame->presentation_mode) {
+                return;
+            }
+            if (!frame->succeeded) {
+                fault.rejected = std::string_view(frame->presentation_mode) == "scanout";
+            } else if (fault.rejected) {
+                fault.retried = true;
+                fault.normal_at_retry =
+                    fault.normal_sent && std::string_view(frame->presentation_mode) == "composed";
+            }
+        },
+        &fault);
+    const bool retried = logger && connection.attach_layer(game, overlay, 0xffffff) &&
+                         connection.wait(game, [&] { return fault.retried; });
+    fixture.scene.set_frame_observer(nullptr, nullptr);
+    REQUIRE(retried && fault.normal_at_retry);
+    return true;
+}
+
+bool check_serial_screencopy(seaside::Scene &scene, Connection &connection, Client &game,
+                             part3_output *output) {
+    REQUIRE(game.screencopy && pump_frames(connection, game));
+    const seaside::StorageFd fd(memfd_create("screencopy-pixel", MFD_CLOEXEC));
+    REQUIRE(fd.get() >= 0 && ftruncate(fd.get(), 4) == 0);
+    auto *pool = wl_shm_create_pool(game.shm, fd.get(), 4);
+    const std::unique_ptr<wl_buffer, decltype(&wl_buffer_destroy)> pixel(
+        wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_XRGB8888), wl_buffer_destroy);
+    wl_shm_pool_destroy(pool);
+    struct Copy {
+        wl_buffer *pixel;
+        bool ready = false, failed = false;
+    };
+    static const zwlr_screencopy_frame_v1_listener listener{
+        .buffer =
+            [](void *data, auto *frame, uint32_t format, uint32_t width, uint32_t height,
+               uint32_t stride) {
+                auto &copy = *static_cast<Copy *>(data);
+                if (format == WL_SHM_FORMAT_XRGB8888 && width == 1 && height == 1 && stride == 4) {
+                    zwlr_screencopy_frame_v1_copy(frame, copy.pixel);
+                } else {
+                    copy.failed = true;
+                }
+            },
+        .flags = [](void *, auto *, uint32_t) {},
+        .ready = [](void *data, auto *, uint32_t, uint32_t,
+                    uint32_t) { static_cast<Copy *>(data)->ready = true; },
+        .failed = [](void *data, auto *) { static_cast<Copy *>(data)->failed = true; },
+        .damage = nullptr,
+        .linux_dmabuf = nullptr,
+        .buffer_done = nullptr,
+    };
+    const auto hints = game.transform_hints.size();
+    auto commits = part3_output_get_pixel(output).frames;
+    for (int i = 0; i < 8; ++i) {
+        Copy copy{pixel.get()};
+        const std::unique_ptr<zwlr_screencopy_frame_v1, decltype(&zwlr_screencopy_frame_v1_destroy)>
+            frame(zwlr_screencopy_manager_v1_capture_output_region(game.screencopy, 0,
+                                                                   game.outputs[0], 0, 0, 1, 1),
+                  zwlr_screencopy_frame_v1_destroy);
+        zwlr_screencopy_frame_v1_add_listener(frame.get(), &listener, &copy);
+        REQUIRE(connection.wait(game, [&] { return copy.ready || copy.failed; }) && copy.ready);
+        // Let several vblanks pass after ready before the next serial request.
+        REQUIRE(pump_frames(connection, game));
+        ++commits;
+        REQUIRE(part3_output_get_pixel(output).frames == commits);
+        if (i == 1) {
+            // A genuine redraw between copies must still compose.
+            scene.schedule_frame(part3_output_handle(output));
+            REQUIRE(pump_frames(connection, game));
+            ++commits;
+            REQUIRE(part3_output_get_pixel(output).frames == commits);
+            REQUIRE(std::string_view(
+                        scene.render_status(part3_output_handle(output)).presentation_mode) ==
+                    "composed");
+        }
+        REQUIRE(game.transform_hints.size() == hints + 1 &&
+                game.transform_hints.back() == WL_OUTPUT_TRANSFORM_NORMAL);
+    }
+    // The manager stays bound. Silence after the final ready is the only
+    // stop signal; the static game submits no more damage.
+    REQUIRE(connection.wait(game,
+                            [&] { return game.transform_hints.back() == WL_OUTPUT_TRANSFORM_90; }));
+    REQUIRE(pump_frames(connection, game));
+    REQUIRE(game.transform_hints.size() == hints + 2 &&
+            part3_output_get_pixel(output).frames == commits + 1);
+    return true;
+}
+
+bool run_scanout_transform(const Fixture &fixture, unsigned version) {
+    auto left = fixture.output(), right = fixture.output();
+    REQUIRE(left && right);
+    auto *portrait = part3_output_handle(left.get());
+    auto *landscape = part3_output_handle(right.get());
+    auto &desktop = fixture.desktop;
+    const WindowRect rotated_bounds{0, 0, 90, 160};
+    REQUIRE(part3_output_set_transform(left.get(), WL_OUTPUT_TRANSFORM_90));
+    REQUIRE(desktop.add_output(portrait, "portrait", rotated_bounds));
+    REQUIRE(desktop.add_output(landscape, "landscape", {90, 0, 160, 90}));
+    part3_output_allow_scanout(left.get());
+    part3_output_allow_scanout(right.get());
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && capture->add_output(portrait, 0, 0));
+    Connection connection(fixture.display);
+    Client game;
+    game.compositor_version = version;
+    REQUIRE(connection.connect(game) && connection.open(game));
+    REQUIRE(wl_surface_get_version(game.surface) == version);
+    REQUIRE(connection.attach(game, ordinary_width, ordinary_height));
+    xdg_toplevel_set_maximized(game.toplevel);
+    REQUIRE(connection.wait(game, [&] { return game.configured.maximized; }));
+    const auto presented = [&](wlr_output *output, std::string_view path) {
+        return connection.wait(
+            game, [&] { return fixture.scene.render_status(output).presentation_mode == path; });
+    };
+    const auto hint = [&](wl_output_transform transform) {
+        return connection.wait(game, [&] {
+            return !game.transform_hints.empty() && game.transform_hints.back() == transform;
+        });
+    };
+    if (version >= WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION) {
+        REQUIRE(connection.paint_corners(game, false) && hint(WL_OUTPUT_TRANSFORM_90));
+        REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+    }
+    const auto maximized_hints = game.transform_hints;
+    xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+    REQUIRE(connection.wait(game, [&] {
+        return game.configured.fullscreen && game.configured.width == 90 &&
+               game.configured.height == 160;
+    }));
+    // The first creation of the fullscreen backdrop must not generate even
+    // a transient NORMAL on the wire while the maximized buffer is visible.
+    REQUIRE(game.transform_hints == maximized_hints);
+    REQUIRE(connection.paint_corners(game, false));
+    REQUIRE(game.transform_hints == maximized_hints);
+    REQUIRE(presented(portrait, "composed"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 86, blue));
+    if (version < WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_SINCE_VERSION) {
+        REQUIRE(game.transform_hints.empty());
+        return true;
+    }
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_90));
+    // Stay composed across the wlroots feedback debounce while ignoring the
+    // hint, then honor exactly the event the client received.
+    const auto initial_hints = game.transform_hints.size();
+    for (int i = 0; i < 35; ++i) {
+        REQUIRE(connection.paint_corners(game, false));
+    }
+    REQUIRE(game.transform_hints.size() == initial_hints && presented(portrait, "composed"));
+    // Exit to an equally large maximized placement on both sides of the
+    // format-feedback debounce. A client must never see an intervening NORMAL.
+    for (int frames : {1, 35}) {
+        for (int i = 0; i < frames; ++i) {
+            REQUIRE(connection.paint_corners(game, true));
+        }
+        xdg_toplevel_unset_fullscreen(game.toplevel);
+        REQUIRE(connection.wait(game, [&] {
+            return !game.configured.fullscreen && game.configured.maximized &&
+                   game.configured.width == rotated_bounds.width &&
+                   game.configured.height == rotated_bounds.height;
+        }));
+        REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+        REQUIRE(game.transform_hints.size() == initial_hints);
+        xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+        REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
+    }
+    REQUIRE(game.transform_hints.size() == initial_hints && presented(portrait, "scanout"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 86, blue));
+    part8_reject_next_frame(portrait);
+    REQUIRE(connection.wait(game, [&] {
+        const auto status = fixture.scene.render_status(portrait);
+        return status.fallback_reason &&
+               std::string_view(status.fallback_reason) == "scanout commit rejected";
+    }));
+    REQUIRE(game.transform_hints.size() == initial_hints);
+    REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+
+    // Ending the last of two real capture sessions must renegotiate even
+    // when the game stops drawing. Count actual output buffer commits.
+    REQUIRE(game.capture_sources && game.capture_sessions);
+    auto *source = ext_output_image_capture_source_manager_v1_create_source(game.capture_sources,
+                                                                            game.outputs[0]);
+    auto *first =
+        ext_image_copy_capture_manager_v1_create_session(game.capture_sessions, source, 0);
+    auto *last = ext_image_copy_capture_manager_v1_create_session(game.capture_sessions, source, 0);
+    ext_image_capture_source_v1_destroy(source);
+    REQUIRE(connection.paint_corners(game, true) && hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    REQUIRE(presented(portrait, "composed") && pump_frames(connection, game));
+    const auto idle_frames = part3_output_get_pixel(left.get()).frames;
+    ext_image_copy_capture_session_v1_destroy(first);
+    REQUIRE(connection.roundtrip(game) && pump_frames(connection, game));
+    REQUIRE(part3_output_get_pixel(left.get()).frames == idle_frames);
+    ext_image_copy_capture_session_v1_destroy(last);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_90) && presented(portrait, "scanout"));
+    REQUIRE(pump_frames(connection, game));
+    REQUIRE(part3_output_get_pixel(left.get()).frames == idle_frames + 1);
+    REQUIRE(check_serial_screencopy(fixture.scene, connection, game, left.get()) &&
+            presented(portrait, "scanout"));
+
+    // Same output, same logical size, different buffer orientation.
+    REQUIRE(part3_output_set_transform(left.get(), WL_OUTPUT_TRANSFORM_270));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    const auto rotated_hints = game.transform_hints.size();
+    for (int i = 0; i < 35; ++i) {
+        REQUIRE(connection.paint_corners(game, false));
+    }
+    REQUIRE(game.transform_hints.size() == rotated_hints && presented(portrait, "composed"));
+    REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, blue));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 86, green));
+    Layer overlay;
+    overlay.create(game, game.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+                   ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 12, 12, 0);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        overlay.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    REQUIRE(map_overlay_on_scanout_retry(fixture, connection, game, overlay, portrait));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL) && presented(portrait, "composed"));
+    REQUIRE(connection.paint_corners(game, true));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 3, 0xffffff));
+    overlay.destroy();
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    REQUIRE(connection.paint_corners(game, true) && presented(portrait, "scanout"));
+    REQUIRE(wait_pixel(connection, game, left.get(), 157, 3, red));
+
+    // Give an opaque subsurface the entire output. The hint belongs to
+    // the scene buffer that can scan out, even when the XDG root is hidden.
+    {
+        std::vector<wl_output_transform> child_hints;
+        Subsurface child;
+        child.surface = wl_compositor_create_surface(game.compositor);
+        watch_transforms(child.surface, child_hints);
+        child.role =
+            wl_subcompositor_get_subsurface(game.subcompositor, child.surface, game.surface);
+        wl_subsurface_set_desync(child.role);
+        REQUIRE(connection.attach_subsurface(game, child, 90, 160, green));
+        wl_surface_commit(game.surface);
+        REQUIRE(connection.wait(game, [&] {
+            return !child_hints.empty() && child_hints.back() == WL_OUTPUT_TRANSFORM_270;
+        }));
+        REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+        wl_surface_set_buffer_transform(child.surface, child_hints.back());
+        REQUIRE(connection.attach_subsurface(game, child, 160, 90, green));
+        REQUIRE(presented(portrait, "scanout"));
+        REQUIRE(wait_pixel(connection, game, left.get(), 2, 3, green));
+    }
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+
+    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 6)));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    REQUIRE(connection.wait(game, [&] {
+        return game.configured.fullscreen && game.configured.width == 160 &&
+               game.configured.height == 90;
+    }));
+    REQUIRE(connection.paint_corners(game, true) && presented(landscape, "scanout"));
+    REQUIRE(wait_pixel(connection, game, right.get(), 2, 3, red));
+    REQUIRE(wait_pixel(connection, game, right.get(), 157, 86, 0xffffff));
+    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 1)));
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    fixture.scene.set_render_policy(false, false, false, 4500);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    fixture.scene.set_render_policy(true, false, false, 4500);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    xdg_toplevel_unset_fullscreen(game.toplevel);
+    xdg_toplevel_unset_maximized(game.toplevel);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
+    desktop.remove_output(portrait);
+    REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
 std::optional<seaside::Resolution> read_solid_png(const std::filesystem::path &file,
                                                   std::uint32_t rgb) {
     png_image image{};
@@ -4777,6 +5178,19 @@ int main(int argc, char **argv) {
                    : EXIT_FAILURE;
     }
     const std::string_view scenario = argv[1];
+    if ((argc == 3 && scenario == "scanout-transform-render-node") ||
+        (argc == 2 && scenario == "scanout-transform")) {
+        config.window.tiling = false;
+        config.window.gaps_outer = config.window.border_width = 0;
+        return run_fixture(
+                   config, [](const Fixture &f) { return run_scanout_transform(f, 6); },
+                   false, SceneSetup::tty_order, argc == 3 ? argv[2] : nullptr) &&
+                       (argc == 3 ||
+                        run_fixture(config,
+                                    [](const Fixture &f) { return run_scanout_transform(f, 4); }))
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
     if (argc == 2 && scenario == "background-acceptance") {
         config.window.tiling = false;
         return run_fixture(config, run_background_acceptance) ? EXIT_SUCCESS : EXIT_FAILURE;

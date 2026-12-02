@@ -1227,6 +1227,7 @@ static struct zwlr_screencopy_frame_v1 *legacy_region(CaptureFixture *fixture,
 
 static bool check_legacy_capture(CaptureFixture *fixture) noexcept {
     struct capture_client buffer{};
+    struct capture_client overlapping{};
     struct zwlr_screencopy_frame_v1 *frame = nullptr;
     const ScopeExit cleanup{[&] noexcept {
         fixture->empty_output_damage = false;
@@ -1234,6 +1235,7 @@ static bool check_legacy_capture(CaptureFixture *fixture) noexcept {
             zwlr_screencopy_frame_v1_destroy(frame);
         }
         release_buffer(&buffer);
+        finish_session(&overlapping);
     }};
 
     CHECK(fixture->legacy_manager && wlr_output_cursor_move(fixture->cursor, 25, 30));
@@ -1259,11 +1261,17 @@ static bool check_legacy_capture(CaptureFixture *fixture) noexcept {
     CHECK(pump_until(fixture, &buffer.ready) && !buffer.failed && buffer.full_damage &&
           (buffer.pixels[9] & 0xffffff) == BACKGROUND_RGB &&
           (buffer.pixels[37] & 0xffffff) == CURSOR_RGB);
-    CHECK(fixture->output->attach_render_locks == 0 &&
+    CHECK(fixture->output->attach_render_locks == 1 &&
           fixture->output->hardware_cursor == fixture->cursor &&
           fixture->output->software_cursor_locks == 0);
     zwlr_screencopy_frame_v1_destroy(frame);
 
+    // An ext session started between copies must retain its lock even
+    // after the legacy recorder has gone idle.
+    CHECK(start_session(fixture, &overlapping, 0) && pump_until(fixture, &overlapping.constrained));
+    CHECK(pump_for(fixture, 350) && fixture->output->attach_render_locks == 1);
+    finish_session(&overlapping);
+    CHECK(sync_client(fixture) && fixture->output->attach_render_locks == 0);
     frame = legacy_region(fixture, &buffer);
     CHECK(frame && pump_until(fixture, &buffer.constrained));
     zwlr_screencopy_frame_v1_copy_with_damage(frame, buffer.buffer);

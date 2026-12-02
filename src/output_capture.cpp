@@ -43,7 +43,7 @@ static_assert(std::is_standard_layout_v<DisplayListener>);
 struct OutputCaptureState final : LegacyCaptureObserver {
     ~OutputCaptureState();
     bool supports_legacy_capture(wlr_output *output) const noexcept override;
-    void legacy_capture_active(wlr_output *output, bool start) noexcept override;
+    void legacy_copy_event(wlr_output *output, LegacyCopyEvent event) noexcept override;
 
     struct wl_display *display;
     struct wl_global *output_global;
@@ -75,6 +75,7 @@ struct capture_output {
     uint64_t content_revision;
     size_t active_sessions;
     size_t legacy_frames;
+    struct wl_event_source *legacy_idle_timer;
     bool creating_with_cursor;
     bool constraints_ready;
 };
@@ -126,13 +127,45 @@ static bool active(const struct capture_output *capture) noexcept {
     return capture->active_sessions || capture->legacy_frames;
 }
 
-static void update_render_lock(struct capture_output *capture, bool was_active) noexcept {
-    if (active(capture) != was_active) {
-        wlr_output_lock_attach_render(capture->output, !was_active);
-        if (was_active) {
-            release_pending(capture);
-            release_composite(capture);
+static bool needs_render_lock(const capture_output *capture) noexcept {
+    return active(capture) || capture->legacy_idle_timer;
+}
+
+static void update_render_lock(struct capture_output *capture, bool was_locked) noexcept {
+    if (!active(capture)) {
+        release_pending(capture);
+        release_composite(capture);
+    }
+    const bool locked = needs_render_lock(capture);
+    if (locked != was_locked) {
+        wlr_output_lock_attach_render(capture->output, locked);
+        if (!locked && capture->output->enabled) {
+            wlr_output_schedule_frame(capture->output);
         }
+    }
+}
+
+static int retire_legacy_stream(void *data) noexcept {
+    auto *capture = static_cast<capture_output *>(data);
+    wl_event_source_remove(capture->legacy_idle_timer);
+    capture->legacy_idle_timer = nullptr;
+    update_render_lock(capture, true);
+    return 0;
+}
+
+static void defer_legacy_retirement(capture_output *capture) noexcept {
+    // Screencopy has no stream-stop request. Keep the render lock briefly
+    // after ready for the recorder's next copy, without scheduling another
+    // frame or holding any captured pixels during the gap.
+    constexpr int recorder_idle_ms = 250;
+    if (!capture->legacy_idle_timer) {
+        capture->legacy_idle_timer =
+            wl_event_loop_add_timer(capture->output->event_loop, retire_legacy_stream, capture);
+    }
+    if (capture->legacy_idle_timer &&
+        wl_event_source_timer_update(capture->legacy_idle_timer, recorder_idle_ms) < 0) {
+        wl_event_source_remove(capture->legacy_idle_timer);
+        capture->legacy_idle_timer = nullptr;
     }
 }
 
@@ -142,9 +175,9 @@ static void start_capture(struct wlr_ext_image_capture_source_v1 *source,
     /* wlroots emits new_session synchronously after start, so its listener
      * can record the cursor option on the new session rather than the output. */
     capture->creating_with_cursor = with_cursor;
-    bool was_active = active(capture);
+    const bool was_locked = needs_render_lock(capture);
     capture->active_sessions++;
-    update_render_lock(capture, was_active);
+    update_render_lock(capture, was_locked);
 }
 
 static void stop_capture(struct wlr_ext_image_capture_source_v1 *source) noexcept {
@@ -287,6 +320,9 @@ static void on_output_commit(struct wl_listener *listener, void *data) noexcept 
         (flags & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_SCALE |
                   WLR_OUTPUT_STATE_TRANSFORM))) {
         legacy_capture_output_lost(capture->owner->legacy.get(), capture->output);
+        if (capture->legacy_idle_timer) {
+            retire_legacy_stream(capture);
+        }
     }
     if (!capture->output->enabled) {
         release_pending(capture);
@@ -376,19 +412,22 @@ bool OutputCaptureState::supports_legacy_capture(wlr_output *output) const noexc
     return target && output->enabled && target->constraints_ready;
 }
 
-void OutputCaptureState::legacy_capture_active(wlr_output *output, bool start) noexcept {
+void OutputCaptureState::legacy_copy_event(wlr_output *output, LegacyCopyEvent event) noexcept {
     auto *target = find_output(this, output);
     if (!target) {
         return;
     }
-    const bool was_active = active(target);
-    if (start) {
+    const bool was_locked = needs_render_lock(target);
+    if (event == LegacyCopyEvent::requested) {
         target->legacy_frames++;
         wlr_output_schedule_frame(output);
     } else {
         target->legacy_frames--;
+        if (event == LegacyCopyEvent::ready) {
+            defer_legacy_retirement(target);
+        }
     }
-    update_render_lock(target, was_active);
+    update_render_lock(target, was_locked);
 }
 
 void OutputCapture::cursor_changed() noexcept {
@@ -415,6 +454,9 @@ static void detach_output(struct capture_output *capture) noexcept {
      * the output and its render lock are still valid. */
     wlr_ext_image_capture_source_v1_finish(&capture->source);
     legacy_capture_output_lost(capture->owner->legacy.get(), capture->output);
+    if (capture->legacy_idle_timer) {
+        retire_legacy_stream(capture);
+    }
     release_pending(capture);
     release_composite(capture);
     wl_list_remove(&capture->output_destroy.link);

@@ -11,12 +11,13 @@ struct wlr_output;
 
 namespace seaside {
 struct LegacyCaptureState;
+enum class LegacyCopyEvent { requested, ready, cancelled };
 
 // Output rendering and cursor composition belong to the observer.
 class LegacyCaptureObserver {
   public:
     virtual bool supports_legacy_capture(wlr_output *output) const noexcept = 0;
-    virtual void legacy_capture_active(wlr_output *output, bool active) noexcept = 0;
+    virtual void legacy_copy_event(wlr_output *output, LegacyCopyEvent event) noexcept = 0;
 
   protected:
     ~LegacyCaptureObserver() = default;
