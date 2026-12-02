@@ -91,6 +91,7 @@ class Desktop final {
     std::uint64_t window_event(const seaside_scene_window_event &event);
     void project(WindowId resize = 0, WindowId root = 0, WindowId previous_focus = 0);
     void project_focus(std::optional<WindowId> previous);
+    void place_hidden_workspace(WorkspaceId workspace);
     void place_window(const WindowState &state, bool activated,
                       const WindowState *resized = nullptr, const WindowState *dragged = nullptr);
     void update_keyboard_focus(wlr_surface *layer_focus, WindowId focused) noexcept;

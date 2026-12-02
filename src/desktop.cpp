@@ -340,6 +340,17 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
     }
 }
 
+void Desktop::place_hidden_workspace(WorkspaceId workspace) {
+    // Refresh mapped neighbors after a reflow without publishing a foreground opening
+    // or changing activation for a pinned family displayed on another workspace.
+    for (const auto id : windows_.state().workspace(workspace)->windows) {
+        const auto *state = windows_.state().window(id);
+        if (state->mapped && windows_.background_window(id)) {
+            place_window(*state, false);
+        }
+    }
+}
+
 void Desktop::place_window(const WindowState &state, bool activated, const WindowState *resized,
                            const WindowState *dragged) {
     const WindowId id = state.id;
@@ -578,7 +589,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         const bool mapped =
             windows_.map_window(event.id, from_scene(event.geometry), event.ordinary_commit);
         if (hidden) {
-            place_window(*entry, false);
+            place_hidden_workspace(entry->home_workspace);
             publish_background();
             return mapped ? event.id : 0;
         }
@@ -609,6 +620,9 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             windows_.unmap_window(event.id);
         }
         if (quiet) {
+            if (hidden) {
+                place_hidden_workspace(workspace);
+            }
             publish_background();
             return 0;
         }
@@ -633,6 +647,9 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         if (quiet) {
             if (event.ordinary_commit) {
                 windows_.commit_geometry(event.id, from_scene(event.geometry));
+            }
+            if (hidden && limits_changed) {
+                place_hidden_workspace(entry->home_workspace);
             }
             return 0;
         }
@@ -666,15 +683,20 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         windows_.commit_geometry(event.id, from_scene(event.geometry));
         break;
     }
-    case SEASIDE_WINDOW_PARENT_CHANGED:
-        if (quiet && parent && !windows_.background_window(*parent)) {
+    case SEASIDE_WINDOW_PARENT_CHANGED: {
+        if (!entry || (quiet && parent && !windows_.background_window(*parent))) {
             return 0;
         }
         if (drag_ && drag_->window == event.id) {
             discard_drag();
         }
+        const auto previous = entry->home_workspace;
         windows_.set_parent(event.id, parent, quiet);
+        if (hidden && entry->home_workspace != previous) {
+            place_hidden_workspace(previous);
+        }
         break;
+    }
     case SEASIDE_WINDOW_MAXIMIZE_REQUESTED:
         if (drag_ && drag_->window == event.id) {
             discard_drag();
@@ -701,10 +723,11 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         break;
     }
     if (quiet) {
-        // Send this client's configure without disturbing the displayed workspace,
-        // seat, or opening transaction. A later focus projection may skip it entirely.
         if (hidden) {
-            place_window(*entry, false);
+            place_hidden_workspace(entry->home_workspace);
+            if (!entry->mapped) {
+                place_window(*entry, false);
+            }
         }
         publish_background();
     } else {
@@ -963,14 +986,19 @@ Desktop::move_background_window(WindowId id, WorkspaceId workspace) noexcept try
     if (!window) {
         return std::unexpected(DesktopActionError::not_found);
     }
-    const bool changed = window->home_workspace != workspace;
+    const auto previous = window->home_workspace;
     if (!windows_.move_background_window(id, workspace)) {
         return std::unexpected(DesktopActionError::invalid_state);
     }
-    if (changed && projected_) {
+    if (previous == workspace) {
+        return false;
+    }
+    place_hidden_workspace(previous);
+    place_hidden_workspace(workspace);
+    if (projected_) {
         projected_();
     }
-    return changed;
+    return true;
 } catch (...) {
     failed_ = true;
     return std::unexpected(DesktopActionError::invalid_state);

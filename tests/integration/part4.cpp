@@ -1265,6 +1265,57 @@ bool wait_pixel(Connection &connection, Client &client, part3_output *output, un
     return ready;
 }
 
+bool run_hidden_tile_configures(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    OpeningDeadline deadline(desktop);
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    Connection connection(fixture.display);
+    Client foreground, opening, first, second;
+    WindowId shown{};
+    REQUIRE(map_tiled(fixture, connection, foreground, shown, 160, 90, 0, red));
+    REQUIRE(connection.connect(opening) && connection.open(opening));
+    REQUIRE(connection.attach_configured(opening, green));
+    REQUIRE(wait_tiled(connection, foreground, 80, 90));
+    const auto next_focus = desktop.windows().focused_window();
+    REQUIRE(next_focus && next_focus != shown && desktop.keyboard_window() == shown);
+
+    // Leave the foreground tile's configure uncommitted throughout the hidden reflows.
+    REQUIRE(connection.connect_background(first, 2, [](auto) {}) && connection.open(first));
+    REQUIRE(wait_tiled(connection, first, 160, 90) && connection.attach_configured(first));
+    REQUIRE(connection.connect_sibling(second, first) && connection.open(second));
+    REQUIRE(wait_tiled(connection, second, 80, 90) && first.configured.width == 160);
+    REQUIRE(connection.attach_configured(second));
+    REQUIRE(wait_tiled(connection, first, 80, 90) && connection.attach_configured(first));
+    REQUIRE(!first.configured.activated && !second.configured.activated &&
+            desktop.keyboard_window() == shown);
+
+    const auto id = *desktop.windows().state().workspace(2)->windows.rbegin();
+    REQUIRE(desktop.move_background_window(id, 3).value_or(false));
+    REQUIRE(wait_tiled(connection, first, 160, 90) && wait_tiled(connection, second, 160, 90));
+    xdg_toplevel_set_parent(second.toplevel, first.toplevel);
+    REQUIRE(connection.wait(second, [&] { return !second.configured.tiled_edges; }));
+    REQUIRE(desktop.windows().state().window(id)->home_workspace == 2);
+    xdg_toplevel_set_parent(second.toplevel, nullptr);
+    REQUIRE(wait_tiled(connection, first, 80, 90) && wait_tiled(connection, second, 80, 90));
+    xdg_toplevel_set_min_size(second.toplevel, 100, 0);
+    REQUIRE(connection.attach_configured(second));
+    REQUIRE(wait_tiled(connection, first, 60, 90) && wait_tiled(connection, second, 100, 90));
+
+    wl_surface_attach(second.surface, nullptr, 0, 0);
+    wl_surface_commit(second.surface);
+    REQUIRE(wait_tiled(connection, first, 160, 90));
+    REQUIRE(!first.configured.activated && desktop.keyboard_window() == shown &&
+            desktop.windows().focused_window() == next_focus);
+    seaside_scene_target pending{};
+    REQUIRE(fixture.scene.window_at(110, 55, pending) && pending.id == shown);
+    REQUIRE(wait_pixel(connection, foreground, output.get(), 110, 55, red));
+    REQUIRE(connection.attach_configured(foreground, red));
+    REQUIRE(wait_pixel(connection, opening, output.get(), 110, 55, green));
+    REQUIRE(desktop.keyboard_window() == next_focus && !desktop.failed());
+    return true;
+}
+
 bool run_edge_drag(const Fixture &fixture) {
     auto left = fixture.output();
     auto right = fixture.output();
@@ -4408,8 +4459,15 @@ int main(int argc, char **argv) {
                    : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "workspace-launch") {
+        auto tiled = config;
+        tiled.window.gaps_outer = 0;
+        tiled.window.gaps_inner = 0;
+        tiled.window.border_width = 0;
         config.window.tiling = false;
-        return run_fixture(config, run_workspace_launch) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_fixture(config, run_workspace_launch) &&
+                       run_fixture(tiled, run_hidden_tile_configures)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "titlebars") {
         return run_fixture(config, run_titlebars) ? EXIT_SUCCESS : EXIT_FAILURE;
