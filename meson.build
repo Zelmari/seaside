@@ -789,8 +789,9 @@ part4_fixture = executable(
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
-  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update',
-              '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state'],
+  link_args: ['-Wl,--wrap=wl_event_source_timer_update',
+              '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
+              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation], install: false,
 )

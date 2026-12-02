@@ -1181,6 +1181,29 @@ bool WindowManager::click(WindowId id) {
     return true;
 }
 
+bool WindowManager::ordinary_focus_pair(WindowId previous) const {
+    const auto workspace = focused_workspace();
+    const auto ordinary = [&](WindowId id) {
+        const auto *state = state_.window(id);
+        if (!state || !state->mapped || state->home_workspace != workspace) {
+            return false;
+        }
+        const auto &window = windows_.at(id);
+        return !window.parent && !window.pinned && !window.always_on_top && !window.maximized &&
+               !window.fullscreen && !is_tiled(id, window);
+    };
+    if (!focused_window_ || focused_window_ == previous || !ordinary(previous) ||
+        !ordinary(*focused_window_)) {
+        return false;
+    }
+    // Dialogs share the parent's home workspace. If a subtree could change layer or be
+    // raised, preserve the full ordered placement, including older reparented windows.
+    return std::ranges::none_of(state_.workspace(*workspace)->windows, [&](WindowId id) {
+        const auto parent = windows_.at(id).parent;
+        return parent == previous || parent == focused_window_;
+    });
+}
+
 bool WindowManager::focus_direction(Direction direction) {
     finish_focus_cycle();
     const auto home = focused_workspace();

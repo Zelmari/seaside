@@ -730,6 +730,12 @@ wlr_seat *TtyInput::seat() const noexcept {
     return state_->seat;
 }
 
+bool TtyInput::has_focus_grab() const noexcept {
+    auto *seat = state_->seat;
+    return seat && (seat->pointer_state.button_count || wlr_seat_pointer_has_grab(seat) ||
+                    wlr_seat_keyboard_has_grab(seat) || state_->constraint);
+}
+
 static void refresh_capabilities(TtyInputState *input) {
     if (!input->seat) {
         return;

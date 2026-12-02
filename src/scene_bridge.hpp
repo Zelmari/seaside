@@ -136,6 +136,7 @@ struct seaside_scene_snapshot {
     uint64_t map_events;
     uint64_t unmap_events;
     uint64_t destroyed_toplevels;
+    uint64_t window_placements;
     uint64_t frames;
     uint64_t failed_frames;
     bool failed;
@@ -226,6 +227,7 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
 uint32_t seaside_scene_configure_tiled_window(struct seaside_scene_bridge *scene, uint64_t id,
                                               struct seaside_scene_rect geometry);
 bool seaside_scene_window_size_pending(const struct seaside_scene_bridge *scene, uint64_t id);
+bool seaside_scene_settled_floating_window(const struct seaside_scene_bridge *scene, uint64_t id);
 struct seaside_scene_rect
 seaside_scene_window_content_geometry(const struct seaside_scene_bridge *scene, uint64_t id);
 void seaside_scene_set_fit_resize_buffer(struct seaside_scene_bridge *scene, uint64_t id, bool fit);

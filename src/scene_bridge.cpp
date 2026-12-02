@@ -3,6 +3,7 @@
 #include "automation_seat_visibility.hpp"
 #include "layer_scene.hpp"
 #include "popup_grab.hpp"
+#include "popup_scene.hpp"
 #include "scene_blur.hpp"
 #include "window_capture.hpp"
 #include "wlr_compat.hpp"
@@ -49,8 +50,8 @@ extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
-#include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_presentation_time.h>
+#include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
@@ -169,7 +170,7 @@ struct scene_view {
     struct window_projection projection;
     struct wlr_box source_clip;
     struct wlr_box resize_clip;
-    struct wl_list projected_surfaces;
+    struct wl_list projected_surfaces, popups;
     uint64_t id;
     uint32_t restore_serial, size_configure_serial;
     bool mapped;
@@ -184,7 +185,7 @@ struct scene_popup {
     struct wlr_scene_tree *surface_tree;
     struct projection_branches branches;
     struct wlr_box source_clip;
-    struct wl_list link;
+    struct wl_list link, owner_link;
     struct wl_listener commit;
     struct wl_listener reposition;
     struct wl_listener destroy;
@@ -723,8 +724,8 @@ static void projected_outputs(struct wl_listener *listener, void *data) noexcept
     struct projected_surface *p = wl_container_of(listener, p, outputs);
     wl_signal_emit_mutable(&p->scene_surface->buffer->events.outputs_update, data);
     p->sent_feedback = false;
-    if (p->feedback_output && (!p->display->primary_output ||
-                               p->display->primary_output->output != p->feedback_output)) {
+    if (p->feedback_output &&
+        (!p->display->primary_output || p->display->primary_output->output != p->feedback_output)) {
         auto *dmabuf = p->view->owner->scene->linux_dmabuf_v1;
         if (dmabuf) {
             wlr_linux_dmabuf_v1_set_surface_feedback(dmabuf, p->scene_surface->surface, nullptr);
@@ -1196,11 +1197,9 @@ static void project_view_surfaces(struct scene_view *view) {
     project_tree(view, view->branches, view->source_clip, resize_clip,
                  view->toplevel->base->surface);
     struct scene_popup *popup;
-    wl_list_for_each(popup, &view->owner->popups, link) {
-        if (popup->view == view) {
-            project_tree(view, popup->branches, popup->source_clip, nullptr,
-                         popup->popup->base->surface);
-        }
+    wl_list_for_each(popup, &view->popups, owner_link) {
+        project_tree(view, popup->branches, popup->source_clip, nullptr,
+                     popup->popup->base->surface);
     }
 }
 
@@ -1743,6 +1742,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     view->owner = scene;
     view->toplevel = toplevel;
     wl_list_init(&view->projected_surfaces);
+    wl_list_init(&view->popups);
     view->tree = wlr_scene_tree_create(scene->windows);
     if (view->tree) {
         view->xdg_tree = wlr_scene_tree_create(view->tree);
@@ -1843,10 +1843,8 @@ static void clip_popup(struct scene_popup *popup) {
 
 static void clip_view_popups(struct scene_view *view) {
     struct scene_popup *popup;
-    wl_list_for_each(popup, &view->owner->popups, link) {
-        if (popup->view == view) {
-            clip_popup(popup);
-        }
+    wl_list_for_each(popup, &view->popups, owner_link) {
+        clip_popup(popup);
     }
 }
 
@@ -1867,12 +1865,7 @@ static void popup_commit(struct wl_listener *listener, void *data) noexcept {
         unconstrain_popup(popup);
         wlr_xdg_surface_schedule_configure(popup->popup->base);
     }
-    const struct wlr_box position = popup->popup->current.geometry;
-    const struct wlr_box geometry = popup->popup->base->geometry;
-    wlr_scene_node_set_position(&popup->tree->node, position.x, position.y);
-    wlr_scene_node_set_position(&popup->surface_tree->node, clamp_coordinate(-(int64_t)geometry.x),
-                                clamp_coordinate(-(int64_t)geometry.y));
-    clip_view_popups(popup->view);
+    seaside::place_committed_popup(popup, popup->popup, popup->view->popups, clip_popup);
     project_view_surfaces(popup->view);
 }
 
@@ -1891,6 +1884,7 @@ static void popup_tree_destroy(struct wl_listener *listener, void *data) noexcep
     wl_list_remove(&popup->destroy.link);
     wl_list_remove(&popup->tree_destroy.link);
     wl_list_remove(&popup->link);
+    wl_list_remove(&popup->owner_link);
     free(popup);
 }
 
@@ -1973,6 +1967,7 @@ static void new_popup(struct wl_listener *listener, void *data) noexcept {
     popup->destroy.notify = popup_destroy;
     popup->tree_destroy.notify = popup_tree_destroy;
     wl_list_insert(&scene->popups, &popup->link);
+    wl_list_insert(&view->popups, &popup->owner_link);
     wl_signal_add(&xdg->base->surface->events.commit, &popup->commit);
     wl_signal_add(&xdg->events.reposition, &popup->reposition);
     wl_signal_add(&xdg->events.destroy, &popup->destroy);
@@ -3242,6 +3237,7 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
         return;
     }
     struct seaside_scene_window_placement previous = view->placement;
+    ++scene->snapshot.window_placements;
     view->placement = *placement;
     const struct seaside_scene_rect box = placement->geometry;
     if (previous.geometry.x != box.x || previous.geometry.y != box.y ||
@@ -3355,6 +3351,13 @@ uint32_t seaside_scene_configure_tiled_window(struct seaside_scene_bridge *scene
 bool seaside_scene_window_size_pending(const struct seaside_scene_bridge *scene, uint64_t id) {
     const struct scene_view *view = find_view(scene, id);
     return view && !configure_applied(view, view->size_configure_serial);
+}
+
+bool seaside_scene_settled_floating_window(const struct seaside_scene_bridge *scene, uint64_t id) {
+    const auto *view = find_view(scene, id);
+    return view && view->mapped && view->placement.visible && !view->restore_serial &&
+           !view->placement.unconstrained_restore && !view->placement.fit_resize_buffer &&
+           !view->placement.interactive_resize && ordinary_buffer(view);
 }
 
 struct seaside_scene_rect

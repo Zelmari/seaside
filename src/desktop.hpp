@@ -104,16 +104,20 @@ class Desktop final {
     static int on_opening_deadline(void *self) noexcept;
     static void before_output_frame(void *self, wlr_output *output) noexcept;
     std::uint64_t window_event(const seaside_scene_window_event &event);
-    void project(WindowId resize = 0, bool geometry_only = false);
     void project_all();
     void project_window(WindowId id, bool resize = false, bool geometry_only = false);
+    void project(WindowId resize = 0, WindowId root = 0, WindowId previous_focus = 0);
+    void project_focus(std::optional<WindowId> previous);
+    void place_hidden_workspace(WorkspaceId workspace);
+    void place_window(const WindowState &state, bool activated,
+                      const WindowState *resized = nullptr, const WindowState *dragged = nullptr);
     void update_keyboard_focus(wlr_surface *layer_focus, WindowId focused) noexcept;
     bool stage_opening(WindowId id);
     bool finish_opening(WorkspaceId workspace);
     void apply_drag_motion(double x, double y);
     wlr_output *window_output_handle(WindowId id) const noexcept;
     bool update_size_limits(WindowId id);
-    void discard_drag();
+    bool discard_drag();
     bool begin_client_drag(const seaside_scene_window_event &event);
     ResizeResult resize(WindowId id, Direction direction, int distance);
 

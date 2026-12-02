@@ -1,8 +1,8 @@
 #include "automation.hpp"
 #include "desktop.hpp"
-#include "linux-drm-syncobj-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+#include "linux-drm-syncobj-v1-client-protocol.h"
 #include "live_config.hpp"
 #include "output_capture.hpp"
 #include "part3_bridge.hpp"
@@ -14,8 +14,8 @@
 #include "tty_input.hpp"
 #include "viewporter-client-protocol.h"
 #include "window_screenshot.hpp"
-#include "wlr_compat.hpp"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
+#include "wlr_compat.hpp"
 #include "wlr_layer_shell_client_compat.hpp"
 #include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
@@ -69,11 +69,10 @@ extern "C" void projection_test_submit_upload() __attribute__((weak));
 extern "C" void projection_test_complete_upload() __attribute__((weak));
 extern "C" void projection_fail_next_export() __attribute__((weak));
 extern "C" bool projection_failed_pass_drained() __attribute__((weak));
-extern "C" wl_event_source *__real_wl_event_loop_add_timer(wl_event_loop *loop,
-                                                           wl_event_loop_timer_func_t callback,
-                                                           void *data);
 extern "C" int __real_wl_event_source_remove(wl_event_source *source);
 extern "C" int __real_wl_event_source_timer_update(wl_event_source *source, int delay);
+struct wlr_scene_node;
+extern "C" void __real_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node, const wlr_box *box);
 
 namespace {
 
@@ -91,6 +90,15 @@ constexpr unsigned all_tiled_edges = 0xf;
 constexpr std::uint32_t red = 0xa03030;
 constexpr std::uint32_t green = 0x30a030;
 constexpr std::uint32_t blue = 0x3030a0;
+
+struct ClipTrace {
+    ClipTrace() { active = this; }
+    ~ClipTrace() { active = nullptr; }
+    ClipTrace(const ClipTrace &) = delete;
+    ClipTrace &operator=(const ClipTrace &) = delete;
+    inline static ClipTrace *active = nullptr;
+    std::vector<wlr_scene_node *> nodes;
+};
 
 #define REQUIRE(condition)                                                                         \
     do {                                                                                           \
@@ -790,16 +798,21 @@ class Connection {
         return attach(client, layer.surface, nullptr, 0, layer.width, layer.height, rgb);
     }
 
-    bool open_popup(Client &client, Popup &popup, Layer *layer = nullptr, std::uint32_t grab = 0,
-                    int anchor_x = 0, Popup *parent = nullptr) {
-        popup.surface = wl_compositor_create_surface(client.compositor);
-        popup.xdg = xdg_wm_base_get_xdg_surface(client.shell, popup.surface);
-        xdg_surface_add_listener(popup.xdg, &popup_surface_listener, &popup);
+    static xdg_positioner *popup_positioner(Client &client, int anchor_x) {
         auto *positioner = xdg_wm_base_create_positioner(client.shell);
         xdg_positioner_set_size(positioner, 12, 8);
         xdg_positioner_set_anchor_rect(positioner, anchor_x, 0, 10, 10);
         xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT);
         xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        return positioner;
+    }
+
+    bool open_popup(Client &client, Popup &popup, Layer *layer = nullptr, std::uint32_t grab = 0,
+                    int anchor_x = 0, Popup *parent = nullptr, std::uint32_t rgb = 0) {
+        popup.surface = wl_compositor_create_surface(client.compositor);
+        popup.xdg = xdg_wm_base_get_xdg_surface(client.shell, popup.surface);
+        xdg_surface_add_listener(popup.xdg, &popup_surface_listener, &popup);
+        auto *positioner = popup_positioner(client, anchor_x);
         popup.role = xdg_surface_get_popup(popup.xdg,
                                            layer    ? nullptr
                                            : parent ? parent->xdg
@@ -816,7 +829,7 @@ class Connection {
         wl_surface_commit(popup.surface);
         return wait(client, [&] { return popup.serial || popup.dismissed; }) && !popup.dismissed &&
                attach(client, popup.surface, popup.xdg, popup.serial, popup.geometry.width,
-                      popup.geometry.height);
+                      popup.geometry.height, rgb);
     }
 
   private:
@@ -895,6 +908,12 @@ class Connection {
     wl_display *server_;
 };
 
+wlr_scene_node *committed_clip(Connection &connection, Client &client, wl_surface *surface) {
+    ClipTrace trace;
+    wl_surface_commit(surface);
+    return connection.roundtrip(client) && trace.nodes.size() == 1 ? trace.nodes.front() : nullptr;
+}
+
 bool hit(seaside::Scene &scene, WindowRect geometry, WindowId id) {
     seaside_scene_target target{};
     return scene.window_at(geometry.x + 3, geometry.y + 3, target) && target.id == id &&
@@ -932,9 +951,9 @@ struct Fixture {
 
 bool start_fixture_server(seaside::Server &server, bool gpu, const char *render_node) {
     auto *backend = part3_headless_backend_create(server.display());
-    auto *renderer =
-        render_node ? part3_render_node_renderer(render_node) :
-        gpu && backend ? wlr_renderer_autocreate(backend) : part3_pixman_renderer_create();
+    auto *renderer = render_node      ? part3_render_node_renderer(render_node)
+                     : gpu && backend ? wlr_renderer_autocreate(backend)
+                                      : part3_pixman_renderer_create();
     if (!backend || !renderer) {
         if (backend) {
             seaside_wlr_backend_destroy(backend);
@@ -1010,6 +1029,42 @@ bool run_workspace_launch(const Fixture &fixture) {
     REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
     REQUIRE(*result && result->value() && *result->value() == window);
     REQUIRE(!windows.view(window).visible && desktop.keyboard_window() == foreground_id);
+
+    {
+        Client other;
+        REQUIRE(connection.connect(other) && connection.open(other));
+        REQUIRE(connection.attach(other, ordinary_width, ordinary_height));
+        const auto other_id = desktop.keyboard_window();
+        REQUIRE(other_id && other_id != foreground_id);
+        const auto before_request = fixture.scene.snapshot().window_placements;
+        xdg_toplevel_set_maximized(app.toplevel);
+        REQUIRE(connection.roundtrip(app) && windows.view(window).maximized);
+        const auto placed = fixture.scene.snapshot().window_placements;
+        REQUIRE(placed - before_request == 1 && desktop.keyboard_window() == other_id);
+        REQUIRE(desktop.dispatch(action(ActionKind::cycle_focus_mru)).value_or(false));
+        REQUIRE(fixture.scene.snapshot().window_placements - placed == 2);
+        REQUIRE(connection.wait(app, [&] { return app.configured.maximized; }));
+        REQUIRE(!app.configured.activated && connection.attach_configured(app, green));
+
+        xdg_toplevel_set_fullscreen(app.toplevel, nullptr);
+        REQUIRE(connection.wait(app, [&] { return app.configured.fullscreen; }));
+        REQUIRE(!app.configured.activated && !app.configured.maximized &&
+                app.configured.width == output_bounds.width &&
+                app.configured.height == output_bounds.height);
+        REQUIRE(connection.attach_configured(app, green));
+        REQUIRE(!fixture.scene.visible_output(fixture.scene.window_surface(window)) &&
+                !desktop.fullscreen_inhibits_idle(part3_output_handle(left.get())));
+        REQUIRE(desktop.keyboard_window() == foreground_id &&
+                hit(fixture.scene, windows.view(*foreground_id).geometry, *foreground_id));
+        xdg_toplevel_unset_fullscreen(app.toplevel);
+        REQUIRE(connection.wait(
+            app, [&] { return !app.configured.fullscreen && app.configured.maximized; }));
+        xdg_toplevel_unset_maximized(app.toplevel);
+        REQUIRE(connection.wait(app, [&] { return !app.configured.maximized; }));
+        REQUIRE(!app.configured.activated && app.configured.width == ordinary_width &&
+                app.configured.height == ordinary_height);
+        REQUIRE(connection.attach_configured(app, green));
+    }
 
     Client dialog;
     REQUIRE(connection.connect_sibling(dialog, app) && connection.open(dialog));
@@ -1389,6 +1444,57 @@ bool matches_full_repaint(Connection &connection, Client &client, part3_output *
     return true;
 }
 
+bool run_hidden_tile_configures(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    OpeningDeadline deadline;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    Connection connection(fixture.display);
+    Client foreground, opening, first, second;
+    WindowId shown{};
+    REQUIRE(map_tiled(fixture, connection, foreground, shown, 160, 90, 0, red));
+    REQUIRE(connection.connect(opening) && connection.open(opening));
+    REQUIRE(connection.attach(opening, 8, 8, true, green));
+    REQUIRE(wait_tiled(connection, foreground, 80, 90));
+    const auto next_focus = desktop.windows().focused_window();
+    REQUIRE(next_focus && next_focus != shown && desktop.keyboard_window() == shown);
+
+    // Leave the foreground tile's configure uncommitted throughout the hidden reflows.
+    REQUIRE(connection.connect_background(first, 2, [](auto) {}) && connection.open(first));
+    REQUIRE(wait_tiled(connection, first, 160, 90) && connection.attach_configured(first));
+    REQUIRE(connection.connect_sibling(second, first) && connection.open(second));
+    REQUIRE(wait_tiled(connection, second, 80, 90) && first.configured.width == 160);
+    REQUIRE(connection.attach_configured(second));
+    REQUIRE(wait_tiled(connection, first, 80, 90) && connection.attach_configured(first));
+    REQUIRE(!first.configured.activated && !second.configured.activated &&
+            desktop.keyboard_window() == shown);
+
+    const auto id = *desktop.windows().state().workspace(2)->windows.rbegin();
+    REQUIRE(desktop.move_background_window(id, 3).value_or(false));
+    REQUIRE(wait_tiled(connection, first, 160, 90) && wait_tiled(connection, second, 160, 90));
+    xdg_toplevel_set_parent(second.toplevel, first.toplevel);
+    REQUIRE(connection.wait(second, [&] { return !second.configured.tiled_edges; }));
+    REQUIRE(desktop.windows().state().window(id)->home_workspace == 2);
+    xdg_toplevel_set_parent(second.toplevel, nullptr);
+    REQUIRE(wait_tiled(connection, first, 80, 90) && wait_tiled(connection, second, 80, 90));
+    xdg_toplevel_set_min_size(second.toplevel, 100, 0);
+    REQUIRE(connection.attach_configured(second));
+    REQUIRE(wait_tiled(connection, first, 60, 90) && wait_tiled(connection, second, 100, 90));
+
+    wl_surface_attach(second.surface, nullptr, 0, 0);
+    wl_surface_commit(second.surface);
+    REQUIRE(wait_tiled(connection, first, 160, 90));
+    REQUIRE(!first.configured.activated && desktop.keyboard_window() == shown &&
+            desktop.windows().focused_window() == next_focus);
+    seaside_scene_target pending{};
+    REQUIRE(fixture.scene.window_at(110, 55, pending) && pending.id == shown);
+    REQUIRE(wait_pixel(connection, foreground, output.get(), 110, 55, red));
+    REQUIRE(connection.attach_configured(opening, green));
+    REQUIRE(wait_pixel(connection, opening, output.get(), 110, 55, green));
+    REQUIRE(desktop.keyboard_window() == next_focus && !desktop.failed());
+    return true;
+}
+
 bool run_edge_drag(const Fixture &fixture) {
     auto left = fixture.output();
     auto right = fixture.output();
@@ -1420,7 +1526,19 @@ bool run_edge_drag(const Fixture &fixture) {
 
     REQUIRE(begin_drag(fixture, tiled, BTN_LEFT, 220, 45));
     desktop.motion(145, 45);
-    desktop.cancel_drag();
+    REQUIRE(connection.wait(client, [&] { return !client.configured.tiled_edges; }));
+    REQUIRE(wait_pixel(connection, client, left.get(), 120, 45, red));
+    // Canceling the preview restores the single tile even though there is no
+    // neighbor to move it to. No later successful action should be needed.
+    const auto rejected =
+        desktop.dispatch(directional_action(ActionKind::move_window, Direction::left));
+    REQUIRE(!rejected && rejected.error() == seaside::DesktopActionError::invalid_state);
+    REQUIRE(wait_tiled(connection, client, right_bounds.width, right_bounds.height));
+    seaside_scene_target restored{};
+    REQUIRE(!fixture.scene.window_at(120, 45, restored));
+    REQUIRE(hit(fixture.scene, right_bounds, tiled));
+    REQUIRE(wait_pixel(connection, client, left.get(), 120, 45, 0));
+    REQUIRE(wait_pixel(connection, client, right.get(), 150, 45, red));
     desktop.button(0, BTN_LEFT, false, super, 145, 45);
     REQUIRE(windows.state().window(tiled)->home_workspace == 6);
     REQUIRE(windows.view(tiled).tile_layout && windows.view(tiled).geometry == right_bounds);
@@ -1438,6 +1556,64 @@ bool run_edge_drag(const Fixture &fixture) {
     REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
     desktop.remove_output(part3_output_handle(right.get()));
     desktop.remove_output(part3_output_handle(left.get()));
+    return true;
+}
+
+bool run_edge_preview_family(const Fixture &fixture) {
+    auto left = fixture.output();
+    auto right = fixture.output();
+    auto &desktop = fixture.desktop;
+    REQUIRE(left && right);
+    REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
+    Connection connection(fixture.display);
+    Client neighbor, parent, dialog, nested;
+    desktop.button(0, BTN_LEFT, true, 0, 200, 45);
+    REQUIRE(connection.connect(neighbor) && connection.open(neighbor));
+    REQUIRE(connection.attach(neighbor, 160, 90, true, green));
+    const auto neighbor_id = desktop.keyboard_window();
+    desktop.button(0, BTN_LEFT, true, 0, 40, 45);
+    REQUIRE(connection.connect(parent) && connection.open(parent));
+    REQUIRE(connection.attach(parent, 50, 40, true, red));
+    const auto parent_id = desktop.keyboard_window();
+    REQUIRE(parent_id && neighbor_id);
+    REQUIRE(connection.connect_sibling(dialog, parent) && connection.open(dialog));
+    xdg_toplevel_set_parent(dialog.toplevel, parent.toplevel);
+    REQUIRE(connection.attach(dialog, 24, 20));
+    REQUIRE(connection.connect_sibling(nested, parent) && connection.open(nested));
+    xdg_toplevel_set_parent(nested.toplevel, dialog.toplevel);
+    REQUIRE(connection.attach(nested, 10, 8, true, blue));
+    const auto nested_id = desktop.keyboard_window();
+    REQUIRE(nested_id && nested_id != parent_id);
+    auto *parent_tree = committed_clip(connection, parent, parent.surface);
+    auto *dialog_tree = committed_clip(connection, dialog, dialog.surface);
+    auto *nested_tree = committed_clip(connection, nested, nested.surface);
+    REQUIRE(parent_tree && dialog_tree && nested_tree);
+
+    const auto parent_box = desktop.windows().view(*parent_id).geometry;
+    const int x = parent_box.x + 2, y = parent_box.y + 2;
+    REQUIRE(begin_drag(fixture, *parent_id, BTN_LEFT, x, y));
+    const auto start = fixture.scene.snapshot().window_placements;
+    desktop.motion(172, y);
+    const auto before = fixture.scene.snapshot().window_placements;
+    REQUIRE(before - start == 4);
+    {
+        ClipTrace motion;
+        desktop.motion(200, y);
+        REQUIRE((motion.nodes == std::vector{parent_tree, dialog_tree, nested_tree}));
+    }
+    REQUIRE(fixture.scene.snapshot().window_placements - before == 3);
+    const auto child_box = desktop.windows().view(*nested_id).geometry;
+    REQUIRE(child_box.x > 200 && hit(fixture.scene, child_box, *nested_id));
+    REQUIRE(
+        wait_pixel(connection, nested, right.get(), child_box.x - 160 + 2, child_box.y + 2, blue));
+    REQUIRE(wait_pixel(connection, neighbor, right.get(), 15, y, green));
+    const auto before_cancel = fixture.scene.snapshot().window_placements;
+    desktop.cancel_drag();
+    REQUIRE(fixture.scene.snapshot().window_placements - before_cancel == 4);
+    REQUIRE(desktop.windows().view(*parent_id).geometry == parent_box);
+    REQUIRE(wait_pixel(connection, neighbor, right.get(), child_box.x - 160 + 2, child_box.y + 2,
+                       green));
     return true;
 }
 
@@ -2326,6 +2502,39 @@ template <bool outside_click> bool run_popup_shutdown(const Fixture &fixture) {
     return true;
 }
 
+bool check_popup_branch_clips(const Fixture &fixture, Connection &connection, Client &client,
+                              part3_output *output, Layer *layer, int owner_x, int owner_y,
+                              WindowId id) {
+    Popup parent, submenu, sibling;
+    REQUIRE(connection.open_popup(client, parent, layer, 0, 136));
+    REQUIRE(connection.open_popup(client, submenu, nullptr, 0, 0, &parent, blue));
+    REQUIRE(connection.open_popup(client, sibling, layer, 0, 20));
+    // Identify the exact surface tree clipped on each commit. In particular, an unchanged
+    // parent position must not reclip its submenu, even though both are live.
+    auto *leaf = committed_clip(connection, client, submenu.surface);
+    auto *root = committed_clip(connection, client, parent.surface);
+    auto *peer = committed_clip(connection, client, sibling.surface);
+    REQUIRE(leaf && root && peer && leaf != root && leaf != peer && root != peer);
+
+    const auto serial = parent.serial;
+    auto *positioner = Connection::popup_positioner(client, 110);
+    xdg_popup_reposition(parent.role, positioner, 1);
+    xdg_positioner_destroy(positioner);
+    REQUIRE(connection.wait(client, [&] { return parent.serial != serial; }));
+    xdg_surface_ack_configure(parent.xdg, parent.serial);
+    ClipTrace moved;
+    wl_surface_commit(parent.surface);
+    REQUIRE(connection.roundtrip(client));
+    REQUIRE((moved.nodes == std::vector{root, leaf}));
+    // The submenu's right side was outside the output. Moving its parent brings those
+    // pixels into the viewport without another submenu buffer or configure.
+    seaside_scene_target target{};
+    REQUIRE(fixture.scene.window_at(owner_x + 137, owner_y + 22, target) && target.id == id &&
+            target.sx == 7 && target.sy == 2);
+    REQUIRE(wait_pixel(connection, client, output, owner_x + 137, owner_y + 22, blue));
+    return true;
+}
+
 bool run_tile_popup(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto output = fixture.output();
@@ -2341,6 +2550,7 @@ bool run_tile_popup(const Fixture &fixture) {
     seat.click(50, 10);
     REQUIRE(connection.wait(
         left, [&] { return left.keyboard_surface == left.surface && left.button_serial; }));
+    REQUIRE(check_popup_branch_clips(fixture, connection, left, output.get(), nullptr, 0, 0, a));
     Popup menu;
     REQUIRE(connection.open_popup(left, menu, nullptr, left.button_serial, 66));
     seaside_scene_target target{};
@@ -2878,6 +3088,7 @@ bool run_layer_shell(const Fixture &fixture) {
     seat.click(4, 5);
     REQUIRE(connection.roundtrip(client) && client.pointer_surface == panel.surface &&
             client.keyboard_surface == client.surface && client.button_serial);
+    REQUIRE(check_popup_branch_clips(fixture, connection, client, primary.get(), &panel, 3, 4, 0));
     {
         Popup menu;
         REQUIRE(connection.open_popup(client, menu, &panel));
@@ -3767,6 +3978,66 @@ struct RelativeEvents {
     unsigned count = 0;
     double dx = 0, dy = 0, raw_x = 0, raw_y = 0;
 };
+
+bool run_ordinary_focus_placement(const Fixture &fixture) {
+    auto output = fixture.output();
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client first, dialog, second, third;
+    REQUIRE(connection.connect(first) && connection.open(first));
+    REQUIRE(connection.attach(first, 100, 60, true, red));
+    const auto a = desktop.keyboard_window();
+    REQUIRE(connection.connect_sibling(dialog, first) && connection.open(dialog));
+    xdg_toplevel_set_parent(dialog.toplevel, first.toplevel);
+    REQUIRE(connection.attach(dialog, 20, 10, true, blue));
+    const auto child = desktop.keyboard_window();
+    REQUIRE(a && child && a != child);
+    const auto child_box = desktop.windows().view(*child).geometry;
+    REQUIRE(connection.connect(second) && connection.open(second));
+    REQUIRE(connection.attach(second, 100, 60, true, green));
+    const auto b = desktop.keyboard_window();
+    REQUIRE(connection.connect(third) && connection.open(third));
+    REQUIRE(connection.attach(third, 100, 60, true, red));
+    const auto c = desktop.keyboard_window();
+    REQUIRE(b && c && b != c);
+
+    seat.x = child_box.x + 3;
+    seat.y = child_box.y + 3;
+    seat.input->refresh_pointer();
+    REQUIRE(connection.wait(third, [&] { return third.pointer_surface == third.surface; }));
+    auto *b_tree = committed_clip(connection, second, second.surface);
+    auto *c_tree = committed_clip(connection, third, third.surface);
+    REQUIRE(b_tree && c_tree && b_tree != c_tree);
+    auto placed = scene.snapshot().window_placements;
+    {
+        ClipTrace focus;
+        REQUIRE(desktop.dispatch(action(ActionKind::cycle_focus_mru)).value_or(false));
+        REQUIRE((focus.nodes == std::vector{b_tree, c_tree}));
+    }
+    REQUIRE(scene.snapshot().window_placements - placed == 2 && desktop.keyboard_window() == b);
+    REQUIRE(connection.wait(second, [&] {
+        return second.pointer_surface == second.surface &&
+               second.keyboard_surface == second.surface;
+    }));
+    REQUIRE(wait_pixel(connection, second, output.get(), child_box.x + 3, child_box.y + 3, green));
+
+    const auto parent_box = desktop.windows().view(*a).geometry;
+    placed = scene.snapshot().window_placements;
+    seat.click(parent_box.x + 3, parent_box.y + 3);
+    REQUIRE(scene.snapshot().window_placements - placed == 4 && desktop.keyboard_window() == a);
+    REQUIRE(hit(scene, child_box, *child));
+    REQUIRE(wait_pixel(connection, dialog, output.get(), child_box.x + 3, child_box.y + 3, blue));
+    placed = scene.snapshot().window_placements;
+    REQUIRE(
+        desktop.dispatch(directional_action(ActionKind::focus, Direction::right)).value_or(false));
+    REQUIRE(scene.snapshot().window_placements - placed == 4 && desktop.keyboard_window() == b);
+    REQUIRE(wait_pixel(connection, second, output.get(), child_box.x + 3, child_box.y + 3, green));
+    return true;
+}
 
 bool run_window_stacking(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
@@ -5073,7 +5344,11 @@ bool run_dwindle(const Fixture &fixture) {
     REQUIRE(begin_drag(fixture, b, BTN_LEFT, resized_b.x + 3, 45));
     desktop.motion(14, 45);
     REQUIRE(windows.view(a).geometry == full);
-    desktop.button(0, BTN_LEFT, false, super, 14, 45);
+    const auto detached = fixture.scene.snapshot().window_placements;
+    desktop.motion(16, 45);
+    REQUIRE(fixture.scene.snapshot().window_placements - detached == 1);
+    REQUIRE(windows.view(a).geometry == full && !windows.view(b).tile_layout);
+    desktop.button(0, BTN_LEFT, false, super, 16, 45);
     const auto reinserted_a = windows.view(a).geometry;
     const auto reinserted_b = windows.view(b).geometry;
     REQUIRE(reinserted_b.x < reinserted_a.x);
@@ -5325,6 +5600,14 @@ bool run_binding_reload(const Fixture &fixture) {
 
 } // namespace
 
+extern "C" void __wrap_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node,
+                                                          const wlr_box *box) {
+    if (ClipTrace::active) {
+        ClipTrace::active->nodes.push_back(node);
+    }
+    __real_wlr_scene_subsurface_tree_set_clip(node, box);
+}
+
 extern "C" int __wrap_wl_event_source_remove(wl_event_source *source) {
     if (auto *deadline = OpeningDeadline::active) {
         std::erase(deadline->timers, source);
@@ -5366,8 +5649,8 @@ int main(int argc, char **argv) {
         config.window.tiling = false;
         config.window.gaps_outer = config.window.border_width = 0;
         return run_fixture(
-                   config, [](const Fixture &f) { return run_scanout_transform(f, 6); },
-                   false, SceneSetup::tty_order, argc == 3 ? argv[2] : nullptr) &&
+                   config, [](const Fixture &f) { return run_scanout_transform(f, 6); }, false,
+                   SceneSetup::tty_order, argc == 3 ? argv[2] : nullptr) &&
                        (argc == 3 ||
                         run_fixture(config,
                                     [](const Fixture &f) { return run_scanout_transform(f, 4); }))
@@ -5391,8 +5674,15 @@ int main(int argc, char **argv) {
                    : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "workspace-launch") {
+        auto tiled = config;
+        tiled.window.gaps_outer = 0;
+        tiled.window.gaps_inner = 0;
+        tiled.window.border_width = 0;
         config.window.tiling = false;
-        return run_fixture(config, run_workspace_launch) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_fixture(config, run_workspace_launch) &&
+                       run_fixture(tiled, run_hidden_tile_configures)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "titlebars") {
         return run_fixture(config, run_titlebars) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -5490,7 +5780,8 @@ int main(int argc, char **argv) {
         config.window.border_width = 0;
         auto scrolling = config;
         scrolling.window.layout = seaside::Layout::scrolling;
-        return run_fixture(config, run_window_stacking) &&
+        return run_fixture(config, run_ordinary_focus_placement) &&
+                       run_fixture(config, run_window_stacking) &&
                        run_fixture(scrolling, run_window_stacking)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
@@ -5511,9 +5802,12 @@ int main(int argc, char **argv) {
         transaction.window.border_width = 0;
         auto edge_drag = transaction;
         edge_drag.window.allow_edge_drag = true;
+        auto floating_edge_drag = edge_drag;
+        floating_edge_drag.window.tiling = false;
         config.window.gaps_outer = 4;
         config.window.gaps_inner = 6;
         return run_fixture(config, run_dwindle) && run_fixture(edge_drag, run_edge_drag) &&
+                       run_fixture(floating_edge_drag, run_edge_preview_family) &&
                        run_fixture(transaction, run_tile_popup) &&
                        run_fixture(transaction, run_opening_transaction) &&
                        run_fixture(transaction, run_workspace_during_opening) &&

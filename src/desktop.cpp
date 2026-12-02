@@ -133,13 +133,13 @@ bool Desktop::add_output(wlr_output *output, std::string_view id, WindowRect bou
         outputs_.erase(record);
         return false;
     }
-    discard_drag();
     if (!windows_.add_output(record->second.id, bounds, bounds)) {
         scene_.remove_output(output);
         outputs_.erase(record);
         cancel_drag();
         return false;
     }
+    discard_drag();
     project_all();
     return true;
 } catch (...) {
@@ -170,16 +170,18 @@ bool Desktop::update_output(wlr_output *output, WindowRect bounds) noexcept try 
     if (found == outputs_.end()) {
         return false;
     }
-    discard_drag();
     if (!scene_.place_output(output, bounds.x, bounds.y)) {
+        cancel_drag();
         return false;
     }
     const auto work = from_scene(scene_.layer_work_area(output, to_scene(bounds),
                                                         windows_.has_fullscreen(found->second.id)));
     if (!windows_.update_output(found->second.id, bounds, work)) {
+        cancel_drag();
         return false;
     }
     found->second.work = work;
+    discard_drag();
     if (const auto shown = windows_.state().output(found->second.id)->shown) {
         finish_opening(*shown);
     }
@@ -194,11 +196,12 @@ void Desktop::set_primary_output(std::string_view id) noexcept try {
     if (windows_.primary_output() == id) {
         return;
     }
-    discard_drag();
     if (!windows_.set_primary_output(id)) {
+        cancel_drag();
         failed_ = true;
         return;
     }
+    discard_drag();
     scene_.select_layer(nullptr);
     project_all();
 } catch (...) {
@@ -259,12 +262,23 @@ void Desktop::on_layer_changed(void *self) noexcept {
     }
 }
 
+void Desktop::project_focus(std::optional<WindowId> previous) {
+    if (previous && previous == keyboard_window_ && !drag_ && opening_.empty() &&
+        fitting_.empty() && !(input_ && input_->has_focus_grab()) &&
+        windows_.ordinary_focus_pair(*previous) && scene_.settled_floating_window(*previous) &&
+        scene_.settled_floating_window(*windows_.focused_window())) {
+        project(0, *windows_.focused_window(), *previous);
+    } else {
+        project();
+    }
+}
+
 void Desktop::project_all() {
     opening_.clear();
     project();
 }
 
-void Desktop::project(WindowId resize, bool geometry_only) {
+void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
     // A real workspace switch, move or hot-unplug can supersede a target.
     // Do not let its timer hold the workspace now shown on that output.
     if (std::erase_if(opening_, [&](const auto &entry) {
@@ -274,13 +288,13 @@ void Desktop::project(WindowId resize, bool geometry_only) {
             return !window || window->home_workspace != workspace || !view.visible ||
                    !view.tile_layout || !same_size(view.geometry, target.geometry);
         })) {
-        geometry_only = false;
+        root = 0;
     }
     if (drag_) {
         const auto view = windows_.view(drag_->window);
         if (!view.visible || view.maximized || view.fullscreen || (drag_->client && view.tiled) ||
             (drag_->resize && drag_->tiled != view.tile_layout)) {
-            geometry_only = false;
+            root = 0;
             discard_drag();
         }
     }
@@ -297,17 +311,17 @@ void Desktop::project(WindowId resize, bool geometry_only) {
             }
             // A layer has actually changed the bounds of this pending layout.
             finish_opening(*shown);
-            geometry_only = false;
+            root = 0;
         }
         record.fullscreen = windows_.has_fullscreen(record.id);
         const auto work =
             from_scene(scene_.layer_work_area(handle, to_scene(*bounds), record.fullscreen));
         if (record.work != work) {
-            geometry_only = false;
+            root = 0;
             discard_drag();
             if (!windows_.update_output(record.id, *bounds, work)) {
                 failed_ = true;
-                return;
+                continue;
             }
             record.work = work;
         }
@@ -323,97 +337,25 @@ void Desktop::project(WindowId resize, bool geometry_only) {
     const auto *dragged =
         drag_ && drag_->started && drag_->resize ? windows_.state().window(drag_->window) : nullptr;
     auto *layer_focus = scene_.layer_keyboard_focus(focused_output_handle());
-    // Resizing an ordinary floating window can also move dialogs anchored
-    // to it (including nested dialogs). Tiled resizes redistribute a layout.
-    const bool floating_resize = geometry_only && resized && !windows_.view(resize).tiled;
-    for (const auto &[id, state] : windows_.state().windows()) {
-        if (floating_resize && id != resize && !windows_.is_descendant(id, resize)) {
-            continue;
-        }
-        const auto output = windows_.window_output(id);
-        const auto workspace = output ? windows_.state().output(*output)->shown : std::nullopt;
-        const auto shown = presented_.find(id);
-        if (workspace && opening_.contains(*workspace) &&
-            (shown == presented_.end() || shown->second.workspace == *workspace)) {
-            // Preserve the entire old placement (including clipping and stacking),
-            // but move activation with the seat. Windows migrated here during
-            // unplug must first leave their old output's scene.
-            scene_.set_window_activated(id, !layer_focus && focused == id);
-            continue;
-        }
-        const auto view = windows_.view(id);
-        // An initialized toplevel can still be drawing its first buffer while
-        // another map changes the layout. Keep its predicted configure tiled.
-        const auto preview =
-            state.initialized && !state.mapped ? windows_.initial_tile_geometry(id) : std::nullopt;
-        auto geometry = preview.value_or(view.geometry);
-        // On its first transition out of tiling the client may have no saved
-        // ordinary size. Keep it in place while asking it for that size.
-        const bool choose_floating_size =
-            view.visible && !view.tile_layout && !valid_size(geometry);
-        if (choose_floating_size) {
-            if (shown != presented_.end()) {
-                geometry = shown->second.geometry;
-            } else {
-                // A fullscreen shortcut or tiling toggle can arrive before
-                // the first tile placement has been presented.
-                const auto content = scene_.window_content_geometry(id);
-                geometry.x = motion_delta(static_cast<double>(geometry.x) - content.width / 2);
-                geometry.y = motion_delta(static_cast<double>(geometry.y) - content.height / 2);
-                geometry.width = content.width;
-                geometry.height = content.height;
+    const auto place = [&](const WindowState &state) {
+        place_window(state, !layer_focus && focused == state.id, resized, dragged);
+    };
+    if (root && previous_focus && !layer_focus) {
+        const auto [first, second] = std::minmax(root, previous_focus);
+        place(*windows_.state().window(first));
+        place(*windows_.state().window(second));
+    } else if (root && !previous_focus && !(resize && windows_.view(resize).tiled)) {
+        // Visit the affected subtrees in the same order as a full placement. Dialogs
+        // share their parent's home even when the family is pinned on another workspace.
+        const auto home = windows_.state().window(root)->home_workspace;
+        for (const auto id : windows_.state().workspace(home)->windows) {
+            if (id == root || windows_.is_descendant(id, root)) {
+                place(*windows_.state().window(id));
             }
         }
-        if (resized && view.visible &&
-            (id == resize ||
-             (view.tile_layout && state.home_workspace == resized->home_workspace)) &&
-            (shown == presented_.end() || !same_size(geometry, shown->second.geometry))) {
-            fitting_.insert(id);
-        }
-        if (fitting_.contains(id)) {
-            // The current buffer can match again before a superseded resize
-            // finishes. Keep fitting through the new tile-size configure.
-            const bool changing_tile_size =
-                view.tile_layout &&
-                ((shown != presented_.end() && !same_size(shown->second.geometry, geometry)) ||
-                 scene_.window_size_pending(id));
-            if (view.maximized || view.fullscreen ||
-                (!changing_tile_size &&
-                 same_size(geometry, from_scene(scene_.window_content_geometry(id))))) {
-                fitting_.erase(id);
-            }
-        }
-        const bool fitted = view.visible && fitting_.contains(id);
-        scene_.place_window(
-            id,
-            {
-                .geometry = to_scene(geometry),
-                .output = output ? to_scene(windows_.output_bounds(*output).value_or(WindowRect{}))
-                                 : seaside_scene_rect{},
-                .clip = to_scene(view.clip),
-                .stacking = view.stacking,
-                .border_width = view.border_width,
-                .visible = view.visible,
-                .activated = !layer_focus && focused == id,
-                .maximized = view.maximized,
-                .fullscreen = view.fullscreen,
-                .stretch_fullscreen = fullscreen_aspect_ == FullscreenAspect::stretch,
-                .tiled = view.tile_layout || preview.has_value(),
-                .resize = id == resize,
-                .resizing = drag_ && drag_->started && drag_->resize && drag_->window == id,
-                .fit_resize_buffer = fitted,
-                .unconstrained_restore = choose_floating_size,
-                .interactive_resize =
-                    dragged &&
-                    (drag_->window == id || (fitted && view.tile_layout &&
-                                             state.home_workspace == dragged->home_workspace)),
-                .unclipped_move = view.unclipped_move,
-            });
-        if (view.visible) {
-            presented_[id] = {geometry, *workspace};
-        } else {
-            presented_.erase(id);
-            fitting_.erase(id);
+    } else {
+        for (const auto &[id, state] : windows_.state().windows()) {
+            place(state);
         }
     }
     update_keyboard_focus(layer_focus, focused);
@@ -436,7 +378,106 @@ void Desktop::project_window(WindowId id, bool resize, bool geometry_only) {
             geometry_only = false;
         }
     }
-    project(resize ? id : 0, geometry_only);
+    project(resize ? id : 0, geometry_only ? id : 0);
+}
+
+void Desktop::place_hidden_workspace(WorkspaceId workspace) {
+    // Refresh mapped neighbors after a reflow without publishing a foreground opening
+    // or changing activation for a pinned family displayed on another workspace.
+    for (const auto id : windows_.state().workspace(workspace)->windows) {
+        const auto *state = windows_.state().window(id);
+        if (state->mapped && windows_.background_window(id)) {
+            place_window(*state, false);
+        }
+    }
+}
+
+void Desktop::place_window(const WindowState &state, bool activated, const WindowState *resized,
+                           const WindowState *dragged) {
+    const WindowId id = state.id;
+    const auto output = windows_.window_output(id);
+    const auto workspace = output ? windows_.state().output(*output)->shown : std::nullopt;
+    const auto shown = presented_.find(id);
+    if (workspace && opening_.contains(*workspace) &&
+        (shown == presented_.end() || shown->second.workspace == *workspace)) {
+        // Preserve the entire old placement (including clipping and stacking),
+        // but move activation with the seat. Windows migrated here during
+        // unplug must first leave their old output's scene.
+        scene_.set_window_activated(id, activated);
+        return;
+    }
+    const auto view = windows_.view(id);
+    // An initialized toplevel can still be drawing its first buffer while
+    // another map changes the layout. Keep its predicted configure tiled.
+    const auto preview =
+        state.initialized && !state.mapped ? windows_.initial_tile_geometry(id) : std::nullopt;
+    auto geometry = preview.value_or(view.geometry);
+    // On its first transition out of tiling the client may have no saved
+    // ordinary size. Keep it in place while asking it for that size.
+    const bool choose_floating_size = view.visible && !view.tile_layout && !valid_size(geometry);
+    if (choose_floating_size) {
+        if (shown != presented_.end()) {
+            geometry = shown->second.geometry;
+        } else {
+            // A fullscreen shortcut or tiling toggle can arrive before
+            // the first tile placement has been presented.
+            const auto content = scene_.window_content_geometry(id);
+            geometry.x = motion_delta(static_cast<double>(geometry.x) - content.width / 2);
+            geometry.y = motion_delta(static_cast<double>(geometry.y) - content.height / 2);
+            geometry.width = content.width;
+            geometry.height = content.height;
+        }
+    }
+    if (resized && view.visible &&
+        (resized == &state ||
+         (view.tile_layout && state.home_workspace == resized->home_workspace)) &&
+        (shown == presented_.end() || !same_size(geometry, shown->second.geometry))) {
+        fitting_.insert(id);
+    }
+    if (fitting_.contains(id)) {
+        // The current buffer can match again before a superseded resize
+        // finishes. Keep fitting through the new tile-size configure.
+        const bool changing_tile_size =
+            view.tile_layout &&
+            ((shown != presented_.end() && !same_size(shown->second.geometry, geometry)) ||
+             scene_.window_size_pending(id));
+        if (view.maximized || view.fullscreen ||
+            (!changing_tile_size &&
+             same_size(geometry, from_scene(scene_.window_content_geometry(id))))) {
+            fitting_.erase(id);
+        }
+    }
+    const bool fitted = view.visible && fitting_.contains(id);
+    scene_.place_window(
+        id,
+        {
+            .geometry = to_scene(geometry),
+            .output = output ? to_scene(windows_.output_bounds(*output).value_or(WindowRect{}))
+                             : seaside_scene_rect{},
+            .clip = to_scene(view.clip),
+            .stacking = view.stacking,
+            .border_width = view.border_width,
+            .visible = view.visible,
+            .activated = activated,
+            .maximized = view.maximized,
+            .fullscreen = view.fullscreen,
+            .stretch_fullscreen = fullscreen_aspect_ == FullscreenAspect::stretch,
+            .tiled = view.tile_layout || preview.has_value(),
+            .resize = resized == &state,
+            .resizing = dragged == &state,
+            .fit_resize_buffer = fitted,
+            .unconstrained_restore = choose_floating_size,
+            .interactive_resize =
+                dragged && (dragged == &state || (fitted && view.tile_layout &&
+                                                  state.home_workspace == dragged->home_workspace)),
+            .unclipped_move = view.unclipped_move,
+        });
+    if (view.visible) {
+        presented_[id] = {geometry, *workspace};
+    } else {
+        presented_.erase(id);
+        fitting_.erase(id);
+    }
 }
 
 void Desktop::update_keyboard_focus(wlr_surface *layer_focus, WindowId focused) noexcept {
@@ -525,17 +566,20 @@ bool Desktop::update_size_limits(WindowId id) {
                                     limits.max_height);
 }
 
-void Desktop::discard_drag() {
-    if (const auto drag = std::exchange(drag_, std::nullopt);
-        drag && drag->started && !drag->resize) {
+bool Desktop::discard_drag() {
+    const auto drag = std::exchange(drag_, std::nullopt);
+    if (!drag || !drag->started) {
+        return false;
+    }
+    if (!drag->resize) {
         windows_.cancel_move(drag->window);
     }
+    return true;
 }
 
 void Desktop::cancel_drag() noexcept try {
-    if (drag_) {
-        const auto id = drag_->window;
-        discard_drag();
+    const auto id = drag_ ? drag_->window : 0;
+    if (discard_drag()) {
         project_window(id);
     }
 } catch (...) {
@@ -579,6 +623,8 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         windows_.initialize_window(event.id);
         if (const auto geometry = windows_.initial_tile_geometry(event.id)) {
             scene_.configure_tiled_window(event.id, to_scene(*geometry));
+        } else if (hidden) {
+            place_window(*entry, false);
         } else if (!launch && opening_.empty()) {
             project();
         }
@@ -594,6 +640,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         const bool mapped =
             windows_.map_window(event.id, from_scene(event.geometry), event.ordinary_commit);
         if (hidden) {
+            place_hidden_workspace(entry->home_workspace);
             publish_background();
             return mapped ? event.id : 0;
         }
@@ -626,6 +673,9 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             windows_.unmap_window(event.id);
         }
         if (quiet) {
+            if (hidden) {
+                place_hidden_workspace(workspace);
+            }
             publish_background();
             return 0;
         }
@@ -644,6 +694,9 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         if (quiet) {
             if (event.ordinary_commit) {
                 windows_.commit_geometry(event.id, from_scene(event.geometry));
+            }
+            if (hidden && limits_changed) {
+                place_hidden_workspace(entry->home_workspace);
             }
             return 0;
         }
@@ -693,15 +746,20 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         windows_.commit_geometry(event.id, from_scene(event.geometry));
         break;
     }
-    case SEASIDE_WINDOW_PARENT_CHANGED:
-        if (quiet && parent && !windows_.background_window(*parent)) {
+    case SEASIDE_WINDOW_PARENT_CHANGED: {
+        if (!entry || (quiet && parent && !windows_.background_window(*parent))) {
             return 0;
         }
         if (drag_ && drag_->window == event.id) {
             discard_drag();
         }
+        const auto previous = entry->home_workspace;
         windows_.set_parent(event.id, parent, quiet);
+        if (hidden && entry->home_workspace != previous) {
+            place_hidden_workspace(previous);
+        }
         break;
+    }
     case SEASIDE_WINDOW_MAXIMIZE_REQUESTED:
         if (drag_ && drag_->window == event.id) {
             discard_drag();
@@ -728,6 +786,12 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         break;
     }
     if (quiet) {
+        if (hidden) {
+            place_hidden_workspace(entry->home_workspace);
+            if (!entry->mapped) {
+                place_window(*entry, false);
+            }
+        }
         publish_background();
     } else {
         project_window(event.id, event.kind == SEASIDE_WINDOW_RESIZE_REQUESTED);
@@ -875,7 +939,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     case ActionKind::exit:
     case ActionKind::exec:
         return std::unexpected(Error::invalid_state);
-    default:
+    default: {
         if (const auto valid = require_window(); !valid) {
             return std::unexpected(valid.error());
         }
@@ -885,24 +949,32 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
             }
             return false;
         }
-        discard_drag();
+        const bool restore_drag = discard_drag();
+        // Only a started move/resize has placed a preview or sent a resizing configure.
+        // Projecting an armed drag's cancellation would publish unrelated pending openings.
+        const auto reject = [&] {
+            if (restore_drag) {
+                project();
+            }
+            return std::unexpected(Error::invalid_state);
+        };
         switch (action.kind) {
         case ActionKind::move_to_workspace: {
             if (action.argument <= 0 || action.argument > workspace_count) {
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             const auto destination = static_cast<WorkspaceId>(action.argument);
             const bool would_change = entry->home_workspace != destination || id != focused ||
                                       current_workspace != destination;
             if (!windows_.move_to_workspace(id, destination)) {
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             changed = would_change;
             break;
         }
         case ActionKind::move_to_scratchpad:
             if (entry->home_workspace == scratchpad_workspace) {
-                if (had_drag) {
+                if (restore_drag) {
                     project_window(id);
                 }
                 return false;
@@ -923,20 +995,17 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
             break;
         case ActionKind::move_window:
             if (!windows_.move_window(id, action.direction)) {
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             changed = before.tile_layout || windows_.view(id).geometry != before.geometry;
             break;
         case ActionKind::resize_window: {
             const auto result = resize(id, action.direction, static_cast<int>(action.argument));
             if (result == ResizeResult::invalid) {
-                if (had_drag) {
-                    project_window(id);
-                }
-                return std::unexpected(Error::invalid_state);
+                return reject();
             }
             changed = result == ResizeResult::changed;
-            if (!changed && !had_drag) {
+            if (!changed && !restore_drag) {
                 return false;
             }
             resized = changed ? id : 0;
@@ -950,10 +1019,10 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         }
         if (!changed && action.kind != ActionKind::move_to_workspace &&
             action.kind != ActionKind::move_window && action.kind != ActionKind::resize_window) {
-            project_window(id);
-            return std::unexpected(Error::invalid_state);
+            return reject();
         }
         break;
+    }
     }
     const bool focus_changed = focused != windows_.focused_window() ||
                                focused_output != windows_.focused_output() ||
@@ -962,8 +1031,13 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     if (focus_changed) {
         scene_.select_layer(nullptr);
     }
-    const auto subject = focus_changed && !resized ? windows_.focused_window().value_or(0) : id;
-    project_window(subject, resized != 0, !had_drag && !focus_changed);
+    if (!had_drag && opening_.empty() &&
+        (action.kind == ActionKind::focus || action.kind == ActionKind::cycle_focus_mru)) {
+        project_focus(focused);
+    } else {
+        const auto subject = focus_changed && !resized ? windows_.focused_window().value_or(0) : id;
+        project_window(subject, resized != 0, resized && !had_drag && !focus_changed);
+    }
     return changed;
 } catch (...) {
     failed_ = true;
@@ -976,14 +1050,19 @@ Desktop::move_background_window(WindowId id, WorkspaceId workspace) noexcept try
     if (!window) {
         return std::unexpected(DesktopActionError::not_found);
     }
-    const bool changed = window->home_workspace != workspace;
+    const auto previous = window->home_workspace;
     if (!windows_.move_background_window(id, workspace)) {
         return std::unexpected(DesktopActionError::invalid_state);
     }
-    if (changed && projected_) {
+    if (previous == workspace) {
+        return false;
+    }
+    place_hidden_workspace(previous);
+    place_hidden_workspace(workspace);
+    if (projected_) {
         projected_();
     }
-    return changed;
+    return true;
 } catch (...) {
     failed_ = true;
     return std::unexpected(DesktopActionError::invalid_state);
@@ -1032,6 +1111,7 @@ bool Desktop::button(WindowId id, std::uint32_t button, bool pressed, std::uint8
     if (drag_) {
         return false;
     }
+    const auto previous = windows_.focused_window();
     if (id) {
         scene_.select_layer(nullptr);
         windows_.click(id);
@@ -1072,7 +1152,11 @@ bool Desktop::button(WindowId id, std::uint32_t button, bool pressed, std::uint8
             }
         }
     }
-    project();
+    if (id) {
+        project_focus(previous);
+    } else {
+        project();
+    }
     return drag_.has_value();
 } catch (...) {
     failed_ = true;
@@ -1171,6 +1255,7 @@ void Desktop::apply_drag_motion(double x, double y) {
     }
     drag_->x += dx;
     drag_->y += dy;
+    const bool continuing = drag_->started && !windows_.focus_cycle_active();
     if (!drag_->started) {
         if (!windows_.begin_move(id)) {
             discard_drag();
@@ -1179,7 +1264,9 @@ void Desktop::apply_drag_motion(double x, double y) {
         drag_->started = true;
     }
     if (windows_.move_window_by(id, dx, dy)) {
-        project_window(id);
+        // Detachment reflows the layout and starting an edge preview changes its layer.
+        // Between that placement and drop/cancel, only this subtree follows the pointer.
+        project_window(id, false, continuing);
     }
 }
 
