@@ -78,7 +78,9 @@ def pkg_config_environment(build_options) -> dict[str, str]:
 
 def collect(build_dir: Path) -> dict:
     errors = []
-    fedora = platform.freedesktop_os_release().get('ID') == 'fedora'
+    os_release = Path('/etc/os-release').read_text()
+    distro = platform.freedesktop_os_release().get('ID')
+    private_wlroots = distro in ('fedora', 'ubuntu')
     build_metadata = {}
     for name in ('intro-buildoptions.json', 'intro-compilers.json', 'intro-dependencies.json',
                  'intro-projectinfo.json', 'compile_commands.json'):
@@ -90,17 +92,47 @@ def collect(build_dir: Path) -> dict:
             errors.append(f'Cannot record {name}')
 
     pkg_env = pkg_config_environment(build_metadata['intro-buildoptions.json'])
+    private_source = private_build = None
+    if private_wlroots:
+        project = build_metadata['intro-projectinfo.json']
+        wlroots = next((item for item in project.get('subprojects', [])
+                        if item.get('name') == 'wlroots'), None)
+        if wlroots and wlroots.get('version') and project.get('subproject_dir'):
+            private_dir = Path(project['subproject_dir']) / f"wlroots-{wlroots['version']}"
+            private_source = ROOT / private_dir
+            private_build = build_dir / private_dir
+        else:
+            errors.append('Cannot locate the private wlroots build')
     dependency_versions = {}
     for dependency in DEPENDENCIES:
         observation = command(['pkg-config', '--modversion', dependency], env=pkg_env)
         dependency_versions[dependency] = observation
-        # On Fedora, Meson builds the bundled wlroots without a system .pc.
-        if observation['returncode'] != 0 and not (fedora and dependency == 'wlroots-0.20'):
+        if observation['returncode'] != 0:
+            if private_source and dependency in ('wlroots-0.20', 'wlr-protocols'):
+                continue
             errors.append(f'Cannot observe required dependency {dependency}')
 
-    installed = command(['rpm', '-qa', '--queryformat', r'%{NAME}.%{ARCH} %{EVR}\n']
-                        if fedora else ['pacman', '-Q'])
     installed_versions = {}
+    if distro == 'ubuntu':
+        installed = command(['dpkg-query', '-W', '-f=${binary:Package}\t${Version}\n'])
+        package_listing = ['dpkg-query', '-L']
+        packages = ('libtomlplusplus-dev', 'libxkbcommon-dev', 'libsystemd-dev', 'libpipewire-0.3-dev')
+        databases = Path('/var/lib/apt/lists').glob('*InRelease')
+        reproducibility_note = 'APT versions and cached repository metadata are recorded without a fixed Ubuntu snapshot.'
+    elif distro == 'fedora':
+        installed = command(['rpm', '-qa', '--queryformat', r'%{NAME}.%{ARCH} %{EVR}\n'])
+        package_listing = ['rpm', '-ql']
+        packages = ('tomlplusplus-devel', 'libxkbcommon-devel', 'systemd-devel', 'pipewire-devel')
+        databases = (path for path in Path('/var/cache/libdnf5').glob('*/repodata/repomd.xml')
+                     if os.access(path, os.R_OK))
+        reproducibility_note = 'RPM versions and cached repository metadata are recorded without a fixed Fedora snapshot.'
+    else:
+        installed = command(['pacman', '-Q'])
+        package_listing = ['pacman', '-Qlq']
+        packages = ('tomlplusplus', 'libxkbcommon', 'systemd-libs', 'libpipewire')
+        databases = Path('/var/lib/pacman/sync').glob('*.db')
+        reproducibility_note = ('Missing archive hashes and a fixed Arch snapshot remain explicit; '
+                                'versions alone are not a rebuild guarantee.')
     if installed['returncode'] == 0:
         installed_versions = dict(
             line.split(maxsplit=1) for line in installed['stdout'].splitlines()
@@ -110,7 +142,7 @@ def collect(build_dir: Path) -> dict:
 
     package_archives = {}
     cache = Path('/var/cache/pacman/pkg')
-    for package in (() if fedora else PACKAGES):
+    for package in (() if private_wlroots else PACKAGES):
         version = installed_versions.get(package)
         archives = []
         if version:
@@ -126,15 +158,11 @@ def collect(build_dir: Path) -> dict:
                     archives.append(digest(path))
         package_archives[package] = {'version': version, 'cached_archives': archives}
 
-    if fedora:
-        project = build_metadata['intro-projectinfo.json']
-        wlroots = next((item for item in project.get('subprojects', []) if item.get('name') == 'wlroots'),
-                       None)
+    if private_source:
+        api_paths = [*sorted((private_source / 'include/wlr').rglob('*.h')),
+                     *sorted(private_build.glob('libseaside-wlroots-*.so'))]
+    elif private_wlroots:
         api_paths = []
-        if wlroots and wlroots.get('version') and project.get('subproject_dir'):
-            private_dir = Path(project['subproject_dir']) / f"wlroots-{wlroots['version']}"
-            api_paths = [*sorted((ROOT / private_dir / 'include/wlr').rglob('*.h')),
-                         *sorted((build_dir / private_dir).glob('libseaside-wlroots-*.so'))]
     else:
         wlroots_paths = command(['pacman', '-Qlq', 'wlroots0.20'])
         api_paths = list(map(Path, wlroots_paths.get('stdout', '').splitlines()))
@@ -146,10 +174,8 @@ def collect(build_dir: Path) -> dict:
         errors.append('No wlroots API/library artifacts were found')
 
     supporting_api_files = []
-    packages = (('tomlplusplus-devel', 'libxkbcommon-devel', 'systemd-devel', 'pipewire-devel')
-                if fedora else ('tomlplusplus', 'libxkbcommon', 'systemd-libs', 'libpipewire'))
     for package in packages:
-        listing = command(['rpm', '-ql', package] if fedora else ['pacman', '-Qlq', package])
+        listing = command([*package_listing, package])
         artifacts = []
         if listing['returncode'] == 0:
             for line in listing['stdout'].splitlines():
@@ -166,11 +192,16 @@ def collect(build_dir: Path) -> dict:
     for package in ('wayland-protocols', 'wlr-protocols'):
         observed = command(['pkg-config', '--variable=pkgdatadir', package], env=pkg_env)
         directory = observed.get('stdout', '').strip()
-        if observed['returncode'] != 0 or not directory:
+        if private_source and package == 'wlr-protocols' and not directory:
+            protocol_dir = private_source / 'protocol'
+            paths = [protocol_dir / f'{name}.xml' for name in ('wlr-layer-shell-unstable-v1',
+                                                              'wlr-screencopy-unstable-v1')]
+        elif observed['returncode'] != 0 or not directory:
             errors.append(f'Cannot find installed {package} XML')
             continue
-        protocol_dir = Path(directory)
-        paths = sorted(protocol_dir.rglob('*.xml'))
+        else:
+            protocol_dir = Path(directory)
+            paths = sorted(protocol_dir.rglob('*.xml'))
         if not paths:
             errors.append(f'Cannot record installed {package} XML hashes')
         for path in paths:
@@ -237,10 +268,7 @@ def collect(build_dir: Path) -> dict:
     for name, observation in observations.items():
         if observation['returncode'] != 0:
             errors.append(f'Cannot record required {name} observation')
-    databases = (Path('/var/cache/libdnf5').glob('*/repodata/repomd.xml') if fedora
-                 else Path('/var/lib/pacman/sync').glob('*.db'))
-    repository_databases = [digest(path) for path in sorted(databases)
-                            if not fedora or os.access(path, os.R_OK)]
+    repository_databases = [digest(path) for path in sorted(databases)]
     for artifact in (api_files + supporting_api_files + protocol_xml + source_hashes
                      + repository_databases + standard_library + session_support_files):
         if artifact['sha256'] is None:
@@ -251,13 +279,13 @@ def collect(build_dir: Path) -> dict:
                 errors.append(f"Cannot hash available {package} archive {artifact['path']}")
 
     kernel = platform.release()
-    kind = 'fedora' if fedora else ('arch-wsl2' if 'microsoft' in kernel.lower() else 'linux-unqualified')
+    kind = distro if private_wlroots else ('arch-wsl2' if 'microsoft' in kernel.lower() else 'linux-unqualified')
     return {
         'schema_version': 1,
         'recorded_at': datetime.now(timezone.utc).isoformat(),
         'environment': {
             'kind': kind, 'kernel': kernel, 'architecture': platform.machine(),
-            'os_release': Path('/etc/os-release').read_text(),
+            'os_release': os_release,
             'python': platform.python_version(),
             'native_hardware_qualified': False,
             'arch_vm_qualified': False,
@@ -285,8 +313,7 @@ def collect(build_dir: Path) -> dict:
         'reproducibility': {
             'status': 'observed_inputs_not_a_rebuild_lock',
             'arch_snapshot': None,
-            'note': ('RPM versions and cached repository metadata are recorded without a fixed Fedora snapshot.'
-                     if fedora else 'Missing archive hashes and a fixed Arch snapshot remain explicit; versions alone are not a rebuild guarantee.'),
+            'note': reproducibility_note,
         },
         'errors': errors,
     }
