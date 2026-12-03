@@ -36,16 +36,22 @@ constexpr std::array xdg_keys{"XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HO
 
 struct Service {
     const char *suffix;
-    const char *binary;
+    std::array<const char *, 2> binaries;
     const char *name;
     StartupService kind;
 };
 constexpr std::array services{
-    Service{"wlr", "/usr/lib/xdg-desktop-portal-wlr", "org.freedesktop.impl.portal.desktop.wlr",
+    Service{"wlr",
+            {"/usr/lib/xdg-desktop-portal-wlr", "/usr/libexec/xdg-desktop-portal-wlr"},
+            "org.freedesktop.impl.portal.desktop.wlr",
             StartupService::capture_backend},
-    Service{"gtk", "/usr/lib/xdg-desktop-portal-gtk", "org.freedesktop.impl.portal.desktop.gtk",
+    Service{"gtk",
+            {"/usr/lib/xdg-desktop-portal-gtk", "/usr/libexec/xdg-desktop-portal-gtk"},
+            "org.freedesktop.impl.portal.desktop.gtk",
             StartupService::gtk_backend},
-    Service{"frontend", "/usr/lib/xdg-desktop-portal", "org.freedesktop.portal.Desktop",
+    Service{"frontend",
+            {"/usr/lib/xdg-desktop-portal", "/usr/libexec/xdg-desktop-portal"},
+            "org.freedesktop.portal.Desktop",
             StartupService::portal_frontend},
 };
 constexpr ServiceReport timeout_error{ServiceFailure::timeout, -ETIMEDOUT};
@@ -126,6 +132,7 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
     struct Unit {
         std::string name;
         std::string path;
+        const char *binary = nullptr;
         bool requested = false;
         std::string owner;
     };
@@ -228,7 +235,7 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
             display.c_str(), authority.c_str(), cursor_size ? cursor_size : "", 0, 0);
     }
 
-    int append_launch(sd_bus_message *message, const Service &service) const {
+    int append_launch(sd_bus_message *message) const {
         const int fixed = sd_bus_message_append(message, "ss", units[stage].name.c_str(), "fail");
         if (fixed < 0) {
             return fixed;
@@ -273,8 +280,9 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
         const int cleared = append_string_array(message, "UnsetEnvironment", unset);
         if (cleared < 0)
             return cleared;
-        const int exec = sd_bus_message_append(message, "(sv)", "ExecStart", "a(sasb)", 1,
-                                               service.binary, 1, service.binary, 0);
+        const auto *binary = units[stage].binary;
+        const int exec =
+            sd_bus_message_append(message, "(sv)", "ExecStart", "a(sasb)", 1, binary, 1, binary, 0);
         if (exec < 0) {
             return exec;
         }
@@ -309,7 +317,7 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
                     error = append_lifetime(message.get());
                     break;
                 case Step::launch:
-                    error = append_launch(message.get(), services[stage]);
+                    error = append_launch(message.get());
                     break;
                 case Step::pid:
                     error = sd_bus_message_append(message.get(), "s", owner);
@@ -421,8 +429,19 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
                 if (step == Step::check_owners) {
                     result = next_owner_check();
                 } else if (step == Step::unowned) {
-                    if (access(service.binary, X_OK) < 0) {
-                        const int error = errno;
+                    int error = ENOENT;
+                    for (const auto *binary : service.binaries) {
+                        if (access(binary, X_OK) == 0) {
+                            units[stage].binary = binary;
+                            error = 0;
+                            break;
+                        }
+                        error = errno;
+                        if (error != ENOENT) {
+                            break;
+                        }
+                    }
+                    if (error != 0) {
                         result = {error == ENOENT ? ServiceFailure::missing
                                                   : ServiceFailure::activation_failed,
                                   -error};

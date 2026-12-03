@@ -41,30 +41,34 @@ constexpr std::array xdg_keys{"XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HO
 struct Portal {
     const char *suffix;
     const char *name;
-    const char *binary;
+    std::array<const char *, 2> binaries;
 };
 constexpr std::array portals{
-    Portal{"-wlr.service", "org.freedesktop.impl.portal.desktop.wlr",
-           "/usr/lib/xdg-desktop-portal-wlr"},
-    Portal{"-gtk.service", "org.freedesktop.impl.portal.desktop.gtk",
-           "/usr/lib/xdg-desktop-portal-gtk"},
-    Portal{"-frontend.service", "org.freedesktop.portal.Desktop", "/usr/lib/xdg-desktop-portal"},
+    Portal{"-wlr.service",
+           "org.freedesktop.impl.portal.desktop.wlr",
+           {"/usr/lib/xdg-desktop-portal-wlr", "/usr/libexec/xdg-desktop-portal-wlr"}},
+    Portal{"-gtk.service",
+           "org.freedesktop.impl.portal.desktop.gtk",
+           {"/usr/lib/xdg-desktop-portal-gtk", "/usr/libexec/xdg-desktop-portal-gtk"}},
+    Portal{"-frontend.service",
+           "org.freedesktop.portal.Desktop",
+           {"/usr/lib/xdg-desktop-portal", "/usr/libexec/xdg-desktop-portal"}},
 };
 
 int portal_binary_errno = 0;
 unsigned portal_binary_checks = 0;
+bool portal_uses_libexec = false;
 } // namespace
 
 extern "C" int __real_access(const char *path, int mode);
 extern "C" int __wrap_access(const char *path, int mode) {
     for (const auto &portal : portals) {
-        if (std::string_view(path) == portal.binary && mode == X_OK) {
-            ++portal_binary_checks;
-            if (portal_binary_errno == 0) {
-                return 0;
+        for (std::size_t index = 0; index < portal.binaries.size(); ++index) {
+            if (std::string_view(path) == portal.binaries[index] && mode == X_OK) {
+                ++portal_binary_checks;
+                errno = portal_uses_libexec && index == 0 ? ENOENT : portal_binary_errno;
+                return errno == 0 ? 0 : -1;
             }
-            errno = portal_binary_errno;
-            return -1;
         }
     }
     return __real_access(path, mode);
@@ -108,6 +112,7 @@ class PortalActivationTest : public testing::Test {
         RecordProperty("requirement", "spec-3.2-portal-activation-ownership");
         portal_binary_errno = 0;
         portal_binary_checks = 0;
+        portal_uses_libexec = false;
         ASSERT_TRUE(loop);
         ASSERT_TRUE(connect(client));
         ASSERT_TRUE(connect(manager));
@@ -310,7 +315,7 @@ class PortalActivationTest : public testing::Test {
         if (chosen == portals.end()) {
             return -EINVAL;
         }
-        bool environment = false, unset_environment = false;
+        bool environment = false, unset_environment = false, executable = false;
         bool graphical_wants = false, graphical_after = false, bound_to_session = false;
         int entry = 0;
         while ((entry = sd_bus_message_enter_container(message, 'r', "sv")) > 0) {
@@ -325,6 +330,20 @@ class PortalActivationTest : public testing::Test {
                     return -EINVAL;
                 }
                 (unset ? unset_environment : environment) = true;
+            } else if (std::string_view(key) == "ExecStart") {
+                const char *binary = nullptr;
+                if (sd_bus_message_enter_container(message, 'v', "a(sasb)") <= 0 ||
+                    sd_bus_message_enter_container(message, 'a', "(sasb)") <= 0 ||
+                    sd_bus_message_enter_container(message, 'r', "sasb") <= 0 ||
+                    sd_bus_message_read(message, "s", &binary) <= 0 ||
+                    sd_bus_message_skip(message, "asb") < 0 ||
+                    sd_bus_message_exit_container(message) < 0 ||
+                    sd_bus_message_exit_container(message) < 0 ||
+                    sd_bus_message_exit_container(message) < 0) {
+                    return -EINVAL;
+                }
+                EXPECT_STREQ(binary, chosen->binaries[portal_uses_libexec ? 1 : 0]);
+                executable = true;
             } else if (std::string_view(key) == "Wants" || std::string_view(key) == "After" ||
                        std::string_view(key) == "BindsTo") {
                 const char *target = nullptr;
@@ -361,6 +380,7 @@ class PortalActivationTest : public testing::Test {
         }
         EXPECT_TRUE(environment);
         EXPECT_TRUE(unset_environment);
+        EXPECT_TRUE(executable);
         EXPECT_TRUE(bound_to_session);
         EXPECT_TRUE(graphical_wants);
         EXPECT_TRUE(graphical_after);
@@ -529,9 +549,18 @@ TEST_F(PortalActivationTest, DistinguishesMissingPortalBinaryFromAnInaccessibleB
         EXPECT_TRUE(activation->stop());
         activation.reset();
     }
-    EXPECT_EQ(portal_binary_checks, 2U);
+    EXPECT_EQ(portal_binary_checks, 3U);
     EXPECT_TRUE(units.empty());
     EXPECT_TRUE(stopped.empty());
+}
+
+TEST_F(PortalActivationTest, LaunchesPortalExecutablesFromLibexec) {
+    portal_uses_libexec = true;
+    start();
+    ASSERT_TRUE(outcome);
+    EXPECT_EQ(outcome->second.failure, ServiceFailure::none);
+    EXPECT_EQ(started.size(), portals.size());
+    EXPECT_EQ(portal_binary_checks, 2 * portals.size());
 }
 
 TEST_F(PortalActivationTest, VerifiesAllOwnedPortalUnitsAndWaitsForThemToStop) {

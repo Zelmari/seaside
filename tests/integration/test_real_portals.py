@@ -16,11 +16,16 @@ def run(fixture, routing, package_root, receiver=None, native_client=None, no_ou
         require_tools=False):
     lib = package_root / "lib"
     data = package_root / "share"
+
+    def program(name):
+        path = lib / name
+        return path if path.is_file() else package_root / "libexec" / name
+
     definitions = [
-        ("permissions", lib / "xdg-permission-store", "org.freedesktop.impl.portal.PermissionStore"),
-        ("wlr", lib / "xdg-desktop-portal-wlr", "org.freedesktop.impl.portal.desktop.wlr"),
-        ("gtk", lib / "xdg-desktop-portal-gtk", "org.freedesktop.impl.portal.desktop.gtk"),
-        ("frontend", lib / "xdg-desktop-portal", "org.freedesktop.portal.Desktop"),
+        ("permissions", program("xdg-permission-store"), "org.freedesktop.impl.portal.PermissionStore"),
+        ("wlr", program("xdg-desktop-portal-wlr"), "org.freedesktop.impl.portal.desktop.wlr"),
+        ("gtk", program("xdg-desktop-portal-gtk"), "org.freedesktop.impl.portal.desktop.gtk"),
+        ("frontend", program("xdg-desktop-portal"), "org.freedesktop.portal.Desktop"),
     ]
     grim = package_root / "bin/grim"
     wireplumber = package_root / "bin/wireplumber"
@@ -31,7 +36,7 @@ def run(fixture, routing, package_root, receiver=None, native_client=None, no_ou
         required.append(wireplumber)
     missing = [str(binary) for binary in required if not binary.is_file()]
     if missing:
-        print(f"Real portal checks need the installed Arch tools {', '.join(missing)}")
+        print(f"Real portal checks need the installed tools {', '.join(missing)}")
         return 1 if require_tools else 77
     with tempfile.TemporaryDirectory(prefix="seaside-portals-") as name:
         root = Path(name)
@@ -216,9 +221,9 @@ context.modules = [
             if receiver:
                 print("Real headless portal monitor, window updates and target closure PASS")
             elif no_outputs:
-                print("Real Arch portal monitor and window readiness with zero outputs PASS")
+                print("Real portal monitor and window readiness with zero outputs PASS")
             else:
-                print("Real Arch portal readiness and grim capture PASS")
+                print("Real portal readiness and grim capture PASS")
             return 0
         except (OSError, RuntimeError, struct.error, subprocess.SubprocessError) as error:
             print(error, file=sys.stderr)
