@@ -112,6 +112,38 @@ Part 7 and Part 9 trials exercise clipboard transfers, portal video streams,
 monitor sleep and wake, and typing across a VT switch. Each runner prints the
 directory containing its guest log and results.
 
+## Build and install on Fedora 45
+
+Install the native toolchain, libraries, and session tools.
+
+```sh
+sudo dnf install gcc gcc-c++ git meson ninja-build pkgconf-pkg-config python3 rust cargo clang \
+  clang-tools-extra gdb patch glslang vulkan-headers hwdata-devel libevdev-devel \
+  wayland-devel wayland-protocols-devel wlr-protocols-devel pixman-devel libdrm-devel \
+  libinput-devel gtest-devel tomlplusplus-devel json-devel libxkbcommon-devel libXau-devel \
+  systemd-devel pipewire-devel libpng-devel turbojpeg-devel libwebp-devel pango-devel \
+  glib2-devel libdisplay-info-devel libliftoff-devel libseat-devel libglvnd-devel \
+  mesa-libgbm-devel vulkan-loader-devel lcms2-devel libxcb-devel xcb-util-wm-devel \
+  xcb-util-errors-devel xcb-util-renderutil-devel xcb-util-cursor-devel \
+  xorg-x11-server-Xwayland-devel foot wofi grim slurp wl-clipboard xdg-utils \
+  desktop-file-utils dbus-daemon pipewire wireplumber xdg-desktop-portal-wlr xdg-desktop-portal-gtk
+```
+
+From the source checkout, prepare the bridge, build Seaside and install the
+build into Fedora's system paths.
+
+```sh
+tools/prepare-xwayland-bridge
+meson setup build --prefix=/usr --sysconfdir=/etc --libdir=lib64 --libexecdir=libexec --buildtype=release
+tools/run-tests --build-dir build
+sudo meson install -C build --no-rebuild
+```
+
+Sign in on the active local virtual console and start `seaside` in the
+foreground. Fedora's console login can report `/dev/pts/N` for its registered
+VT proxy. Follow the [session instructions](USER_GUIDE.md#start-and-exit)
+for display and renderer setup.
+
 ## Build in a clean Arch chroot
 
 Use Arch's `devtools` and a fresh root with `base-devel` for a package
