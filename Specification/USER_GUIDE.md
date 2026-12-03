@@ -70,6 +70,10 @@ In a VirtualBox guest with 3D acceleration disabled, run
 `WLR_RENDERER=pixman seaside` from the TTY. Pixman renders the desktop on the
 CPU. The virtual display still needs a usable DRM cursor plane.
 
+On Fedora 45's default KMS console, run `kmscon-launch-gui seaside` in the
+foreground so kmscon can release the display. In a VirtualBox guest with 3D
+acceleration disabled, run `kmscon-launch-gui env WLR_RENDERER=pixman seaside`.
+
 At startup, expect a black desktop with no windows. A panel is optional. Press **Super+Enter** to open `foot`.
 In that terminal, run `seasidectl status` to confirm the session is ready or
 `seasidectl exit` to return to the same logged-in TTY. Close or save your work

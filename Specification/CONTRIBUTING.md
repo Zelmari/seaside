@@ -139,9 +139,9 @@ tools/run-tests --build-dir build
 sudo meson install -C build --no-rebuild
 ```
 
-Sign in on the active local virtual console and start `seaside` in the
-foreground. Fedora's console login can report `/dev/pts/N` for its registered
-VT proxy. Follow the [session instructions](USER_GUIDE.md#start-and-exit)
+Sign in on the active local virtual console and start
+`kmscon-launch-gui seaside` in the foreground on Fedora's default KMS
+console. Follow the [session instructions](USER_GUIDE.md#start-and-exit)
 for display and renderer setup.
 
 ## Build in a clean Arch chroot

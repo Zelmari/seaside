@@ -1719,7 +1719,8 @@ int main(int argc, char **argv) try {
     const std::string runtime = "/run/user/" + std::to_string(getuid());
     const char *runtime_env = std::getenv("XDG_RUNTIME_DIR");
     if (!runtime_env || runtime != runtime_env) {
-        std::fputs("seaside FAIL: the login has no standard systemd user runtime directory\n", stderr);
+        std::fputs("seaside FAIL: the login has no standard systemd user runtime directory\n",
+                   stderr);
         return EXIT_FAILURE;
     }
     const char *home = std::getenv("HOME");
