@@ -1,12 +1,13 @@
 # Seaside
 
-Seaside is a Wayland compositor for Arch Linux. It starts from a logged-in
+Seaside is a Wayland compositor for Linux. It starts from a logged-in
 Linux console and provides tiling or floating windows, workspaces, live TOML
 configuration, and the `seasidectl` command-line client. Dwindle is the default
 tiling layout. Scrolling columns are also available. You can add your own
 Wayland panel or keep the default empty desktop.
 
-Stable releases are available for Arch Linux. An Arch VirtualBox guest has
+The release page provides x86-64 packages for Arch Linux, Ubuntu 26.04 LTS,
+and Fedora 45. An Arch VirtualBox guest has
 verified TTY startup, two-display window management, fullscreen pointer-lock
 recovery, hidden-workspace automation, virtual display power, and portal
 capture.
@@ -47,6 +48,25 @@ again from the TTY to use the new version. Pacman keeps your user configuration.
 [Release notes](https://github.com/Zelmari/seaside/releases) ·
 [System requirements](Specification/USER_GUIDE.md#install-on-arch) ·
 [Build from source](Specification/USER_GUIDE.md#build-and-install-from-source)
+
+## Install or upgrade on Ubuntu or Fedora
+
+Download the package for your distribution and `SHA256SUMS` from the same
+[release](https://github.com/Zelmari/seaside/releases/latest). On Ubuntu,
+also download the release's `grim` and `xdg-desktop-portal-wlr` backports.
+In the download directory, verify the files and run the command for your
+distribution.
+
+```sh
+sha256sum --check --strict --ignore-missing SHA256SUMS
+# Ubuntu 26.04 LTS
+sudo apt install ./seaside_*_amd64.deb ./grim_*_amd64.deb ./xdg-desktop-portal-wlr_*_amd64.deb
+# Fedora 45
+sudo dnf install ./seaside-*.fc45.x86_64.rpm
+```
+
+On Fedora's KMS console, start Seaside with `kmscon-launch-gui seaside`.
+[Console and renderer setup](Specification/USER_GUIDE.md#start-and-exit)
 
 ## Start a session
 

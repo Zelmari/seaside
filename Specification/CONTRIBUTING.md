@@ -144,6 +144,9 @@ Sign in on the active local virtual console and start
 console. Follow the [session instructions](USER_GUIDE.md#start-and-exit)
 for display and renderer setup.
 
+To create a Fedora RPM from the compiled release tree, install `rpm-build`
+and run `packaging/fedora/build-package build OUTPUT_DIRECTORY`.
+
 ## Build and install on Ubuntu 26.04 LTS
 
 Install the build and desktop dependencies with APT.
@@ -187,11 +190,17 @@ VMSVGA, use the Pixman renderer for the TTY trial.
 ```sh
 tools/prepare-xwayland-bridge
 tools/prepare-xwayland-bridge --check
-meson setup build --prefix=/usr --sysconfdir=/etc --buildtype=debugoptimized
+meson setup build --prefix=/usr --sysconfdir=/etc --libexecdir=libexec --buildtype=debugoptimized
 tools/run-tests --build-dir build --jobs 4
 sudo meson install -C build --no-rebuild
 WLR_RENDERER=pixman seaside
 ```
+
+To create a Seaside DEB, configure the same build with
+`--libdir="lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)"`, compile it, then
+run `packaging/ubuntu/build-package build OUTPUT_DIRECTORY`. For a release,
+provide the runtime backports from `packaging/ubuntu/prepare-runtime` alongside
+the Seaside package.
 
 ## Build in a clean Arch chroot
 

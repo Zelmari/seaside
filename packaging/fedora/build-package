@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+    printf 'Usage: %s BUILD_DIRECTORY OUTPUT_DIRECTORY\n' "$0" >&2
+    exit 2
+fi
+
+source /etc/os-release
+if [[ $ID != fedora || $VERSION_ID != 45 ]]; then
+    printf 'Build this package on Fedora 45.\n' >&2
+    exit 1
+fi
+
+recipe=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/seaside.spec
+build=$(realpath -- "$1")
+output=$(realpath -m -- "$2")
+version=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' \
+    < "$build/meson-info/intro-projectinfo.json")
+mkdir -p -- "$output"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/payload" "$work/SOURCES"
+
+meson install -C "$build" --no-rebuild --destdir "$work/payload"
+tar -C "$work/payload" -cf "$work/SOURCES/seaside-payload.tar" .
+rpmbuild -bb --define "_topdir $work" --define "seaside_version $version" "$recipe"
+find "$work/RPMS" -type f -name 'seaside-*.rpm' -exec install -m644 -t "$output" -- {} +

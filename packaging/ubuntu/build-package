@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+    printf 'Usage: %s BUILD_DIRECTORY OUTPUT_DIRECTORY\n' "$0" >&2
+    exit 2
+fi
+
+source /etc/os-release
+if [[ $ID != ubuntu || $VERSION_ID != 26.04 ]]; then
+    printf 'Build this package on Ubuntu 26.04.\n' >&2
+    exit 1
+fi
+
+build=$(realpath -- "$1")
+output=$(realpath -m -- "$2")
+version=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' \
+    < "$build/meson-info/intro-projectinfo.json")
+mkdir -p -- "$output"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+
+stage=$work/debian/seaside
+meson install -C "$build" --no-rebuild --destdir "$stage"
+multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+library_dir="$stage/usr/lib/$multiarch/seaside"
+if [[ ! -f $library_dir/libseaside-wlroots-0.20.so || ! -x $stage/usr/bin/seaside ||
+      ! -x $stage/usr/libexec/seaside/seaside-xwayland-satellite ]]; then
+    printf 'Configure the build with the /usr prefix, Ubuntu multiarch libdir and libexecdir=libexec.\n' >&2
+    exit 1
+fi
+
+install -m644 "$stage/usr/share/licenses/seaside/LICENSE" "$stage/usr/share/doc/seaside/copyright"
+mkdir -p "$stage/DEBIAN"
+printf '%s\n' /etc/xdg/xdg-desktop-portal-wlr/Seaside > "$stage/DEBIAN/conffiles"
+cat > debian/control <<'CONTROL'
+Source: seaside
+
+Package: seaside
+Architecture: any
+CONTROL
+
+dependencies=$(dpkg-shlibdeps -O -xseaside -l"$library_dir" \
+    -e"$stage/usr/bin/seaside" -e"$stage/usr/bin/seasidectl" \
+    -e"$stage/usr/libexec/seaside/seaside-xwayland-satellite" \
+    -e"$library_dir/libseaside-wlroots-0.20.so")
+dependencies=${dependencies#shlibs:Depends=}
+cat > "$stage/DEBIAN/control" <<CONTROL
+Package: seaside
+Version: $version-1~ubuntu26.04
+Architecture: $(dpkg --print-architecture)
+Maintainer: Zelmari <240836003+Zelmari@users.noreply.github.com>
+Section: x11
+Priority: optional
+Homepage: https://github.com/Zelmari/seaside
+Depends: $dependencies, dbus-user-session, fonts-dejavu-mono, foot, grim (>= 1.5.0), libgl1-mesa-dri, pipewire-audio, polkitd, rtkit, slurp, wireplumber, wl-clipboard, wofi, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-desktop-portal-wlr (>= 0.8.4), xdg-utils, xwayland
+Description: TTY-launched Wayland compositor
+ Seaside provides tiling and floating windows, workspaces, live TOML
+ configuration and the seasidectl command-line client.
+CONTROL
+dpkg-deb --root-owner-group --build "$stage" "$output"
