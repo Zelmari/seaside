@@ -78,7 +78,8 @@ xau = dependency('xau', method: 'pkg-config')
 systemd = dependency('libsystemd', method: 'pkg-config')
 pipewire = dependency('libpipewire-0.3', method: 'pkg-config', include_type: 'system')
 libpng = dependency('libpng')
-turbojpeg = dependency('libturbojpeg', version: '>=3.0.0')
+turbojpeg = dependency('libturbojpeg', version: '>=2.1.0')
+jpeg_cpp_args = turbojpeg.version().version_compare('>=3.0.0') ? ['-DSEASIDE_TURBOJPEG3'] : []
 libwebp = dependency('libwebp')
 pangocairo = dependency('pangocairo', include_type: 'system')
 glib = dependency('glib-2.0', include_type: 'system')
@@ -274,6 +275,7 @@ core = static_library(
    'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'] + blur_gpu_sources,
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib] + gles_dependencies,
+  cpp_args: jpeg_cpp_args,
   link_with: work_foundation,
   install: false,
 )

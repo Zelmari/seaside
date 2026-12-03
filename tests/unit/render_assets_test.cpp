@@ -52,15 +52,14 @@ TEST(Wallpaper, JpegUsesOpaqueBgraAndRejectsTruncatedEntropyData) {
     test::Directory directory;
     const auto path = directory.path() / "blue.jpg";
     const std::array<std::uint8_t, 4> pixel{224, 16, 8, 255};
-    std::unique_ptr<void, decltype(&tj3Destroy)> encoder(tj3Init(TJINIT_COMPRESS), tj3Destroy);
+    std::unique_ptr<void, decltype(&tjDestroy)> encoder(tjInitCompress(), tjDestroy);
     ASSERT_TRUE(encoder);
-    ASSERT_EQ(tj3Set(encoder.get(), TJPARAM_SUBSAMP, TJSAMP_444), 0);
-    ASSERT_EQ(tj3Set(encoder.get(), TJPARAM_QUALITY, 95), 0);
     unsigned char *encoded = nullptr;
-    std::size_t encoded_size = 0;
-    ASSERT_EQ(
-        tj3Compress8(encoder.get(), pixel.data(), 1, 0, 1, TJPF_BGRA, &encoded, &encoded_size), 0);
-    std::unique_ptr<unsigned char, decltype(&tj3Free)> bytes(encoded, tj3Free);
+    unsigned long encoded_size = 0;
+    ASSERT_EQ(tjCompress2(encoder.get(), pixel.data(), 1, 0, 1, TJPF_BGRA, &encoded, &encoded_size,
+                          TJSAMP_444, 95, 0),
+              0);
+    std::unique_ptr<unsigned char, decltype(&tjFree)> bytes(encoded, tjFree);
     write_bytes(path, std::span(bytes.get(), encoded_size));
     const auto image = decode_wallpaper(path);
     ASSERT_TRUE(image);

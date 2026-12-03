@@ -122,6 +122,7 @@ bool decode_png(std::span<const std::uint8_t> bytes, PixelImage &result) {
 }
 
 bool decode_jpeg(std::span<const std::uint8_t> bytes, PixelImage &result) {
+#ifdef SEASIDE_TURBOJPEG3
     std::unique_ptr<void, decltype(&tj3Destroy)> decoder(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
     if (!decoder || tj3Set(decoder.get(), TJPARAM_STOPONWARNING, 1) != 0 ||
         tj3DecompressHeader(decoder.get(), bytes.data(), bytes.size()) != 0 ||
@@ -131,6 +132,19 @@ bool decode_jpeg(std::span<const std::uint8_t> bytes, PixelImage &result) {
     }
     return tj3Decompress8(decoder.get(), bytes.data(), bytes.size(), result.pixels.data(),
                           result.width * 4, TJPF_BGRA) == 0;
+#else
+    std::unique_ptr<void, decltype(&tjDestroy)> decoder(tjInitDecompress(), tjDestroy);
+    int width = 0, height = 0, subsampling = 0, colorspace = 0;
+    if (!decoder ||
+        tjDecompressHeader3(decoder.get(), bytes.data(), bytes.size(), &width, &height,
+                            &subsampling, &colorspace) != 0 ||
+        !allocate(result, static_cast<unsigned>(width), static_cast<unsigned>(height))) {
+        return false;
+    }
+    return tjDecompress2(decoder.get(), bytes.data(), bytes.size(), result.pixels.data(),
+                         result.width, result.width * 4, result.height, TJPF_BGRA,
+                         TJFLAG_STOPONWARNING) == 0;
+#endif
 }
 
 bool decode_webp(std::span<const std::uint8_t> bytes, PixelImage &result) {
