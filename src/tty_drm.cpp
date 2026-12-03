@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <systemd/sd-login.h>
 #include <time.h>
 #include <type_traits>
 #include <unistd.h>
@@ -632,12 +633,49 @@ static bool primary_card_path(const char *path) {
            minor(info.st_rdev) < 64;
 }
 
+static bool active_console_proxy(const char *tty) noexcept {
+    char *id = nullptr;
+    if (sd_pid_get_session(0, &id) < 0) {
+        return false;
+    }
+    const std::unique_ptr<char, decltype(&free)> session(id, free);
+    unsigned vt = 0;
+    if (sd_session_get_vt(id, &vt) < 0 || vt == 0 || sd_session_is_active(id) <= 0 ||
+        sd_session_is_remote(id) != 0) {
+        return false;
+    }
+
+    char *name = nullptr;
+    if (sd_session_get_tty(id, &name) < 0) {
+        return false;
+    }
+    const std::unique_ptr<char, decltype(&free)> session_tty(name, free);
+    if (strcmp(tty, name) != 0) {
+        return false;
+    }
+
+    char *type = nullptr;
+    if (sd_session_get_type(id, &type) < 0) {
+        return false;
+    }
+    const std::unique_ptr<char, decltype(&free)> session_type(type, free);
+    return strcmp(type, "tty") == 0;
+}
+
 bool TtyDrm::active_console() noexcept {
     char path[64];
     struct vt_stat active = {};
     static const char prefix[] = "/dev/tty";
-    if (ttyname_r(STDIN_FILENO, path, sizeof(path)) != 0 ||
-        strncmp(path, prefix, sizeof(prefix) - 1) != 0) {
+    static const char proxy_prefix[] = "/dev/pts/";
+    if (ttyname_r(STDIN_FILENO, path, sizeof(path)) != 0 || tcgetpgrp(STDIN_FILENO) != getpgrp()) {
+        return false;
+    }
+    // Some console login programs proxy the VT through a PTY. Only accept the
+    // proxy that logind registered for this process's active local VT session.
+    if (strncmp(path, proxy_prefix, sizeof(proxy_prefix) - 1) == 0) {
+        return active_console_proxy(path + sizeof("/dev/") - 1);
+    }
+    if (strncmp(path, prefix, sizeof(prefix) - 1) != 0) {
         return false;
     }
     const char *digits = path + sizeof(prefix) - 1;
@@ -646,8 +684,8 @@ bool TtyDrm::active_console() noexcept {
     }
     errno = 0;
     const unsigned long vt = strtoul(digits, nullptr, 10);
-    return errno == 0 && vt > 0 && tcgetpgrp(STDIN_FILENO) == getpgrp() &&
-           ioctl(STDIN_FILENO, VT_GETSTATE, &active) == 0 && vt == active.v_active;
+    return errno == 0 && vt > 0 && ioctl(STDIN_FILENO, VT_GETSTATE, &active) == 0 &&
+           vt == active.v_active;
 }
 
 static bool wait_for_active_seat(TtyDrmState *drm, struct wl_event_loop *loop) {
