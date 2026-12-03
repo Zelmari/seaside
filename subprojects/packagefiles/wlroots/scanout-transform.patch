@@ -37,7 +37,7 @@
  	link_args: symbols_flag,
  	link_depends: symbols_file,
  )
-@@ -178,12 +179,10 @@
+@@ -178,12 +179,15 @@
  	subdir('tinywl')
  endif
  
@@ -51,6 +51,11 @@
 -	variables: wlr_vars,
 -)
 +install_data('LICENSE', install_dir: get_option('datadir') / 'licenses/seaside/wlroots')
++
++seaside_wlr_protocol_sources = {}
++foreach name : ['wlr-layer-shell-unstable-v1', 'wlr-screencopy-unstable-v1']
++	seaside_wlr_protocol_sources += {name: files('protocol' / protocols[name])[0]}
++endforeach
 +
 +# Expose the exact inputs used by this build for binary redistribution notices.
 +seaside_notice_sources = files('xcursor/xcursor.c', 'xcursor/wlr_xcursor.c', 'include/xcursor/cursor_data.h')

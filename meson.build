@@ -55,7 +55,16 @@ wayland_server = dependency('wayland-server')
 wayland_client = dependency('wayland-client')
 wayland_protocols = dependency('wayland-protocols')
 wayland_protocol_dir = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir').replace('//', '/')
-wlr_protocols = dependency('wlr-protocols', method: 'pkg-config')
+wlr_protocols = dependency('wlr-protocols', method: 'pkg-config', required: false)
+if wlr_protocols.found()
+  wlr_protocol_dir = wlr_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable'
+  layer_xml = wlr_protocol_dir / 'wlr-layer-shell-unstable-v1.xml'
+  legacy_capture_xml = wlr_protocol_dir / 'wlr-screencopy-unstable-v1.xml'
+else
+  bundled_protocols = private_wlroots.get_variable('seaside_wlr_protocol_sources')
+  layer_xml = bundled_protocols['wlr-layer-shell-unstable-v1']
+  legacy_capture_xml = bundled_protocols['wlr-screencopy-unstable-v1']
+endif
 pixman = dependency('pixman-1')
 libdrm = dependency('libdrm')
 libinput = dependency('libinput')
@@ -77,7 +86,6 @@ gio_unix = dependency('gio-unix-2.0', include_type: 'system')
 find_program('dbus-daemon')
 find_program('pipewire')
 wayland_scanner = find_program('wayland-scanner')
-layer_xml = wlr_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/wlr-layer-shell-unstable-v1.xml'
 layer_server = custom_target(
   'layer-shell-server-header', input: layer_xml, output: 'wlr-layer-shell-unstable-v1-protocol.h',
   command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
@@ -184,7 +192,6 @@ foreign_toplevel_client = custom_target(
   output: 'ext-foreign-toplevel-list-v1-client-protocol.h',
   command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
 )
-legacy_capture_xml = wlr_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/wlr-screencopy-unstable-v1.xml'
 legacy_capture_server = custom_target(
   'legacy-capture-server-header', input: legacy_capture_xml,
   output: 'wlr-screencopy-unstable-v1-server-protocol.h',
