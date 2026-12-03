@@ -14,7 +14,6 @@
 #include <poll.h>
 #include <spawn.h>
 #include <string>
-#include <sys/pidfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -24,6 +23,10 @@
 #include <utility>
 #include <vector>
 #include <wayland-server-core.h>
+
+extern "C" {
+#include <sys/pidfd.h>
+}
 
 extern char **environ;
 

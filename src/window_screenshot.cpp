@@ -14,9 +14,12 @@
 #include <span>
 #include <spawn.h>
 #include <string_view>
-#include <sys/pidfd.h>
 #include <sys/wait.h>
 #include <vector>
+
+extern "C" {
+#include <sys/pidfd.h>
+}
 
 extern char **environ;
 
