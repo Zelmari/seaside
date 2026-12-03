@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -60,15 +61,6 @@ extern "C" {
 #include <wlr/types/wlr_seat.h>
 }
 
-extern "C" unsigned projection_test_consumers() __attribute__((weak));
-extern "C" unsigned projection_test_releases() __attribute__((weak));
-extern "C" void projection_test_reset() __attribute__((weak));
-extern "C" void projection_test_complete_consumer() __attribute__((weak));
-extern "C" void projection_test_block_upload(bool available) __attribute__((weak));
-extern "C" void projection_test_submit_upload() __attribute__((weak));
-extern "C" void projection_test_complete_upload() __attribute__((weak));
-extern "C" void projection_fail_next_export() __attribute__((weak));
-extern "C" bool projection_failed_pass_drained() __attribute__((weak));
 extern "C" int __real_wl_event_source_remove(wl_event_source *source);
 extern "C" int __real_wl_event_source_timer_update(wl_event_source *source, int delay);
 struct wlr_scene_node;
@@ -3701,7 +3693,25 @@ enum class SyncCase { applied, cached, live_detach };
 bool run_projection_sync(const Fixture &fixture, SyncCase scenario) {
     const bool cached = scenario == SyncCase::cached;
     const bool live_detach = scenario == SyncCase::live_detach;
-    REQUIRE(projection_test_reset && projection_test_consumers && projection_test_releases);
+    // Resolve the preloaded model explicitly so optimized builds cannot fold
+    // missing weak references into null constants.
+    const auto projection_test_reset =
+        reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "projection_test_reset"));
+    const auto projection_test_consumers =
+        reinterpret_cast<unsigned (*)()>(dlsym(RTLD_DEFAULT, "projection_test_consumers"));
+    const auto projection_test_releases =
+        reinterpret_cast<unsigned (*)()>(dlsym(RTLD_DEFAULT, "projection_test_releases"));
+    const auto projection_test_complete_consumer =
+        reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "projection_test_complete_consumer"));
+    const auto projection_test_block_upload =
+        reinterpret_cast<void (*)(bool)>(dlsym(RTLD_DEFAULT, "projection_test_block_upload"));
+    const auto projection_test_submit_upload =
+        reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "projection_test_submit_upload"));
+    const auto projection_test_complete_upload =
+        reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "projection_test_complete_upload"));
+    REQUIRE(projection_test_reset && projection_test_consumers && projection_test_releases &&
+            projection_test_complete_consumer && projection_test_block_upload &&
+            projection_test_submit_upload && projection_test_complete_upload);
     projection_test_reset();
     fixture.renderer->features.timeline = true;
     seaside::StorageFd fd(memfd_create("model-syncobj", MFD_CLOEXEC));
@@ -3817,6 +3827,10 @@ bool run_projection_sync(const Fixture &fixture, SyncCase scenario) {
 // protocol, EGL, SHM upload, scene render and timeline operations are real.
 bool run_projection_drm(const Fixture &fixture) {
     const int fd = wlr_renderer_get_drm_fd(fixture.renderer);
+    const auto projection_fail_next_export =
+        reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "projection_fail_next_export"));
+    const auto projection_failed_pass_drained =
+        reinterpret_cast<bool (*)()>(dlsym(RTLD_DEFAULT, "projection_failed_pass_drained"));
     REQUIRE(projection_fail_next_export && projection_failed_pass_drained);
     REQUIRE(fd >= 0 && fixture.renderer->features.timeline);
     REQUIRE(wlr_linux_drm_syncobj_manager_v1_create(fixture.display, 1, fd));
