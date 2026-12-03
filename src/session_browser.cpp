@@ -203,10 +203,12 @@ BrowserEntry inspect_requested_browser(const char *requested) {
         return inspect_browser_entry(requested);
 
     auto firefox = inspect_browser_entry("firefox.desktop");
-    if (!firefox.supported.front()) {
-        auto namespaced = inspect_browser_entry("org.mozilla.firefox.desktop");
-        if (namespaced.supported.front())
-            return namespaced;
+    if (firefox.supported.front())
+        return firefox;
+    for (const auto *id : {"org.mozilla.firefox.desktop", "firefox_firefox.desktop"}) {
+        auto packaged = inspect_browser_entry(id);
+        if (packaged.supported.front())
+            return packaged;
     }
     return firefox;
 }
