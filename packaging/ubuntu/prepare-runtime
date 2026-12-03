@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 ]]; then
+    echo "Usage: $0 OUTPUT_DIR" >&2
+    exit 2
+fi
+
+output=$(realpath -m -- "$1")
+mkdir -p -- "$output"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+architecture=$(dpkg --print-architecture)
+
+build() {
+    local name=$1 version=$2 revision=$3 url=$4 executable=$5 extra_dependencies=$6
+    local source="$work/$name" stage="$work/stage-$name"
+    git clone --depth 1 --branch "v$version" "$url" "$source"
+    if [[ $(git -C "$source" rev-parse HEAD) != "$revision" ]]; then
+        echo "Unexpected source revision for $name" >&2
+        return 1
+    fi
+    meson setup "$source/build" "$source" --prefix=/usr --libexecdir=libexec --sysconfdir=/etc --buildtype=release
+    meson compile -C "$source/build"
+    meson install -C "$source/build" --no-rebuild --destdir "$stage"
+    install -Dm644 "$source/LICENSE" "$stage/usr/share/doc/$name/copyright"
+
+    mkdir -p debian "$stage/DEBIAN"
+    printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$name" "$name" > debian/control
+    local dependencies
+    dependencies=$(dpkg-shlibdeps -O -e"$stage/$executable")
+    dependencies=${dependencies#shlibs:Depends=}
+    cat > "$stage/DEBIAN/control" <<CONTROL
+Package: $name
+Version: $version-0seaside1
+Architecture: $architecture
+Maintainer: Seaside <seaside@localhost>
+Depends: $dependencies$extra_dependencies
+Description: $name runtime backport for Ubuntu Seaside
+CONTROL
+    dpkg-deb --root-owner-group --build "$stage" "$output"
+}
+
+build grim 1.5.0 b7a99854e46945db9f50ba8d2417ac42321173d1 \
+    https://gitlab.freedesktop.org/emersion/grim.git usr/bin/grim ''
+build xdg-desktop-portal-wlr 0.8.4 34153094662acd713241ca6cbbb20003ef67da5f \
+    https://github.com/emersion/xdg-desktop-portal-wlr.git usr/libexec/xdg-desktop-portal-wlr \
+    ', xdg-desktop-portal, pipewire, grim, wofi'
