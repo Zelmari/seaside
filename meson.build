@@ -692,10 +692,16 @@ install_data(bridge_patches,
   install_dir: get_option('datadir') / 'doc' / 'seaside' / 'xwayland-bridge')
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses' / 'seaside')
 wlroots_license_dir = get_option('datadir') / 'licenses/seaside/wlroots'
+wayland_protocol_dir = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir')
+wayland_protocol_copyright = fs.parent(wayland_protocol_dir) / 'doc/wayland-protocols/copyright'
+wlroots_notice_sources = private_wlroots.get_variable('seaside_notice_sources')
+if fs.is_file(wayland_protocol_copyright)
+  wlroots_notice_sources += files(wayland_protocol_copyright)
+endif
 configure_file(
-  input: private_wlroots.get_variable('seaside_notice_sources'),
+  input: wlroots_notice_sources,
   output: 'THIRD-PARTY.txt',
-  command: [python, files('packaging/wlroots/notices.py'), '@INPUT@'],
+  command: [python, files('packaging/wlroots/notices.py'), '--protocol-dir', wayland_protocol_dir, '@INPUT@'],
   capture: true, install_dir: wlroots_license_dir,
 )
 install_data('packaging/wlroots/HWDATA.txt', 'packaging/wlroots/LGPL-2.1.txt',
