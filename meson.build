@@ -10,7 +10,7 @@ project(
 )
 
 if host_machine.system() != 'linux'
-  error('Seaside targets Arch Linux; use a Linux build environment.')
+  error('Seaside requires a Linux build environment.')
 endif
 
 fs = import('fs')

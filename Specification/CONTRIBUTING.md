@@ -1,15 +1,15 @@
 # Build, test, and contribute
 
-Use an Arch Linux development environment for the GCC C++23, Meson and Ninja
-build. Work from the root of a Git checkout. The package recipe declares the
+Use a Linux development environment with GCC C++23, Meson and Ninja. Work
+from the root of a Git checkout. The Arch package recipe declares the
 runtime libraries and commands, build dependencies, and test dependencies.
 The [package build instructions](USER_GUIDE.md#build-and-install-from-source)
 prepare those dependencies on Arch. A development build also uses the
 private X11 bridge. The preparation command below downloads the
 pinned upstream source and locked Rust dependencies, applies Seaside’s
 clipboard and tearing-control patches, and caches the executable for use across build directories.
-Install `rust`, `clang`, `patch`, `libxcb` and `xcb-util-cursor` to build it.
-GDB is useful for interactive debugging.
+On Arch, install `rust`, `clang`, `patch`, `libxcb` and `xcb-util-cursor` to
+build it. GDB is useful for interactive debugging.
 
 ## Build and test
 
@@ -27,9 +27,9 @@ To supply an already-prepared copy in another location, pass
 `-Dxwayland_bridge=/absolute/path/to/seaside-xwayland-satellite` to Meson.
 Use `meson setup --reconfigure build` when changing
 options in an existing build directory. Meson resolves system dependencies
-locally and uses `wrap_mode=nodownload`. The installed session workflow starts
-from the Arch package so it can use the package-owned wallpaper and portal
-configuration. [Install and run](USER_GUIDE.md#install-on-arch)
+locally and uses `wrap_mode=nodownload`. The Arch package and the Ubuntu
+source installation below install the default wallpaper and portal
+configuration. [Install and run on Arch](USER_GUIDE.md#install-on-arch)
 
 The compositor and its fixtures link a private wlroots 0.20.2 with the scene
 transform-feedback patch in `subprojects/packagefiles`. Meson verifies and
@@ -143,6 +143,55 @@ Sign in on the active local virtual console and start
 `kmscon-launch-gui seaside` in the foreground on Fedora's default KMS
 console. Follow the [session instructions](USER_GUIDE.md#start-and-exit)
 for display and renderer setup.
+
+## Build and install on Ubuntu 26.04 LTS
+
+Install the build and desktop dependencies with APT.
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends \
+  git build-essential meson ninja-build pkg-config rustc cargo clang clang-format clang-tidy \
+  wayland-protocols libwayland-dev libdrm-dev libpixman-1-dev libxkbcommon-dev \
+  libdisplay-info-dev libliftoff-dev libseat-dev libudev-dev libevdev-dev libinput-dev \
+  libsystemd-dev hwdata libegl-dev libgles-dev libgbm-dev libvulkan-dev glslang-tools liblcms2-dev \
+  libxcb1-dev libxcb-composite0-dev libxcb-ewmh-dev libxcb-icccm4-dev libxcb-render0-dev \
+  libxcb-res0-dev libxcb-xfixes0-dev libxcb-errors-dev libxcb-dri3-dev libxcb-present-dev \
+  libxcb-render-util0-dev libxcb-shm0-dev libxcb-xinput-dev libxcb-cursor-dev libxau-dev \
+  libgtest-dev libtomlplusplus-dev nlohmann-json3-dev libpipewire-0.3-dev libpng-dev \
+  libturbojpeg0-dev libwebp-dev libpango1.0-dev libglib2.0-dev desktop-file-utils \
+  xwayland foot wofi grim slurp wl-clipboard xdg-utils dbus-user-session pipewire wireplumber \
+  xdg-desktop-portal-wlr xdg-desktop-portal-gtk
+```
+
+The Ubuntu 26.04 packages `grim` 1.4 and `xdg-desktop-portal-wlr` 0.8.1
+need updates for hidden-window PNG capture and PipeWire 1.6 screen sharing,
+respectively. If those versions are installed, build and install the local
+backport packages before running the full integration suite. The backport
+script verifies the pinned upstream revisions and creates APT-installable
+packages in the requested output directory.
+[grim 1.5.0](https://gitlab.freedesktop.org/emersion/grim/-/tags/v1.5.0) ·
+[Portal backend releases](https://github.com/emersion/xdg-desktop-portal-wlr/releases)
+
+```sh
+sudo apt-get install --no-install-recommends libinih-dev libjpeg-turbo8-dev scdoc systemd-dev
+runtime_debs=$(mktemp -d)
+packaging/ubuntu/prepare-runtime "$runtime_debs"
+sudo apt-get install "$runtime_debs"/*.deb
+```
+
+Use the system prefix for the desktop integration files and run the installed
+compositor from a logged-in local text console. In a VirtualBox guest with
+VMSVGA, use the Pixman renderer for the TTY trial.
+
+```sh
+tools/prepare-xwayland-bridge
+tools/prepare-xwayland-bridge --check
+meson setup build --prefix=/usr --sysconfdir=/etc --buildtype=debugoptimized
+tools/run-tests --build-dir build --jobs 4
+sudo meson install -C build --no-rebuild
+WLR_RENDERER=pixman seaside
+```
 
 ## Build in a clean Arch chroot
 
