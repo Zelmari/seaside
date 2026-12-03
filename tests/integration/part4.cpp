@@ -4661,7 +4661,7 @@ bool run_background_acceptance(const Fixture &fixture) {
                 .send =
                     [](wlr_data_source *, const char *, std::int32_t fd) {
                         constexpr char text[] = "foreground selection";
-                        (void)write(fd, text, sizeof(text) - 1);
+                        [[maybe_unused]] const auto written = write(fd, text, sizeof(text) - 1);
                         close(fd);
                     },
                 .accept = nullptr,

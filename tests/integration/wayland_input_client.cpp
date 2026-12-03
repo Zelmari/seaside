@@ -261,17 +261,16 @@ static void text_done(void *data, struct zwp_text_input_v3 *input, uint32_t seri
     }
 }
 
-static const struct zwp_text_input_v3_listener text_listener = {
-    .enter = text_enter,
-    .leave = text_leave,
-    .preedit_string = text_preedit,
-    .commit_string = text_commit,
-    .delete_surrounding_text = text_delete,
-    .done = text_done,
-    .action = nullptr,
-    .language = nullptr,
-    .preedit_hint = nullptr,
-};
+static const auto text_listener = [] {
+    zwp_text_input_v3_listener listener{};
+    listener.enter = text_enter;
+    listener.leave = text_leave;
+    listener.preedit_string = text_preedit;
+    listener.commit_string = text_commit;
+    listener.delete_surrounding_text = text_delete;
+    listener.done = text_done;
+    return listener;
+}();
 
 static void activate(void *data, struct zwp_input_method_v2 *method) noexcept {
     (void)method;
