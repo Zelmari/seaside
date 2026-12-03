@@ -692,7 +692,6 @@ install_data(bridge_patches,
   install_dir: get_option('datadir') / 'doc' / 'seaside' / 'xwayland-bridge')
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses' / 'seaside')
 wlroots_license_dir = get_option('datadir') / 'licenses/seaside/wlroots'
-wayland_protocol_dir = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir')
 wayland_protocol_copyright = fs.parent(wayland_protocol_dir) / 'doc/wayland-protocols/copyright'
 wlroots_notice_sources = private_wlroots.get_variable('seaside_notice_sources')
 if fs.is_file(wayland_protocol_copyright)
