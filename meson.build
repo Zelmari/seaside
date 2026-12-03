@@ -54,6 +54,7 @@ wlroots = private_wlroots.get_variable('wlroots').as_system('system')
 wayland_server = dependency('wayland-server')
 wayland_client = dependency('wayland-client')
 wayland_protocols = dependency('wayland-protocols')
+wayland_protocol_dir = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir').replace('//', '/')
 wlr_protocols = dependency('wlr-protocols', method: 'pkg-config')
 pixman = dependency('pixman-1')
 libdrm = dependency('libdrm')
@@ -89,7 +90,7 @@ layer_client_code = custom_target(
   'layer-shell-client-code', input: layer_xml, output: 'wlr-layer-shell-unstable-v1-protocol.c',
   command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
-idle_inhibit_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/idle-inhibit/idle-inhibit-unstable-v1.xml'
+idle_inhibit_xml = wayland_protocol_dir / 'unstable/idle-inhibit/idle-inhibit-unstable-v1.xml'
 idle_inhibit_client = custom_target(
   'idle-inhibit-client-header', input: idle_inhibit_xml, output: 'idle-inhibit-client-protocol.h',
   command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
@@ -104,7 +105,7 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1']
   name = protocol.split('/')[-1]
-  xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / (protocol + '.xml')
+  xml = wayland_protocol_dir / (protocol + '.xml')
   header = custom_target(
     name + '-client-header', input: xml, output: name + '-client-protocol.h',
     command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
@@ -115,7 +116,7 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
   )
   display_protocols += {name: [header, code]}
 endforeach
-xdg_shell_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml'
+xdg_shell_xml = wayland_protocol_dir / 'stable/xdg-shell/xdg-shell.xml'
 xdg_shell_client_header = custom_target(
   'xdg-shell-client-header', input: xdg_shell_xml, output: 'xdg-shell-client-protocol.h',
   command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
@@ -124,7 +125,7 @@ xdg_shell_private_code = custom_target(
   'xdg-shell-private-code', input: xdg_shell_xml, output: 'xdg-shell-protocol.c',
   command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
-activation_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/xdg-activation/xdg-activation-v1.xml'
+activation_xml = wayland_protocol_dir / 'staging/xdg-activation/xdg-activation-v1.xml'
 activation_client_header = custom_target(
   'xdg-activation-client-header', input: activation_xml, output: 'xdg-activation-v1-client-protocol.h',
   command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
@@ -135,7 +136,7 @@ activation_private_code = custom_target(
 )
 seat_protocol_code = {}
 foreach name : ['pointer-constraints', 'relative-pointer', 'primary-selection']
-  xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable' / name / (name + '-unstable-v1.xml')
+  xml = wayland_protocol_dir / 'unstable' / name / (name + '-unstable-v1.xml')
   header = custom_target(
     name + '-client-header', input: xml, output: name + '-client-protocol.h',
     command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
@@ -150,7 +151,7 @@ seat_protocols = seat_protocol_code['pointer-constraints'] + seat_protocol_code[
 
 foreach protocol : ['staging/cursor-shape/cursor-shape-v1', 'stable/tablet/tablet-v2']
   name = protocol.split('/')[-1]
-  xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / (protocol + '.xml')
+  xml = wayland_protocol_dir / (protocol + '.xml')
   seat_protocols += custom_target(
     name + '-client-header', input: xml, output: name + '-client-protocol.h',
     command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
@@ -161,7 +162,7 @@ foreach protocol : ['staging/cursor-shape/cursor-shape-v1', 'stable/tablet/table
   )
 endforeach
 
-capture_source_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/ext-image-capture-source/ext-image-capture-source-v1.xml'
+capture_source_xml = wayland_protocol_dir / 'staging/ext-image-capture-source/ext-image-capture-source-v1.xml'
 capture_source_server = custom_target(
   'capture-source-server-header', input: capture_source_xml,
   output: 'ext-image-capture-source-v1-server-protocol.h',
@@ -172,7 +173,7 @@ capture_source_code = custom_target(
   output: 'ext-image-capture-source-v1-protocol.c',
   command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
-foreign_toplevel_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml'
+foreign_toplevel_xml = wayland_protocol_dir / 'staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml'
 foreign_toplevel_code = custom_target(
   'foreign-toplevel-private-code', input: foreign_toplevel_xml,
   output: 'ext-foreign-toplevel-list-v1-protocol.c',
@@ -207,7 +208,7 @@ capture_foundation = static_library(
   dependencies: [wlroots, wayland_server, pixman, libdrm], install: false,
 )
 
-capture_copy_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml'
+capture_copy_xml = wayland_protocol_dir / 'staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml'
 capture_source_client = custom_target(
   'capture-source-client-header', input: capture_source_xml,
   output: 'ext-image-capture-source-v1-client-protocol.h',
@@ -223,7 +224,7 @@ capture_copy_code = custom_target(
   output: 'ext-image-copy-capture-v1-protocol.c',
   command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
-xdg_output_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/xdg-output/xdg-output-unstable-v1.xml'
+xdg_output_xml = wayland_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml'
 xdg_output_client = custom_target(
   'xdg-output-client-header', input: xdg_output_xml,
   output: 'xdg-output-unstable-v1-client-protocol.h',
@@ -913,7 +914,7 @@ foreach protocol : [
   'tests/protocols/virtual-keyboard-unstable-v1',
 ]
   name = protocol.split('/')[-1]
-  xml = protocol.startswith('tests/') ? files(protocol + '.xml') : wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / (protocol + '.xml')
+  xml = protocol.startswith('tests/') ? files(protocol + '.xml') : wayland_protocol_dir / (protocol + '.xml')
   wayland_input_protocols += custom_target(
     name + '-client-header', input: xml, output: name + '-client-protocol.h',
     command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],

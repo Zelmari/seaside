@@ -57,6 +57,16 @@
 +foreach name, path : protocols
 +	seaside_notice_sources += files('protocol' / path)
 +endforeach
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -4,6 +4,6 @@
+ 	default_options: ['tests=false'],
+ )
+-wl_protocol_dir = wayland_protos.get_variable('pkgdatadir')
++wl_protocol_dir = wayland_protos.get_variable('pkgdatadir').replace('//', '/')
+ wlr_deps += wayland_protos
+ 
+ wayland_scanner_dep = dependency('wayland-scanner',
 --- a/include/types/wlr_scene.h
 +++ b/include/types/wlr_scene.h
 @@ -8,5 +8,7 @@
