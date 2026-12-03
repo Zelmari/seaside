@@ -22,7 +22,7 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 
 stage=$work/debian/seaside
-meson install -C "$build" --no-rebuild --destdir "$stage"
+meson install -C "$build" --no-rebuild --strip --destdir "$stage"
 multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
 library_dir="$stage/usr/lib/$multiarch/seaside"
 if [[ ! -f $library_dir/libseaside-wlroots-0.20.so || ! -x $stage/usr/bin/seaside ||
@@ -32,6 +32,7 @@ if [[ ! -f $library_dir/libseaside-wlroots-0.20.so || ! -x $stage/usr/bin/seasid
 fi
 
 install -m644 "$stage/usr/share/licenses/seaside/LICENSE" "$stage/usr/share/doc/seaside/copyright"
+read -r installed_size _ < <(du -sk --apparent-size -- "$stage")
 mkdir -p "$stage/DEBIAN"
 printf '%s\n' /etc/xdg/xdg-desktop-portal-wlr/Seaside > "$stage/DEBIAN/conffiles"
 cat > debian/control <<'CONTROL'
@@ -53,10 +54,16 @@ Architecture: $(dpkg --print-architecture)
 Maintainer: Zelmari <240836003+Zelmari@users.noreply.github.com>
 Section: x11
 Priority: optional
+Installed-Size: $installed_size
 Homepage: https://github.com/Zelmari/seaside
 Depends: $dependencies, dbus-user-session, fonts-dejavu-mono, foot, grim (>= 1.5.0), libgl1-mesa-dri, pipewire-audio, polkitd, rtkit, slurp, wireplumber, wl-clipboard, wofi, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-desktop-portal-wlr (>= 0.8.4), xdg-utils, xwayland
 Description: TTY-launched Wayland compositor
  Seaside provides tiling and floating windows, workspaces, live TOML
  configuration and the seasidectl command-line client.
 CONTROL
+(
+    cd "$stage"
+    find . -path './DEBIAN' -prune -o -type f -printf '%P\0' |
+        sort -z | xargs -0 -r md5sum -- > DEBIAN/md5sums
+)
 dpkg-deb --root-owner-group --build "$stage" "$output"

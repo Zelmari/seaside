@@ -26,6 +26,8 @@ build() {
     meson install -C "$source/build" --no-rebuild --destdir "$stage"
     install -Dm644 "$source/LICENSE" "$stage/usr/share/doc/$name/copyright"
 
+    local installed_size
+    read -r installed_size _ < <(du -sk --apparent-size -- "$stage")
     mkdir -p debian "$stage/DEBIAN"
     printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$name" "$name" > debian/control
     local dependencies
@@ -36,9 +38,15 @@ Package: $name
 Version: $version-0seaside1
 Architecture: $architecture
 Maintainer: Seaside <seaside@localhost>
+Installed-Size: $installed_size
 Depends: $dependencies$extra_dependencies
 Description: $name runtime backport for Ubuntu Seaside
 CONTROL
+    (
+        cd "$stage"
+        find . -path './DEBIAN' -prune -o -type f -printf '%P\0' |
+            sort -z | xargs -0 -r md5sum -- > DEBIAN/md5sums
+    )
     dpkg-deb --root-owner-group --build "$stage" "$output"
 }
 
