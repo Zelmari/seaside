@@ -151,7 +151,7 @@ Install the build and desktop dependencies with APT.
 ```sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends \
-  git build-essential meson ninja-build pkg-config rustc cargo clang clang-format clang-tidy \
+  git build-essential meson ninja-build pkg-config rustc cargo clang clang-format clang-tidy gdb \
   wayland-protocols libwayland-dev libdrm-dev libpixman-1-dev libxkbcommon-dev \
   libdisplay-info-dev libliftoff-dev libseat-dev libudev-dev libevdev-dev libinput-dev \
   libsystemd-dev hwdata libegl-dev libgles-dev libgbm-dev libvulkan-dev glslang-tools liblcms2-dev \
@@ -167,9 +167,9 @@ sudo apt-get install --no-install-recommends \
 The Ubuntu 26.04 packages `grim` 1.4 and `xdg-desktop-portal-wlr` 0.8.1
 need updates for hidden-window PNG capture and PipeWire 1.6 screen sharing,
 respectively. If those versions are installed, build and install the local
-backport packages before running the full integration suite. The backport
-script verifies the pinned upstream revisions and creates APT-installable
-packages in the requested output directory.
+backport packages before using those features or running the full integration
+suite. The backport script verifies the pinned upstream revisions and creates
+APT-installable packages in the requested output directory.
 [grim 1.5.0](https://gitlab.freedesktop.org/emersion/grim/-/tags/v1.5.0) ·
 [Portal backend releases](https://github.com/emersion/xdg-desktop-portal-wlr/releases)
 
