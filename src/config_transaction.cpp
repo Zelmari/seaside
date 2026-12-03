@@ -184,7 +184,7 @@ std::expected<void, WorkError> AsyncConfigIo::load(std::filesystem::path path,
     if (!completion)
         return std::unexpected(WorkError::invalid_job);
     return load_prepared(std::move(path), generation, 64 * 1024 * 1024, WriterCheck::skip, {},
-                         [completion = std::move(completion)](auto result) {
+                         [completion = std::move(completion)](PreparedResult &&result) {
                              if (result)
                                  completion(std::move(result->value().candidate));
                              else
