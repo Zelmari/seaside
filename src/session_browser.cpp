@@ -17,10 +17,11 @@ using BrowserDefaults = std::array<std::string, browser_mime_types.size()>;
 using BrowserSupport = std::array<bool, browser_mime_types.size()>;
 
 struct BrowserEntry {
+    std::string id;
     BrowserSupport supported{};
     std::string message;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(BrowserEntry, supported, message)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(BrowserEntry, id, supported, message)
 
 std::optional<std::string> value(GKeyFile *file, const char *group, const char *key) {
     const Text text(g_key_file_get_value(file, group, key, nullptr), g_free);
@@ -180,7 +181,7 @@ std::expected<Result, std::string> query_browser_information(std::string desktop
 BrowserEntry inspect_browser_entry(const char *id) {
     const AppInfo<GDesktopAppInfo> entry(g_desktop_app_info_new(id), g_object_unref);
     if (!entry || g_desktop_app_info_get_is_hidden(entry.get()))
-        return {{}, "The desktop entry is unavailable"};
+        return {id, {}, "The desktop entry is unavailable"};
 
     auto *app = G_APP_INFO(entry.get());
     const auto *types = g_app_info_get_supported_types(app);
@@ -188,12 +189,26 @@ BrowserEntry inspect_browser_entry(const char *id) {
                               g_desktop_app_info_get_boolean(entry.get(), "DBusActivatable");
     if (!types || !accepts_urls || !g_strv_contains(types, browser_mime_types[0]) ||
         !g_strv_contains(types, browser_mime_types[1]))
-        return {{}, "The desktop entry must accept HTTP and HTTPS URLs"};
+        return {id, {}, "The desktop entry must accept HTTP and HTTPS URLs"};
 
     BrowserEntry result;
+    result.id = id;
     for (std::size_t i = 0; i < result.supported.size(); ++i)
         result.supported[i] = g_strv_contains(types, browser_mime_types[i]);
     return result;
+}
+
+BrowserEntry inspect_requested_browser(const char *requested) {
+    if (std::string_view(requested) != "firefox")
+        return inspect_browser_entry(requested);
+
+    auto firefox = inspect_browser_entry("firefox.desktop");
+    if (!firefox.supported.front()) {
+        auto namespaced = inspect_browser_entry("org.mozilla.firefox.desktop");
+        if (namespaced.supported.front())
+            return namespaced;
+    }
+    return firefox;
 }
 
 BrowserDefaults resolve_browser_defaults() {
@@ -213,15 +228,14 @@ BrowserDefaults resolve_browser_defaults() {
 BrowserStatus apply_default_browser(const ConfigStore &store, const std::filesystem::path &path,
                                     std::string requested,
                                     const std::function<bool()> &still_current) {
-    const std::string id = requested == "firefox" ? "firefox.desktop" : requested;
     BrowserStatus status;
     status.requested = std::move(requested);
-    const auto entry = query_browser_information<BrowserEntry>(id);
+    const auto entry = query_browser_information<BrowserEntry>(status.requested);
     if (!entry) {
         status.state = "lookup-error";
         status.message = entry.error();
     } else {
-        const auto edit = apply_defaults(store, path, id, entry->supported, still_current);
+        const auto edit = apply_defaults(store, path, entry->id, entry->supported, still_current);
         if (!edit) {
             status.state = "mimeapps-error";
             status.message = path.string() + ": " + edit.error();
@@ -236,7 +250,7 @@ BrowserStatus apply_default_browser(const ConfigStore &store, const std::filesys
     }
     if (auto effective = query_browser_information<BrowserDefaults>(); effective) {
         for (std::size_t i = 0; i < browser_mime_types.size(); ++i) {
-            if (status.state == "applied" && entry->supported[i] && (*effective)[i] != id) {
+            if (status.state == "applied" && entry->supported[i] && (*effective)[i] != entry->id) {
                 status.state = "not-effective";
                 status.message = "The desktop resolves a different default association";
             }
@@ -249,9 +263,9 @@ BrowserStatus apply_default_browser(const ConfigStore &store, const std::filesys
     return status;
 }
 
-int report_browser_information(const char *desktop_id) {
-    const auto response = desktop_id ? nlohmann::json(inspect_browser_entry(desktop_id))
-                                     : nlohmann::json(resolve_browser_defaults());
+int report_browser_information(const char *requested) {
+    const auto response = requested ? nlohmann::json(inspect_requested_browser(requested))
+                                    : nlohmann::json(resolve_browser_defaults());
     const auto json = response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     return std::puts(json.c_str()) >= 0 && std::fflush(stdout) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

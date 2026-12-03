@@ -89,6 +89,20 @@ def check(executable, root):
         expect("unavailable", APP_B, "missing.desktop")
         assert mime.read_text().strip() == initial.strip()
 
+        namespaced_firefox = "org.mozilla.firefox.desktop"
+        original_firefox = desktop_entries / APP_A
+        namespaced_entry = desktop_entries / namespaced_firefox
+        namespaced_entry.write_bytes(original_firefox.read_bytes())
+        expect("applied", APP_A, "firefox")
+        original_firefox.unlink()
+        subprocess.run(["update-desktop-database", str(desktop_entries)], check=True, timeout=5)
+        expect("applied", namespaced_firefox, "firefox")
+        assert_default(HTTPS, namespaced_firefox)
+        launch(["A", HTTP_URL], ["gio", "open"], HTTP_URL)
+        expect("unavailable", APP_B, APP_A)
+        namespaced_entry.rename(original_firefox)
+        subprocess.run(["update-desktop-database", str(desktop_entries)], check=True, timeout=5)
+
         expect("applied", APP_A, APP_A)
         # A newer external change to one of our keys must survive another
         # reload of the same selection and its eventual release.

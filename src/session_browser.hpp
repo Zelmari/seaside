@@ -24,7 +24,7 @@ BrowserStatus apply_default_browser(const ConfigStore &store, const std::filesys
                                     const std::function<bool()> &still_current = {});
 
 // Private entry point for uncached GIO desktop entry and default queries.
-int report_browser_information(const char *desktop_id = nullptr);
+int report_browser_information(const char *requested = nullptr);
 
 } // namespace seaside
 #endif

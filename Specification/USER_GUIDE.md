@@ -156,8 +156,9 @@ lets WirePlumber choose. `seasidectl status` shows the requested and effective
 routes and reports configured devices that are temporarily unavailable.
 
 Set `[applications].default_browser` to `"firefox"` or the installed desktop
-entry ID of another browser, for example `"chromium.desktop"`. The entry must
-handle HTTP and HTTPS URLs. Seaside also uses it for local HTML and XHTML
+entry ID of another browser, for example `"chromium.desktop"`. The Firefox
+shortcut accepts `firefox.desktop` and `org.mozilla.firefox.desktop`. The entry
+must handle HTTP and HTTPS URLs. Seaside also uses it for local HTML and XHTML
 when the entry advertises those MIME types. Save the config to switch browsers
 for apps in this session. Apps using the desktop portal can still ask you to
 choose what opens a link.
