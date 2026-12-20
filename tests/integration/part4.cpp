@@ -257,6 +257,7 @@ struct Client {
     std::uint32_t depressed_modifiers = 0;
     unsigned seat_globals = 0;
     unsigned seat_index = 1;
+    std::vector<std::string> interfaces;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
     Configure pending;
@@ -459,6 +460,7 @@ const xdg_wm_base_listener shell_listener{.ping = ping};
 void global(void *data, wl_registry *registry, std::uint32_t name, const char *interface,
             std::uint32_t version) {
     auto &client = *static_cast<Client *>(data);
+    client.interfaces.emplace_back(interface);
     if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
         client.compositor = static_cast<wl_compositor *>(
             wl_registry_bind(registry, name, &wl_compositor_interface,
@@ -2176,8 +2178,9 @@ struct LayerSeat : seaside::TtyInputObserver {
         fixture.scene.set_input_popup(popup, surface, cursor);
     }
 
-    bool start() {
-        auto created = seaside::TtyInput::create(fixture.backend, *this, {.pointer_targets = true});
+    bool start(bool client_cursor = false) {
+        auto created = seaside::TtyInput::create(
+            fixture.backend, *this, {.pointer_targets = true, .client_cursor = client_cursor});
         if (!created || !(*created)->enable_keyboard(fixture.display)) {
             return false;
         }
@@ -4620,6 +4623,41 @@ std::optional<seaside::Resolution> read_solid_png(const std::filesystem::path &f
     return seaside::Resolution{static_cast<int>(image.width), static_cast<int>(image.height)};
 }
 
+// Every global on the isolated-workspace allow-list is one Seaside creates.
+bool run_workspace_globals(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture);
+    REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start(true));
+    Connection connection(fixture.display);
+    Client app;
+    REQUIRE(connection.connect_background(app, 2, [](auto) {}));
+    // The software renderer has no DRM device for DMA-BUF and explicit sync.
+    const bool drm = wlr_renderer_get_drm_fd(fixture.renderer) >= 0;
+    for (const auto name : seaside::ordinary_app_globals()) {
+        if (!drm && (name == "zwp_linux_dmabuf_v1" || name == "wp_linux_drm_syncobj_manager_v1")) {
+            continue;
+        }
+        if (std::ranges::find(app.interfaces, name) == app.interfaces.end()) {
+            std::fprintf(stderr, "Workspace client is not offered %.*s\n",
+                         static_cast<int>(name.size()), name.data());
+            return false;
+        }
+    }
+    // Ordinary clients see the same protocol additions.
+    Client ordinary;
+    REQUIRE(connection.connect(ordinary));
+    for (const std::string_view name :
+         {"wp_single_pixel_buffer_manager_v1", "wp_tearing_control_manager_v1"}) {
+        REQUIRE(std::ranges::find(ordinary.interfaces, name) != ordinary.interfaces.end());
+    }
+    fixture.desktop.remove_output(part3_output_handle(output.get()));
+    return true;
+}
+
 bool run_background_acceptance(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -5709,6 +5747,7 @@ int main(int argc, char **argv) {
         tiled.window.border_width = 0;
         config.window.tiling = false;
         return run_fixture(config, run_workspace_launch) &&
+                       run_fixture(config, run_workspace_globals) &&
                        run_fixture(tiled, run_hidden_tile_configures)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;

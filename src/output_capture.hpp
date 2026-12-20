@@ -3,6 +3,8 @@
 
 #include <expected>
 #include <memory>
+#include <span>
+#include <string_view>
 #include <sys/types.h>
 
 struct wl_display;
@@ -51,6 +53,9 @@ class OutputCapture final {
     explicit OutputCapture(std::unique_ptr<detail::OutputCaptureState> state) noexcept;
     std::unique_ptr<detail::OutputCaptureState> state_;
 };
+
+// Globals a client launched into an isolated workspace may bind.
+std::span<const std::string_view> ordinary_app_globals() noexcept;
 
 } // namespace seaside
 
