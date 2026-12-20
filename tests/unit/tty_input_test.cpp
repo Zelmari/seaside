@@ -1386,6 +1386,21 @@ static void exercise_lock_cursor_hint(void) {
     check(!scene.locked && scene.placements == 2 && scene.x == 105 && scene.y == 6,
           "unlocking without a hint moved the cursor");
 
+    // A hint over another surface (surface x -50 is layout x 50) hands the
+    // pointer to it after the unlock.
+    lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_int(-50),
+                                                   wl_fixed_from_int(20));
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    const unsigned left_enters = left.events.pointer_enters;
+    zwp_locked_pointer_v1_destroy(lock);
+    round_trip(server, right.display);
+    round_trip(server, left.display);
+    check(!scene.locked && scene.x == 50 && scene.y == 20 &&
+              left.events.pointer_enters == left_enters + 1,
+          "hover was not refreshed after the cursor moved to the hint");
+
     disconnect_pointer_client(server, &left);
     disconnect_pointer_client(server, &right);
     wl_display_destroy_clients(server);

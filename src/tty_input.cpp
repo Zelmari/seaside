@@ -78,6 +78,7 @@ struct TtyInputState {
     struct wlr_pointer_constraints_v1 *constraints;
     struct wlr_pointer_constraint_v1 *constraint;
     struct wlr_pointer_constraint_v1 *restore_fullscreen_lock;
+    struct wl_event_source *hint_refresh;
     struct wl_protocol_logger *constraint_logger;
     struct {
         struct wl_client *client;
@@ -205,10 +206,30 @@ static bool leave_constraint(TtyInputState *input, bool notify_client, bool hono
     return warped;
 }
 
+static void cancel_hint_refresh(TtyInputState *input) {
+    if (input->hint_refresh) {
+        wl_event_source_remove(input->hint_refresh);
+        input->hint_refresh = nullptr;
+    }
+}
+
+static void refresh_after_hint(void *data) noexcept {
+    auto *input = static_cast<TtyInputState *>(data);
+    // An idle source is removed once it has run.
+    input->hint_refresh = nullptr;
+    refresh_pointer_focus(input);
+}
+
 static void handle_constraint_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     TtyInputState *input = wl_container_of(listener, input, constraint_destroy);
-    leave_constraint(input, false);
+    // The cursor may now be over another surface. The dying constraint is
+    // still listed until this signal returns, so refresh hover on the next
+    // loop turn rather than here.
+    if (leave_constraint(input, false) && !input->hint_refresh && input->seat) {
+        auto *loop = wl_display_get_event_loop(input->seat->display);
+        input->hint_refresh = wl_event_loop_add_idle(loop, refresh_after_hint, input);
+    }
 }
 
 static const pixman_region32_t *constraint_region(struct wlr_pointer_constraint_v1 *constraint) {
@@ -1665,6 +1686,7 @@ static const struct wlr_keyboard_impl client_keyboard_impl = {.name = "seaside-s
 static void handle_seat_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     TtyInputState *input = wl_container_of(listener, input, seat_destroy);
+    cancel_hint_refresh(input);
     seaside_text_input_destroy(input->text_input);
     input->text_input = nullptr;
     leave_constraint(input, false, false);
@@ -1815,6 +1837,7 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
 
 TtyInput::~TtyInput() noexcept {
     auto *input = state_.get();
+    cancel_hint_refresh(input);
     detach(input);
     wlr_seat_destroy(input->seat);
     if (input->relative_pointer) {
