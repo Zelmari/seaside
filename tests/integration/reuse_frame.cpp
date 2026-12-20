@@ -49,6 +49,7 @@ static std::vector<struct wlr_buffer *> committed;
 static std::vector<uint64_t> release_points;
 static bool reject_next;
 static struct wl_event_loop *loop;
+static struct wlr_scene_output *viewport;
 
 // Model the kernel handle only, as in the scanout release test, so the scene
 // output has a release timeline for direct scanout.
@@ -109,6 +110,7 @@ __wrap_wlr_scene_output_build_state(struct wlr_scene_output *viewport,
                                     struct wlr_output_state *state,
                                     const struct wlr_scene_output_state_options *options) {
     counts.builds++;
+    ::viewport = viewport;
     if (!timeline) {
         timeline = wlr_drm_syncobj_timeline_create(-1);
         CHECK(timeline);
@@ -327,13 +329,14 @@ int main() {
     expect_reuse(f, front, BLUE);
     CHECK(seaside_scene_get_snapshot(f.scene).frames == frames_before + MOVES);
 
-    // Real damage renders a new frame with the new pixels.
+    // Real damage renders a new frame with the new pixels. The front buffer
+    // is released before the build, so the swapchain hands it back as it
+    // would without reuse: one acquire, into the buffer just shown.
     reset();
     paint(f, ORANGE);
     frame(f);
-    CHECK(counts.builds == 1 && counts.passes == 1 && !counts.reused);
-    // The front buffer was released for the build, so the headless swapchain
-    // may render into the same buffer again; the pixels must be the new ones.
+    CHECK(counts.builds == 1 && counts.passes == 1 && counts.acquires == 1 && !counts.reused);
+    CHECK(last_commit() == front);
     front = last_commit();
     CHECK(center_pixel(front) == ORANGE);
     expect_reuse(f, front, ORANGE);
@@ -368,6 +371,25 @@ int main() {
                    [&] { seaside_scene_set_render_policy(f.scene, false, false, false, 4500); });
     expect_rebuild(f, ORANGE,
                    [&] { seaside_scene_set_render_policy(f.scene, true, false, false, 4500); });
+    // Night light requests a LUT; headless has none, so the build clears it.
+    expect_rebuild(f, ORANGE,
+                   [&] { seaside_scene_set_render_policy(f.scene, true, false, true, 4500); });
+    expect_rebuild(f, ORANGE,
+                   [&] { seaside_scene_set_render_policy(f.scene, true, false, false, 4500); });
+    // A gamma change pending in the scene output goes into a built state.
+    expect_rebuild(f, ORANGE, [&] {
+        CHECK(viewport);
+        viewport->WLR_PRIVATE.gamma_lut_changed = true;
+    });
+    // Debug damage redraws every frame while it is on.
+    viewport->scene->WLR_PRIVATE.debug_damage_option = WLR_SCENE_DEBUG_DAMAGE_RERENDER;
+    for (unsigned i = 0; i < 3; i++) {
+        reset();
+        cursor_frame(f);
+        CHECK(counts.builds == 1 && counts.passes == 1 && !counts.reused);
+    }
+    viewport->scene->WLR_PRIVATE.debug_damage_option = WLR_SCENE_DEBUG_DAMAGE_NONE;
+    expect_reuse(f, last_commit(), ORANGE);
     // A capture or the direct-scanout setting takes and releases a render lock.
     expect_rebuild(f, ORANGE, [&] { wlr_output_lock_attach_render(f.output, true); });
     expect_rebuild(f, ORANGE, [&] { wlr_output_lock_attach_render(f.output, false); });
@@ -385,11 +407,28 @@ int main() {
     CHECK(center_pixel(last_commit()) == ORANGE);
     expect_reuse(f, last_commit(), ORANGE);
 
-    // Direct scanout never reuses: every cursor-only frame builds and gives
-    // the backend a fresh release point for the client buffer.
+    // A rejected scanout falls back to a composed retry, which cursor-only
+    // frames then reuse with the reason it was composed. The client buffer
+    // returns to scanout with its next damage.
     reset();
     wlr_output_lock_attach_render(f.output, false);
     wlr_output_schedule_frame(f.output);
+    reject_next = true;
+    frame(f);
+    CHECK(counts.builds == 1 && counts.failed == 1 && !counts.commits);
+    CHECK(wl_event_loop_dispatch(loop, 0) >= 0);
+    CHECK(counts.builds == 2 && counts.passes == 1 && counts.commits == 1);
+    CHECK(wlr_swapchain_has_buffer(f.output->swapchain, last_commit()));
+    expect_reuse(f, last_commit(), ORANGE);
+    CHECK(wl_event_loop_dispatch(loop, 0) >= 0);
+    const auto status = seaside_scene_get_render_status(f.scene, f.output);
+    CHECK(status.presentation_mode && strcmp(status.presentation_mode, "composed") == 0);
+    CHECK(status.fallback_reason && strcmp(status.fallback_reason, "scanout commit rejected") == 0);
+
+    // Direct scanout never reuses: every cursor-only frame builds and gives
+    // the backend a fresh release point for the client buffer.
+    reset();
+    paint(f, ORANGE);
     frame(f);
     CHECK(counts.builds == 1 && counts.commits == 1 && !counts.passes);
     CHECK(!wlr_swapchain_has_buffer(f.output->swapchain, last_commit()));
