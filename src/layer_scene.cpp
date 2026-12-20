@@ -234,14 +234,46 @@ static void configure_surface(struct layer_surface *surface, struct seaside_scen
     }
 }
 
+static void reserve_banner(const struct layer_output *output, struct seaside_scene_rect *work) {
+    if (work->height > 1) {
+        const int height =
+            output->top_reservation < work->height ? output->top_reservation : work->height - 1;
+        work->y = coordinate((int64_t)work->y + height);
+        work->height -= height;
+    }
+}
+
+/* The area left to windows is the same with or without fullscreen. Fullscreen
+ * only hides the banner and the layers below it, and keeps their reservations,
+ * so tiles and maximized windows keep their size across a fullscreen
+ * transition. This applies the reservations in the same order as
+ * arrange_output does when nothing is fullscreen. */
+static struct seaside_scene_rect window_area(const struct seaside_layer_scene *layers,
+                                             const struct layer_output *output) {
+    struct seaside_scene_rect work = output->bounds;
+    reserve_banner(output, &work);
+    for (unsigned i = LAYER_COUNT; i > 0; --i) {
+        const struct layer_surface *surface;
+        wl_list_for_each(surface, &layers->surfaces, link) {
+            if (surface->output != output || !surface->role->initialized ||
+                !surface->role->surface->mapped || !sibling_layer(surface, i - 1)) {
+                continue;
+            }
+            const enum wlr_edges edge = wlr_layer_surface_v1_get_exclusive_edge(surface->role);
+            if (edge != WLR_EDGE_NONE) {
+                reserve_edge(&work, &surface->role->current, edge);
+            }
+        }
+    }
+    return work;
+}
+
 static void arrange_output(struct seaside_layer_scene *layers, struct layer_output *output) {
     ++layers->arranges;
+    // Layers still shown over fullscreen content may use the whole output.
     struct seaside_scene_rect work = output->bounds;
-    if (!output->fullscreen && work.height > 1) {
-        const int height =
-            output->top_reservation < work.height ? output->top_reservation : work.height - 1;
-        work.y = coordinate((int64_t)work.y + height);
-        work.height -= height;
+    if (!output->fullscreen) {
+        reserve_banner(output, &work);
     }
     struct layer_surface *surface;
     wl_list_for_each(surface, &layers->surfaces, link) {
@@ -269,7 +301,8 @@ static void arrange_output(struct seaside_layer_scene *layers, struct layer_outp
             }
         }
     }
-    output->work = work;
+    // Without fullscreen every mapped layer is visible and the two areas match.
+    output->work = output->fullscreen ? window_area(layers, output) : work;
 }
 
 static void update_layers(void *data) noexcept {

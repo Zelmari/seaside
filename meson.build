@@ -906,6 +906,10 @@ test('part13-window-stacking', part4_fixture, args: ['window-stacking'],
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},
 )
+test('part9-fullscreen-stability', part4_fixture, args: ['fullscreen-stability'],
+  suite: ['integration', 'part9'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1'},
+)
 
 test('part6-binding-reload-during-drag', part4_fixture, args: ['binding-reload'],
   suite: ['integration', 'part6'], timeout: 20,

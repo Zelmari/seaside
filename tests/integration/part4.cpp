@@ -3245,6 +3245,149 @@ bool run_layer_shell(const Fixture &fixture) {
     return true;
 }
 
+// Answer every outstanding configure with a buffer of the configured size.
+bool settle_clients(Connection &connection, std::span<Client *const> clients) {
+    for (int round = 0; round < 16; ++round) {
+        REQUIRE(connection.roundtrip(*clients.front()));
+        bool answered = false;
+        for (auto *client : clients) {
+            if (client->toplevel && client->serial != client->acked_serial) {
+                answered = true;
+                REQUIRE(connection.attach_configured(*client));
+            }
+        }
+        if (!answered) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Eight tiles on two workspaces under a panel. Returns the clients and IDs in
+// mapping order: four on hidden workspace 2, then four on visible workspace 1.
+bool map_two_workspaces(const Fixture &fixture, Connection &connection, Client &owner,
+                        std::array<Client, 8> &clients, std::vector<Client *> &settled,
+                        std::array<WindowId, 8> &ids) {
+    auto &desktop = fixture.desktop;
+    settled.push_back(&owner);
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        if (i == 0 || i == 4) {
+            REQUIRE(desktop.action(action(ActionKind::workspace, i == 0 ? 2 : 1)));
+        }
+        auto &client = clients[i];
+        REQUIRE(connection.connect_sibling(client, owner) && connection.open(client));
+        settled.push_back(&client);
+        REQUIRE(settle_clients(connection, settled));
+        ids[i] = desktop.windows().focused_window().value_or(0);
+        REQUIRE(ids[i] && fixture.scene.window_surface(ids[i]));
+    }
+    // Let any staged opening expire before the caller counts configures.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    REQUIRE(connection.wait(owner, [&] { return std::chrono::steady_clock::now() > deadline; }));
+    REQUIRE(settle_clients(connection, settled));
+    const auto &windows = desktop.windows();
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        const auto view = windows.view(ids[i]);
+        REQUIRE(view.tile_layout && view.visible == (i >= 4));
+        REQUIRE(clients[i].configured.width == view.geometry.width &&
+                clients[i].configured.height == view.geometry.height);
+    }
+    return true;
+}
+
+bool run_fullscreen_work_area(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    const auto &windows = desktop.windows();
+    auto output = fixture.output();
+    REQUIRE(output &&
+            desktop.add_output(part3_output_handle(output.get()), "HEADLESS-1", output_bounds));
+    Connection connection(fixture.display);
+    Client owner;
+    REQUIRE(connection.connect(owner) && owner.layers && owner.outputs[0]);
+    constexpr auto edges = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                           ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    Layer panel;
+    panel.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, edges, 0, 12, 12);
+    REQUIRE(map_layer(connection, owner, panel, 160, 12, blue));
+
+    std::array<Client, 8> clients;
+    std::vector<Client *> settled;
+    std::array<WindowId, 8> ids{};
+    REQUIRE(map_two_workspaces(fixture, connection, owner, clients, settled, ids));
+    const auto game = ids[7];
+    auto &player = clients[7];
+    std::array<WindowRect, 8> tiles;
+    std::array<unsigned, 8> configures;
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        tiles[i] = windows.view(ids[i]).geometry;
+        configures[i] = clients[i].configures;
+        REQUIRE(tiles[i].y >= 12 && tiles[i].y + tiles[i].height <= output_bounds.height);
+    }
+
+    // Entering and leaving fullscreen keeps the panel's reservation, so no
+    // other window, visible or hidden, is configured.
+    const auto toggle = action(ActionKind::toggle_window_fullscreen);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+        REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+        REQUIRE(player.configured.width == output_bounds.width &&
+                player.configured.height == output_bounds.height);
+        REQUIRE(settle_clients(connection, settled));
+        REQUIRE(wait_pixel(connection, owner, output.get(), 2, 2, 0));
+        REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+        REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+        REQUIRE(player.configured.width == tiles[7].width &&
+                player.configured.height == tiles[7].height);
+        REQUIRE(settle_clients(connection, settled));
+        REQUIRE(wait_pixel(connection, owner, output.get(), 2, 2, blue));
+    }
+    for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+        REQUIRE(clients[i].configures == configures[i]);
+        REQUIRE(windows.view(ids[i]).geometry == tiles[i]);
+    }
+
+    // A real reservation change still moves every tile, including hidden ones.
+    const auto expect_top = [&](int top) {
+        REQUIRE(settle_clients(connection, settled));
+        // Each workspace's first tile spans the work area's full height.
+        for (const std::size_t first : {0u, 4u}) {
+            const auto geometry = windows.view(ids[first]).geometry;
+            REQUIRE(geometry.y == top && geometry.y + geometry.height == output_bounds.height);
+        }
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            const auto geometry = windows.view(ids[i]).geometry;
+            REQUIRE(geometry.y >= top && clients[i].configured.height == geometry.height &&
+                    clients[i].configured.width == geometry.width);
+        }
+        return true;
+    };
+    zwlr_layer_surface_v1_set_exclusive_zone(panel.role, 20);
+    wl_surface_commit(panel.surface);
+    REQUIRE(expect_top(20));
+    wl_surface_attach(panel.surface, nullptr, 0, 0);
+    wl_surface_commit(panel.surface);
+    REQUIRE(expect_top(0));
+    const auto unmapped_serial = panel.serial;
+    wl_surface_commit(panel.surface);
+    REQUIRE(connection.wait(owner, [&] { return panel.serial != unmapped_serial; }));
+    REQUIRE(connection.attach_layer(owner, panel, blue));
+    REQUIRE(expect_top(20));
+
+    // A reservation that changes under fullscreen applies to the tiles too.
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    zwlr_layer_surface_v1_set_exclusive_zone(panel.role, 16);
+    wl_surface_commit(panel.surface);
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(player.configured.fullscreen && player.configured.height == output_bounds.height);
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+    REQUIRE(expect_top(16));
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
 bool run_fullscreen_aspect(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -4149,8 +4292,13 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
     REQUIRE(connection.attach_configured(game, red));
     REQUIRE(desktop.keyboard_window() == game_id && desktop.fullscreen_inhibits_idle(left_output));
+    // Fullscreen hides the panel but keeps its reservation, so the floating
+    // overlay stays where it was placed below the panel.
+    const auto over_fullscreen = windows.view(*overlay_id).geometry;
+    REQUIRE(over_fullscreen == over_maximized);
     REQUIRE(wait_pixel(connection, game, left.get(), 5, 5, red));
-    REQUIRE(wait_pixel(connection, overlay, left.get(), overlap.x + 3, overlap.y + 3, green));
+    REQUIRE(wait_pixel(connection, overlay, left.get(), over_fullscreen.x + 3,
+                       over_fullscreen.y + 3, green));
     part3_output_allow_scanout(left.get());
     const auto presented_as = [&](std::string_view mode) {
         return connection.wait(
@@ -4163,7 +4311,8 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
                 .value_or(false));
     REQUIRE(desktop.keyboard_window() == game_id);
-    REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
+    REQUIRE(wait_pixel(connection, game, left.get(), over_fullscreen.x + 3, over_fullscreen.y + 3,
+                       red));
     REQUIRE(presented_as("scanout"));
     REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
                 .value_or(false));
@@ -4225,14 +4374,14 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(wait_pixel(connection, remote, right.get(), remote_geometry.x - 160 + 3,
                        remote_geometry.y + 3, blue));
     dialog.destroy_window();
-    REQUIRE(connection.roundtrip(overlay) && hit(scene, overlap, *overlay_id));
-    seat.click(overlap.x + 3, overlap.y + 3);
+    REQUIRE(connection.roundtrip(overlay) && hit(scene, over_fullscreen, *overlay_id));
+    seat.click(over_fullscreen.x + 3, over_fullscreen.y + 3);
     REQUIRE(desktop.keyboard_window() == overlay_id);
 
     // Save a lock position behind the overlay, then test same-output return
     // with a partly and wholly occluded constraint region.
-    const int covered_x = overlap.x + 3;
-    const int covered_y = overlap.y + 3;
+    const int covered_x = over_fullscreen.x + 3;
+    const int covered_y = over_fullscreen.y + 3;
     const std::unique_ptr<wl_region, decltype(&wl_region_destroy)> covered(
         wl_compositor_create_region(game.compositor), wl_region_destroy);
     wl_region_add(covered.get(), covered_x - 1, covered_y - 1, 4, 4);
@@ -4281,7 +4430,8 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(connection.roundtrip(overlay));
     REQUIRE(desktop.keyboard_window() == game_id && desktop.fullscreen_inhibits_idle(left_output));
     REQUIRE(connection.roundtrip(game) && seat.locked);
-    REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
+    REQUIRE(wait_pixel(connection, game, left.get(), over_fullscreen.x + 3, over_fullscreen.y + 3,
+                       red));
     REQUIRE(presented_as("scanout"));
     desktop.remove_output(right_output);
     desktop.remove_output(left_output);
@@ -5721,6 +5871,12 @@ int main(int argc, char **argv) {
         config.window.gaps_inner = 0;
         config.window.border_width = 0;
         return run_fixture(config, run_layer_shell) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "fullscreen-stability") {
+        config.window.gaps_outer = 0;
+        config.window.gaps_inner = 0;
+        config.window.border_width = 0;
+        return run_fixture(config, run_fullscreen_work_area) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc == 3 && scenario == "projection-drm") {
         config.window.tiling = false;
