@@ -179,7 +179,12 @@ void frame_observed(void *, wlr_output *, const seaside_scene_frame_observation 
     }
     current.committed = true;
     current.input_before_commit = current.written_ns != 0;
-    current.frame_work_ns = now_ns() - current.frame_start_ns;
+    // With the flip first, a write before before_frame is the repaint's own
+    // flush of pending input, which is part of the frame's critical path.
+    const bool repaint_flushed =
+        current.frame_fd_first && current.written_ns && current.written_ns < current.frame_start_ns;
+    current.frame_work_ns =
+        now_ns() - (repaint_flushed ? current.written_ns : current.frame_start_ns);
 }
 
 void release_wallpaper(void *) noexcept {}
