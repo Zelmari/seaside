@@ -817,6 +817,25 @@ part4_fixture = executable(
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
 )
+# Reuses the headless desktop fixtures above, so it shares their sources and wraps.
+pointer_path_bench = executable(
+  'seaside-bench-pointer-path',
+  ['tests/bench/pointer_path_bench.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   capture_source_client, capture_copy_client, capture_copy_code, legacy_capture_client,
+   xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
+   layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
+   display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
+  include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
+  cpp_args: ['-Wno-unused-function'],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
+  link_args: ['-Wl,--wrap=wl_event_source_timer_update',
+              '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
+              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
+              automation_foundation, ipc_foundation], install: false,
+)
+benchmark('pointer-path', pointer_path_bench, timeout: 60)
 projection_sync_model = shared_library('seaside-projection-sync-model',
   'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)
