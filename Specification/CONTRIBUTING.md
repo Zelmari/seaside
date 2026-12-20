@@ -112,6 +112,36 @@ Part 7 and Part 9 trials exercise clipboard transfers, portal video streams,
 monitor sleep and wake, and typing across a VT switch. Each runner prints the
 directory containing its guest log and results.
 
+### Benchmarks
+
+Benchmarks are executables named `seaside-bench-<topic>`, with sources under
+`tests/bench/`. Register each one with Meson `benchmark()` and build it by
+default. A benchmark runs headless without a GPU, finishes in under 20 seconds
+and exits with status 0. It prints only JSON lines on standard output, one
+object per metric:
+
+```json
+{"bench":"<topic>","metric":"<snake_case>","value":12.5,"unit":"us","better":"lower"}
+```
+
+`bench` matches the executable's topic and `better` is `lower` or `higher`.
+Metrics with the unit `count` are deterministic integers. A timing is a
+median that the benchmark computes itself. Diagnostics go to standard error.
+
+```sh
+tools/bench --build-dir build
+tools/bench --baseline build-main --candidate build --format markdown
+```
+
+The first command runs each benchmark five times on one CPU and prints the
+median, minimum and maximum of every metric. The second runs both builds in
+alternating order each round and gives each metric a verdict. Any change in a
+count against its direction is `worse`. A timing is `worse` or `better` only
+when its median changes by more than `--noise` percent (default 5). Use
+`--format markdown` for pull request descriptions and `--fail-on-worse` to
+exit with status 1 on any regression. A crash, timeout or malformed line is
+reported and gives exit status 2. `tools/bench --help` lists every option.
+
 ## Build and install on Fedora 45
 
 Install the native toolchain, libraries, and session tools.
