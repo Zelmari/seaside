@@ -22,6 +22,7 @@ extern "C" {
 #include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/wlr_texture.h>
+#include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
 #include <wlr/types/wlr_ext_image_copy_capture_v1.h>
@@ -416,8 +417,13 @@ static void draw_surface(struct wlr_surface *surface, int x, int y, void *data) 
         render->failed = true;
         return;
     }
+    // Apply a client's alpha multiplier as the scene does on screen.
+    const struct wlr_alpha_modifier_surface_v1_state *modifier =
+        wlr_alpha_modifier_v1_get_surface_state(surface);
+    const float alpha = modifier ? (float)modifier->multiplier : 1.0f;
     wlr_render_texture_options options{};
     options.texture = texture;
+    options.alpha = modifier ? &alpha : nullptr;
     options.src_box = source;
     options.dst_box = destination;
     options.transform = wlr_output_transform_invert(transform);

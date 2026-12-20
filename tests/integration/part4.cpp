@@ -4653,8 +4653,8 @@ bool run_workspace_globals(const Fixture &fixture) {
     // Ordinary clients see the same protocol additions.
     Client ordinary;
     REQUIRE(connection.connect(ordinary));
-    for (const std::string_view name :
-         {"wp_single_pixel_buffer_manager_v1", "wp_tearing_control_manager_v1"}) {
+    for (const std::string_view name : {"wp_single_pixel_buffer_manager_v1",
+                                        "wp_tearing_control_manager_v1", "wp_alpha_modifier_v1"}) {
         REQUIRE(std::ranges::find(ordinary.interfaces, name) != ordinary.interfaces.end());
     }
     // Versions whose additions Seaside honours.
