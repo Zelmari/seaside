@@ -371,6 +371,7 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
     (void)time;
     auto *client = static_cast<keyboard_client *>(data);
     ++client->pointer_motions;
+    client->record('M');
     client->pointer_x = wl_fixed_to_double(sx);
     client->pointer_y = wl_fixed_to_double(sy);
 }
@@ -1263,6 +1264,21 @@ static void exercise_wayland_pointer(void) {
     round_trip(server, right.display);
     check(scene.target_queries == before_commit + 3,
           "projection for a different surface suppressed the constraint's own commit refresh");
+    // Both refreshes per commit find the pointer where it was.
+    const unsigned stationary_frames = right.events.pointer_frames;
+    wl_surface_commit(right.surface);
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    check(right.events.pointer_frames == stationary_frames,
+          "commits under a stationary pointer sent empty pointer frames");
+    // Content moving under a stationary pointer still reports a framed motion.
+    std::string projected;
+    right.events.pointer_order = &projected;
+    scene.x += 1;
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    right.events.pointer_order = nullptr;
+    check(projected == "MF", "a projection change did not send one motion and one frame");
     wl_list_remove(&projection.commit.link);
 
     const unsigned before_relative = right.events.relative_motions;

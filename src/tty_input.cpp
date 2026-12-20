@@ -847,8 +847,10 @@ static void handle_device_destroy(struct wl_listener *listener, void *data) noex
     remove_device(device);
 }
 
+// Reports through unframed_motion whether a wl_pointer.motion went out
+// without the frame that enter and leave carry themselves.
 static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
-                                      bool retry_restore = false) {
+                                      bool retry_restore = false, bool *unframed_motion = nullptr) {
     struct wlr_seat *seat = input->seat;
     if (!input->attached || !seat || input->snapshot.pointers == 0 ||
         !input->options.pointer_targets || input->consumed_button_count > 0) {
@@ -882,7 +884,16 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
     if (target.surface) {
         wlr_seat_pointer_notify_enter(seat, target.surface, target.sx, target.sy);
         if (!pointer_locked(input)) {
+            const struct wlr_seat_pointer_state &state = seat->pointer_state;
+            const double old_sx = state.sx, old_sy = state.sy;
             wlr_seat_pointer_notify_motion(seat, time_msec, target.sx, target.sy);
+            // wlroots sends motion only when the fixed-point position changes.
+            if (unframed_motion && state.focused_client &&
+                (!isfinite(old_sx) || !isfinite(old_sy) ||
+                 wl_fixed_from_double(old_sx) != wl_fixed_from_double(state.sx) ||
+                 wl_fixed_from_double(old_sy) != wl_fixed_from_double(state.sy))) {
+                *unframed_motion = true;
+            }
         }
     } else {
         wlr_seat_pointer_notify_clear_focus(seat);
@@ -893,8 +904,13 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
 
 static void refresh_pointer_focus(TtyInputState *input) noexcept {
     if (input->attached && input->seat) {
-        update_pointer_target(input, monotonic_msec(), true);
-        wlr_seat_pointer_notify_frame(input->seat);
+        // A refresh after a commit or projection usually changes nothing.
+        // Enter and leave carry their own frames, so only a motion needs one.
+        bool unframed_motion = false;
+        update_pointer_target(input, monotonic_msec(), true, &unframed_motion);
+        if (unframed_motion) {
+            wlr_seat_pointer_notify_frame(input->seat);
+        }
     }
 }
 
