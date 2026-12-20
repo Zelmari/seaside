@@ -773,6 +773,20 @@ test('part8-scanout-release', scanout_release, suite: ['integration', 'part8'], 
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
 )
 
+# Cursor-only frames on a static composed output. wlroots acquires swapchain
+# buffers and begins render passes inside its shared library, so the bench
+# interposes those exported symbols; the bridge's commit goes through a wrap.
+cursor_frame_bench = executable(
+  'seaside-bench-cursor-frame', 'tests/bench/cursor_frame.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, pixman],
+  link_args: ['-Wl,--wrap=wlr_output_commit_state',
+              '-Wl,--export-dynamic-symbol=wlr_renderer_begin_buffer_pass',
+              '-Wl,--export-dynamic-symbol=wlr_swapchain_acquire'],
+  link_with: core, install: false,
+)
+benchmark('cursor-frame', cursor_frame_bench, timeout: 30)
+
 appearance_tests = executable(
   'seaside-appearance-tests',
   ['tests/unit/render_assets_test.cpp', 'tests/integration/part6_appearance.cpp',
