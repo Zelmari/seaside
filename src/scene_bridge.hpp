@@ -137,6 +137,7 @@ struct seaside_scene_snapshot {
     uint64_t unmap_events;
     uint64_t destroyed_toplevels;
     uint64_t window_placements;
+    uint64_t layer_arranges;
     uint64_t frames;
     uint64_t failed_frames;
     bool failed;

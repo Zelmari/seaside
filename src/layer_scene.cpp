@@ -30,6 +30,7 @@ struct seaside_layer_scene {
     seaside_layer_hidden_fn hidden;
     void *data;
     struct layer_surface *selected;
+    uint64_t arranges;
 };
 static_assert(std::is_standard_layout_v<seaside_layer_scene>);
 
@@ -234,6 +235,7 @@ static void configure_surface(struct layer_surface *surface, struct seaside_scen
 }
 
 static void arrange_output(struct seaside_layer_scene *layers, struct layer_output *output) {
+    ++layers->arranges;
     struct seaside_scene_rect work = output->bounds;
     if (!output->fullscreen && work.height > 1) {
         const int height =
@@ -801,4 +803,8 @@ bool seaside_layer_scene_has_overlay(const struct seaside_layer_scene *layers,
         }
     }
     return false;
+}
+
+uint64_t seaside_layer_scene_arranges(const struct seaside_layer_scene *layers) {
+    return layers ? layers->arranges : 0;
 }
