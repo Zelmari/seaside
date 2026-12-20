@@ -333,8 +333,12 @@ nothing drawn above it. Set `tearing` in `[render]` to choose when:
 - `"client"`, the default, tears when the app asks. Vulkan games ask when
   their own vsync is off. OpenGL games through Xwayland never ask.
 - `"always"` also tears apps that do not ask. An app that marks its content
-  as video or photo stays synchronized. A game paced by the display then runs
-  uncapped, so set a frame limit in the game if you want one.
+  as video or photo stays synchronized. Browsers usually do not mark
+  fullscreen video, and X11 apps cannot because the Xwayland bridge does not
+  forward the content type, so such video tears in this mode. Switch with
+  `seasidectl tearing client` while watching, or turn on adaptive sync. A
+  game paced by the display runs uncapped, so set a frame limit in the game
+  if you want one.
 - `"off"` keeps every frame synchronized.
 
 The older `allow_tearing = true` means `"client"` and `false` means `"off"`.
