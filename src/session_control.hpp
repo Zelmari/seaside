@@ -83,6 +83,7 @@ class SessionControl {
     IpcJson output_rows() const;
     IpcJson night_light(const ConfigTransaction &config) const;
     IpcJson adaptive_sync(const ConfigTransaction &config) const;
+    IpcJson tearing(const ConfigTransaction &config) const;
     IpcJson diagnostics(Trace &trace) const;
     FocusState focus_state() const;
     WorkspaceState workspace_state(WorkspaceId id) const;

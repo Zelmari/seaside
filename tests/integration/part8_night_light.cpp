@@ -121,9 +121,9 @@ static bool test_change(bool before, int from, bool after, int to, enum failure 
     struct monitor *fault = &monitors[target], *healthy = &monitors[1 - target];
     // Reset the runtime policy and apply a known starting transform on both outputs.
     monitors[0].failure = monitors[1].failure = ACCEPT;
-    seaside_scene_set_render_policy(scene, true, true, !before, from);
+    seaside_scene_set_render_policy(scene, true, SEASIDE_TEARING_CLIENT, !before, from);
     CHECK(present_wallpaper());
-    seaside_scene_set_render_policy(scene, true, true, before, from);
+    seaside_scene_set_render_policy(scene, true, SEASIDE_TEARING_CLIENT, before, from);
     CHECK(present_wallpaper());
     const float previous = fault->applied_blue;
     CHECK((previous < 1) == before && previous == healthy->applied_blue);
@@ -131,7 +131,7 @@ static bool test_change(bool before, int from, bool after, int to, enum failure 
     fault->tearing = false;
     fault->attempts = healthy->attempts = 0;
 
-    seaside_scene_set_render_policy(scene, true, true, after, to);
+    seaside_scene_set_render_policy(scene, true, SEASIDE_TEARING_CLIENT, after, to);
     CHECK(present_wallpaper());
     // Ongoing damage must still present after a permanent rejection.
     for (unsigned frame = 0; frame < 3; frame++) {

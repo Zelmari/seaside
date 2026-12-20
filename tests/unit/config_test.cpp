@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "config_edit.hpp"
 
 #include <array>
 #include <fstream>
@@ -46,7 +47,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.idle.display_off_after_minutes, 15);
     EXPECT_TRUE(value.render.direct_scanout);
     EXPECT_EQ(value.render.adaptive_sync, seaside::AdaptiveSync::off);
-    EXPECT_TRUE(value.render.allow_tearing);
+    EXPECT_EQ(value.render.tearing, seaside::TearingMode::client);
     EXPECT_EQ(value.render.fullscreen_aspect, seaside::FullscreenAspect::preserve);
     EXPECT_FALSE(value.night_light.enabled);
     EXPECT_EQ(value.night_light.temperature_kelvin, 4500);
@@ -65,6 +66,144 @@ TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefa
     auto empty = seaside::parse_config("");
     ASSERT_TRUE(empty);
     EXPECT_EQ(*empty, seaside::default_config());
+}
+
+TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {
+    using seaside::TearingMode;
+    const struct {
+        const char *text;
+        TearingMode mode;
+        bool warns;
+    } cases[] = {
+        {"[render]\ntearing='off'", TearingMode::off, false},
+        {"[render]\ntearing='client'", TearingMode::client, false},
+        {"[render]\ntearing='always'", TearingMode::always, false},
+        {"[render]\nallow_tearing=true", TearingMode::client, false},
+        {"[render]\nallow_tearing=false", TearingMode::off, false},
+        {"[render]\nallow_tearing=true\ntearing='client'", TearingMode::client, false},
+        {"[render]\ntearing='off'\nallow_tearing=false", TearingMode::off, false},
+        {"[render]\nallow_tearing=true\ntearing='always'", TearingMode::always, true},
+        {"[render]\nallow_tearing=false\ntearing='client'", TearingMode::client, true},
+        {"[render]\ntearing='off'\nallow_tearing=true", TearingMode::off, true},
+        {"render.allow_tearing=false\nrender.tearing='always'", TearingMode::always, true},
+    };
+    for (const auto &[text, mode, warns] : cases) {
+        SCOPED_TRACE(text);
+        std::vector<seaside::Diagnostic> warnings;
+        // The parser reports a conflict to its caller and never logs it.
+        testing::internal::CaptureStderr();
+        const auto parsed = seaside::parse_config(text, "tearing.toml", nullptr, &warnings);
+        EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+        ASSERT_TRUE(parsed) << parsed.error().message;
+        EXPECT_EQ(parsed->render.tearing, mode);
+        ASSERT_EQ(warnings.size(), warns ? 1U : 0U);
+        if (warns) {
+            EXPECT_EQ(warnings[0].path, "tearing.toml");
+            EXPECT_EQ(warnings[0].field, "render.tearing");
+            EXPECT_GT(warnings[0].line, 0U);
+            EXPECT_NE(warnings[0].message.find("overrides allow_tearing"), std::string::npos);
+        }
+    }
+    // Rewriting another setting validates the result silently.
+    testing::internal::CaptureStderr();
+    const auto edited =
+        seaside::rewrite_setting("[render]\nallow_tearing=true\ntearing='always'\n",
+                                 seaside::default_config(), {seaside::Setting::idle_minutes, 5});
+    EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+    EXPECT_TRUE(edited);
+    for (const auto *text :
+         {"[render]\ntearing='on'", "[render]\ntearing=true", "[render]\ntearing='Always'",
+          "[render]\ntearing=''", "[render]\ntearing='always'\nallow_tearing='yes'"}) {
+        SCOPED_TRACE(text);
+        const auto parsed = seaside::parse_config(text);
+        ASSERT_FALSE(parsed);
+        EXPECT_TRUE(parsed.error().field.starts_with("render.")) << parsed.error().field;
+    }
+    for (const auto mode : {TearingMode::off, TearingMode::client, TearingMode::always})
+        EXPECT_EQ(seaside::parse_tearing_mode(seaside::tearing_mode_name(mode)), mode);
+}
+
+TEST_F(ConfigTest, TearingSettingReplacesTheOldKeyInPlace) {
+    using seaside::TearingMode;
+    const struct {
+        const char *before;
+        const char *mode;
+        const char *after;
+    } cases[] = {
+        {"", "always", "[render]\ntearing = 'always'\n"},
+        {"[render]\ntearing = \"off\" # mine\n", "always", "[render]\ntearing = 'always' # mine\n"},
+        {"[render]\nallow_tearing = true # mine\nblur.enabled = false\n", "always",
+         "[render]\ntearing = 'always' # mine\nblur.enabled = false\n"},
+        {"[render]\nallow_tearing = true\ntearing = \"client\"\n", "off",
+         "[render]\ntearing = 'off'\n"},
+        {"render.allow_tearing = false\n", "client", "render.tearing = 'client'\n"},
+        {"[render]\ndirect_scanout = true\n", "always",
+         "[render]\ntearing = 'always'\ndirect_scanout = true\n"},
+    };
+    for (const auto &[before, mode, after] : cases) {
+        SCOPED_TRACE(before);
+        const auto active = seaside::parse_config(before);
+        ASSERT_TRUE(active);
+        const auto result = seaside::rewrite_setting(
+            before, *active, {seaside::Setting::tearing, std::string(mode)});
+        ASSERT_TRUE(result) << result.error().message;
+        EXPECT_EQ(*result, after);
+        const auto parsed = seaside::parse_config(*result);
+        ASSERT_TRUE(parsed);
+        EXPECT_EQ(seaside::tearing_mode_name(parsed->render.tearing), mode);
+    }
+    const auto inline_table =
+        seaside::rewrite_setting("render = { allow_tearing = false }\n", seaside::default_config(),
+                                 {seaside::Setting::tearing, std::string("always")});
+    ASSERT_TRUE(inline_table) << inline_table.error().message;
+    EXPECT_EQ(seaside::parse_config(*inline_table)->render.tearing, TearingMode::always);
+    EXPECT_EQ(inline_table->find("allow_tearing"), std::string::npos) << *inline_table;
+    EXPECT_FALSE(seaside::rewrite_setting("", seaside::default_config(),
+                                          {seaside::Setting::tearing, std::string("on")}));
+    EXPECT_EQ(seaside::parse_setting("render.tearing"), seaside::Setting::tearing);
+}
+
+TEST_F(ConfigTest, TearingToggleSwapsClientAndAlwaysAndLeavesOffForTheLastMode) {
+    using seaside::TearingMode;
+    using seaside::toggle_tearing_mode;
+    for (const auto last : {TearingMode::off, TearingMode::client, TearingMode::always}) {
+        EXPECT_EQ(toggle_tearing_mode(TearingMode::client, last), TearingMode::always);
+        EXPECT_EQ(toggle_tearing_mode(TearingMode::always, last), TearingMode::client);
+    }
+    EXPECT_EQ(toggle_tearing_mode(TearingMode::off, TearingMode::always), TearingMode::always);
+    EXPECT_EQ(toggle_tearing_mode(TearingMode::off, TearingMode::client), TearingMode::client);
+    EXPECT_EQ(toggle_tearing_mode(TearingMode::off, TearingMode::off), TearingMode::client);
+    // Without the session's memory, rewriting resolves toggle from the file.
+    const struct {
+        const char *before, *after;
+    } cases[] = {
+        {"[render]\ntearing = 'client'\n", "[render]\ntearing = 'always'\n"},
+        {"[render]\ntearing = 'always'\n", "[render]\ntearing = 'client'\n"},
+        {"[render]\ntearing = 'off'\n", "[render]\ntearing = 'client'\n"},
+        {"", "[render]\ntearing = 'always'\n"},
+    };
+    for (const auto &[before, after] : cases) {
+        SCOPED_TRACE(before);
+        const auto active = seaside::parse_config(before);
+        ASSERT_TRUE(active);
+        const auto result = seaside::rewrite_setting(
+            before, *active, {seaside::Setting::tearing, std::string("toggle")});
+        ASSERT_TRUE(result) << result.error().message;
+        EXPECT_EQ(*result, after);
+    }
+}
+
+TEST_F(ConfigTest, OnlyTheTearingModeSkipsTheOutputApply) {
+    const auto active = seaside::default_config().render;
+    auto candidate = active;
+    EXPECT_FALSE(seaside::render_needs_output_apply(active, candidate));
+    candidate.tearing = seaside::TearingMode::always;
+    EXPECT_FALSE(seaside::render_needs_output_apply(active, candidate));
+    candidate.adaptive_sync = seaside::AdaptiveSync::always;
+    EXPECT_TRUE(seaside::render_needs_output_apply(active, candidate));
+    candidate = active;
+    candidate.direct_scanout = false;
+    EXPECT_TRUE(seaside::render_needs_output_apply(active, candidate));
 }
 
 TEST_F(ConfigTest, ApprovedFieldsAcceptValidValues) {
@@ -206,7 +345,7 @@ temperature_kelvin=6000
     EXPECT_EQ(c.idle.display_off_after_minutes, 42);
     EXPECT_FALSE(c.render.direct_scanout);
     EXPECT_EQ(c.render.adaptive_sync, seaside::AdaptiveSync::always);
-    EXPECT_FALSE(c.render.allow_tearing);
+    EXPECT_EQ(c.render.tearing, seaside::TearingMode::off);
     EXPECT_EQ(c.render.fullscreen_aspect, seaside::FullscreenAspect::stretch);
     EXPECT_TRUE(c.render.blur.enabled);
     EXPECT_EQ(c.render.blur.strength, 0.75);

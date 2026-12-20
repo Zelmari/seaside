@@ -41,6 +41,7 @@ constexpr std::string_view usage =
     "       seasidectl window screenshot ID --output FILE\n"
     "       seasidectl night-light status|on|off|toggle\n"
     "       seasidectl adaptive-sync status|off|fullscreen|always|toggle\n"
+    "       seasidectl tearing status|off|client|always|toggle\n"
     "       seasidectl settings [set SETTING VALUE]\n"
     "       seasidectl keybind set CHORD ACTION | unset CHORD | reset\n"
     "       seasidectl debug render\n"
@@ -209,6 +210,10 @@ std::optional<Command> command(Args args) {
         return Command{"query.adaptive_sync", IpcJson::object()};
     if (group == "adaptive-sync" && seaside::parse_adaptive_sync_action(operation))
         return settings_update("render.adaptive_sync", operation);
+    if (group == "tearing" && operation == "status")
+        return Command{"query.tearing", IpcJson::object()};
+    if (group == "tearing" && (operation == "toggle" || seaside::parse_tearing_mode(operation)))
+        return settings_update("render.tearing", operation);
     if (group == "debug" && operation == "render") {
         return Command{"query.diagnostics", IpcJson::object()};
     }

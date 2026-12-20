@@ -136,6 +136,8 @@ bool adaptive_sync_only_change(const Config &active, const Config &candidate) no
     }
     auto render = candidate.render;
     render.adaptive_sync = active.render.adaptive_sync;
+    // The render policy applies a tearing mode change on the next frame.
+    render.tearing = active.render.tearing;
     return render == active.render;
 }
 
@@ -490,7 +492,10 @@ std::expected<bool, Diagnostic> OutputConfig::apply_change(const Config &active,
         set_adaptive_sync(candidate.render.adaptive_sync);
         return false;
     }
-    if (candidate.monitors == active.monitors && candidate.render == active.render) {
+    // A tearing mode change alone needs no output commit; the render policy
+    // applies it to the next frame.
+    if (candidate.monitors == active.monitors &&
+        !render_needs_output_apply(active.render, candidate.render)) {
         return false;
     }
     if (auto applied = apply(candidate); !applied) {

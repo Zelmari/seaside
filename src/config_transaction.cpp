@@ -47,12 +47,13 @@ parse_candidate(const std::filesystem::path &path, std::uint64_t generation,
     if (!*text)
         return std::unexpected(Diagnostic{path.string(), 0, 0, "", "configuration is missing"});
     bool migrated_playback = false;
-    auto config = parse_config(**text, path.string(), &migrated_playback);
+    std::vector<Diagnostic> warnings;
+    auto config = parse_config(**text, path.string(), &migrated_playback, &warnings);
     if (!config)
         return std::unexpected(std::move(config.error()));
     if (store && migrated_playback)
         persist_playback_migration(*store, path, *config, **text, stop);
-    return ConfigCandidate{generation, std::move(*config), std::move(**text)};
+    return ConfigCandidate{generation, std::move(*config), std::move(**text), std::move(warnings)};
 }
 } // namespace
 
@@ -78,11 +79,13 @@ LoadedConfig load_startup_config(const ConfigStore &store, const ConfigPaths &pa
             error->message = "configuration is busy; waiting for a completed save";
     } else if (*user) {
         bool migrated_playback = false;
-        auto parsed = parse_config(**user, paths.user.string(), &migrated_playback);
+        std::vector<Diagnostic> warnings;
+        auto parsed = parse_config(**user, paths.user.string(), &migrated_playback, &warnings);
         if (parsed) {
             if (!unchecked && migrated_playback)
                 persist_playback_migration(store, paths.user, *parsed, **user);
-            LoadedConfig loaded{std::move(*parsed), std::move(**user), ConfigSource::user, {}};
+            LoadedConfig loaded{
+                std::move(*parsed), std::move(**user), ConfigSource::user, {}, std::move(warnings)};
             if (!unchecked)
                 return loaded;
             unverified = std::move(loaded);
@@ -118,7 +121,9 @@ std::expected<ConfigCandidate, Diagnostic> load_config_candidate(const ConfigSto
 ConfigTransaction::ConfigTransaction(LoadedConfig startup)
     : active_(std::move(startup.config)),
       recovery_persisted_(startup.source == ConfigSource::recovery),
-      diagnostic_(std::move(startup.diagnostic)) {}
+      diagnostic_(std::move(startup.diagnostic)) {
+    log_config_warnings(startup.warnings);
+}
 
 std::expected<std::uint64_t, Diagnostic> ConfigTransaction::begin_reload() {
     if (owner_ != std::this_thread::get_id())
@@ -156,6 +161,7 @@ std::expected<ConfigEffects, Diagnostic> ConfigTransaction::commit(ConfigCandida
     static_assert(std::is_nothrow_move_assignable_v<Config>);
     active_ = std::move(candidate.config);
     committed_generation_ = candidate.generation;
+    log_config_warnings(candidate.warnings);
     diagnostic_.reset();
     persistence_error_.reset();
     recovery_persisted_ = false;

@@ -111,6 +111,7 @@ idle_inhibit_code = custom_target(
 display_protocols = {}
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
+                    'staging/content-type/content-type-v1',
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1']
   name = protocol.split('/')[-1]
@@ -775,6 +776,56 @@ input_before_frame = executable(
 test('part8-input-before-frame', input_before_frame, suite: ['integration', 'part8'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,12.2b'},
 )
+# A fake DRM output whose driver rejects asynchronous commits, shared by the
+# tearing benchmark and tests. It drives frames and the monotonic clock itself.
+tearing_fixture_sources = [
+  'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
+  xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
+  display_protocols['content-type-v1'],
+]
+tearing_fixture_link_args = [
+  '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
+  '-Wl,--wrap=wlr_scene_output_build_state', '-Wl,--wrap=wlr_scene_output_send_frame_done',
+  '-Wl,--wrap=clock_gettime', '-Wl,--wrap=drmSetClientCap',
+]
+tearing_reject_bench = executable(
+  'seaside-bench-tearing-reject', ['tests/bench/tearing_reject.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+benchmark('tearing-reject', tearing_reject_bench, timeout: 60)
+tearing_mode_bench = executable(
+  'seaside-bench-tearing-mode', ['tests/bench/tearing_mode.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+benchmark('tearing-mode', tearing_mode_bench, timeout: 60)
+part8_tearing_fallback = executable(
+  'seaside-part8-tearing-fallback',
+  ['tests/integration/part8_tearing_fallback.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+test('part8-tearing-fallback', part8_tearing_fallback, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
+part8_tearing_mode = executable(
+  'seaside-part8-tearing-mode',
+  ['tests/integration/part8_tearing_mode.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+test('part8-tearing-mode', part8_tearing_mode, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
 
 part8_night_light = executable(
   'seaside-part8-night-light', 'tests/integration/part8_night_light.cpp',
@@ -853,7 +904,8 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
 adaptive_sync_rig = ['tests/bench/adaptive_sync_rig.cpp', 'tests/integration/part3_bridge.cpp',
                      'src/output_config.cpp', xdg_shell_client_header, xdg_shell_private_code,
                      display_protocols['tearing-control-v1']]
-adaptive_sync_wraps = ['-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm']
+adaptive_sync_wraps = ['-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm',
+                       '-Wl,--wrap=drmGetCap', '-Wl,--wrap=drmSetClientCap']
 adaptive_sync_bench = executable(
   'seaside-bench-adaptive-sync', ['tests/bench/adaptive_sync_bench.cpp'] + adaptive_sync_rig,
   include_directories: include_directories('src', 'tests/integration'),

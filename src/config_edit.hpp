@@ -14,7 +14,8 @@ enum class Setting {
     power_profile,
     idle_minutes,
     allow_edge_drag,
-    adaptive_sync
+    adaptive_sync,
+    tearing
 };
 
 // toggle resolves against the active mode when the edit is applied. restore

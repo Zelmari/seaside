@@ -19,11 +19,15 @@ struct LoadedConfig {
     std::string text;
     ConfigSource source = ConfigSource::defaults;
     std::optional<Diagnostic> diagnostic;
+    // Logged once, when the transaction takes the config.
+    std::vector<Diagnostic> warnings{};
 };
 struct ConfigCandidate {
     std::uint64_t generation;
     Config config;
     std::string text;
+    // Logged once, when the candidate is committed.
+    std::vector<Diagnostic> warnings{};
 };
 struct PreparedConfigCandidate {
     ConfigCandidate candidate;

@@ -2,6 +2,7 @@
 #define SEASIDE_SCENE_BRIDGE_H
 
 #include "cursor_layout.hpp"
+#include "tearing_mode.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -45,6 +46,9 @@ enum seaside_output_support {
 struct seaside_scene_render_status {
     enum seaside_output_support tearing, night_light;
     bool tearing_applied, night_light_applied;
+    /* The applied tearing was forced by SEASIDE_TEARING_ALWAYS: the window
+       did not ask for it. */
+    bool tearing_forced;
     const char *tearing_reason, *night_light_reason;
     const char *backend, *frame_state, *presentation_mode, *fallback_reason;
 };
@@ -160,7 +164,8 @@ void seaside_scene_set_titlebars(struct seaside_scene_bridge *scene, bool visibl
 void seaside_scene_set_border_colors(struct seaside_scene_bridge *scene, uint32_t active,
                                      uint32_t inactive);
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
-                                     bool allow_tearing, bool night_light, int temperature_kelvin);
+                                     enum seaside_tearing_mode tearing, bool night_light,
+                                     int temperature_kelvin);
 void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, double strength,
                             int passes);
 void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,

@@ -16,6 +16,7 @@
 
 extern "C" {
 #include <wlr/types/wlr_output.h>
+#include <xf86drm.h>
 }
 
 namespace {
@@ -33,6 +34,25 @@ extern "C" bool __real_wlr_output_is_drm(struct wlr_output *output);
 
 extern "C" bool __wrap_wlr_output_is_drm(struct wlr_output *output) {
     return drm_output || __real_wlr_output_is_drm(output);
+}
+
+// The headless backend has no DRM fd. A modelled DRM output uses atomic KMS
+// and offers asynchronous page flips, so the scene attempts tearing.
+extern "C" int __real_drmGetCap(int fd, uint64_t capability, uint64_t *value);
+extern "C" int __wrap_drmGetCap(int fd, uint64_t capability, uint64_t *value) {
+    if (fd == -1 && drm_output && capability == DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP) {
+        *value = 1;
+        return 0;
+    }
+    return __real_drmGetCap(fd, capability, value);
+}
+
+extern "C" int __real_drmSetClientCap(int fd, uint64_t capability, uint64_t value);
+extern "C" int __wrap_drmSetClientCap(int fd, uint64_t capability, uint64_t value) {
+    if (fd == -1 && drm_output && capability == DRM_CLIENT_CAP_ATOMIC) {
+        return 0;
+    }
+    return __real_drmSetClientCap(fd, capability, value);
 }
 
 // Model a display with adaptive sync around the headless backend, which

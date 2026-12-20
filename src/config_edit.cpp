@@ -21,6 +21,7 @@ constexpr std::array settings{
     SettingName{Setting::idle_minutes, "idle.display_off_after_minutes"},
     SettingName{Setting::allow_edge_drag, "window.allow_edge_drag"},
     SettingName{Setting::adaptive_sync, "render.adaptive_sync"},
+    SettingName{Setting::tearing, "render.tearing"},
 };
 
 SettingError invalid(std::string message) {
@@ -317,6 +318,16 @@ std::expected<std::optional<Scalar>, SettingError> scalar_value(const Config &ac
             return std::string(adaptive_sync_action_name(action));
         }
         break;
+    case Setting::tearing:
+        // The session resolves toggle with the mode last in use; without
+        // that, off toggles to client.
+        if (const auto *value = std::get_if<std::string>(&edit.value); value && *value == "toggle")
+            return std::string(
+                tearing_mode_name(toggle_tearing_mode(active.render.tearing, TearingMode::client)));
+        if (const auto *value = std::get_if<std::string>(&edit.value);
+            value && parse_tearing_mode(*value))
+            return *value;
+        break;
     case Setting::keybinds:
         break;
     }
@@ -357,6 +368,35 @@ void rewrite_scalar(TextEdit &patch, const toml::table &root, std::string_view n
         },
         *value);
 }
+// Write render.tearing in place of the older allow_tearing, so the file is
+// left with one key that says what is in effect.
+void rewrite_tearing(TextEdit &patch, const toml::table &root, const std::string &mode) {
+    const auto *table = root["render"].as_table();
+    const auto *legacy = table ? table->get("allow_tearing") : nullptr;
+    if (!legacy) {
+        rewrite_scalar(patch, root, "render.tearing", Scalar{mode});
+        return;
+    }
+    if (table->is_inline()) {
+        auto updated = *table;
+        updated.erase("allow_tearing");
+        updated.insert_or_assign("tearing", mode);
+        std::ostringstream out;
+        out << toml::toml_formatter(updated);
+        patch.replace(table->source(), std::move(out).str());
+        return;
+    }
+    if (const auto *node = table->get("tearing")) {
+        if (node->value<std::string>() != mode)
+            patch.replace(node->source(), quoted(mode));
+        patch.erase_line(legacy->source());
+        return;
+    }
+    const auto key =
+        std::ranges::find_if(*table, [&](const auto &entry) { return &entry.second == legacy; });
+    patch.replace({key->first.source().begin, legacy->source().end, {}},
+                  "tearing = " + quoted(mode));
+}
 } // namespace
 
 std::optional<Setting> parse_setting(std::string_view name) noexcept {
@@ -382,7 +422,10 @@ std::expected<std::string, SettingError> rewrite_setting(std::string text, const
             const auto value = scalar_value(active, edit);
             if (!value)
                 return std::unexpected(value.error());
-            rewrite_scalar(patch, root, setting->name, *value);
+            if (edit.setting == Setting::tearing)
+                rewrite_tearing(patch, root, std::get<std::string>(**value));
+            else
+                rewrite_scalar(patch, root, setting->name, *value);
         }
     }
     if (patch.empty())

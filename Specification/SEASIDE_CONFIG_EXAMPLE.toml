@@ -120,9 +120,14 @@ direct_scanout = true
 # "off" (default), "fullscreen", "always". Switch it at run time with
 # `seasidectl adaptive-sync` or an adaptive_sync key; that saves it here.
 adaptive_sync = "off"
-# true (default) allows client-requested tearing in fullscreen only.
-# false keeps presentation synchronized.
-allow_tearing = true
+# Tearing in fullscreen only, when nothing is drawn above the window.
+# "client" (default) tears when the app asks: Vulkan with its vsync off.
+# "always" also tears apps that never ask, such as OpenGL games, unless they
+# mark their content as video or photo. "off" keeps presentation synchronized.
+# Browsers rarely mark fullscreen video and X11 apps cannot, so such video
+# tears under "always": run `seasidectl tearing client` or use adaptive sync.
+# Replaces allow_tearing: true = "client", false = "off"; tearing wins.
+tearing = "client"
 # "preserve" (default) for aspect ratio / bars, or "stretch" to fill.
 fullscreen_aspect = "preserve"
 

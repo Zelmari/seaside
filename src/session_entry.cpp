@@ -61,6 +61,18 @@ using seaside::ServiceFailure;
 using seaside::ServiceReport;
 using seaside::StartupService;
 
+seaside_tearing_mode scene_tearing_mode(seaside::TearingMode mode) noexcept {
+    switch (mode) {
+    case seaside::TearingMode::off:
+        return SEASIDE_TEARING_OFF;
+    case seaside::TearingMode::always:
+        return SEASIDE_TEARING_ALWAYS;
+    case seaside::TearingMode::client:
+        break;
+    }
+    return SEASIDE_TEARING_CLIENT;
+}
+
 constexpr auto appearance_timeout = 5s;
 constexpr auto probe_timeout = 10s;
 
@@ -435,6 +447,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                     return std::unexpected(std::move(edit.error()));
                 if (const auto *sync = std::get_if<seaside::AdaptiveSyncEdit>(&edit->value))
                     edit = adaptive_sync_edit(*sync);
+                resolve_tearing_toggle(*edit);
                 config_->edit(std::move(*edit), [this, done = std::move(done)](
                                                     LiveConfig::EditResult result) {
                     if (!result) {
@@ -934,10 +947,23 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         config_error_visible_ = true;
     }
 
+    // Toggling from off returns to the mode last in use this session.
+    void resolve_tearing_toggle(seaside::SettingEdit &edit) const {
+        const auto *value = std::get_if<std::string>(&edit.value);
+        if (edit.setting == seaside::Setting::tearing && value && *value == "toggle") {
+            edit.value = std::string(seaside::tearing_mode_name(seaside::toggle_tearing_mode(
+                config_->transaction().active().render.tearing, last_tearing_on_)));
+        }
+    }
+
     void apply_render_policy() {
         const auto &transaction = config_->transaction();
         const auto &config = transaction.active();
-        scene_.set_render_policy(config.render.direct_scanout, config.render.allow_tearing,
+        if (config.render.tearing != seaside::TearingMode::off) {
+            last_tearing_on_ = config.render.tearing;
+        }
+        scene_.set_render_policy(config.render.direct_scanout,
+                                 scene_tearing_mode(config.render.tearing),
                                  config.night_light.enabled, config.night_light.temperature_kelvin);
         scene_.set_blur(config.render.blur.enabled, config.render.blur.strength,
                         config.render.blur.passes);
@@ -1641,6 +1667,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     bool output_config_pending_ = false;
     bool idle_power_changed_ = false;
     bool config_error_visible_ = false;
+    seaside::TearingMode last_tearing_on_ = seaside::TearingMode::client;
     bool ipc_exiting_ = false;
     bool clean_exit_ = false;
     bool ready_ = false;

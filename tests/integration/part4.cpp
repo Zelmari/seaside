@@ -5081,9 +5081,9 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     REQUIRE(wait_pixel(connection, game, right.get(), 157, 86, 0xffffff));
     REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 1)));
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
-    fixture.scene.set_render_policy(false, false, false, 4500);
+    fixture.scene.set_render_policy(false, SEASIDE_TEARING_OFF, false, 4500);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
-    fixture.scene.set_render_policy(true, false, false, 4500);
+    fixture.scene.set_render_policy(true, SEASIDE_TEARING_OFF, false, 4500);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
     xdg_toplevel_unset_fullscreen(game.toplevel);
     xdg_toplevel_unset_maximized(game.toplevel);

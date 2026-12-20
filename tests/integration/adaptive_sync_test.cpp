@@ -104,7 +104,7 @@ TEST_F(AdaptiveSync, FocusThatReturnsQuicklyLeavesAdaptiveSyncOn) {
 TEST_F(AdaptiveSync, TheCommitThatCarriesTheChangeIsNotATearingFlip) {
     bench::model_drm_output(true);
     ASSERT_NO_FATAL_FAILURE(start());
-    rig.scene().set_render_policy(true, true, false, 4500);
+    rig.scene().set_render_policy(true, SEASIDE_TEARING_CLIENT, false, 4500);
     ASSERT_TRUE(rig.request_game_tearing());
     ASSERT_TRUE(rig.set_game_fullscreen(true));
     ASSERT_TRUE(rig.wait([&] { return rig.adaptive_sync_applied(); }, a_few_frames));

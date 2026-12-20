@@ -371,14 +371,14 @@ int main() {
     expect_rebuild(f, ORANGE, [&] { seaside_scene_set_blur(f.scene, true, 0.5, 1); });
     expect_rebuild(f, ORANGE, [&] { seaside_scene_set_blur(f.scene, false, 0.5, 1); });
     expect_rebuild(f, ORANGE,
-                   [&] { seaside_scene_set_render_policy(f.scene, false, false, false, 4500); });
+                   [&] { seaside_scene_set_render_policy(f.scene, false, SEASIDE_TEARING_OFF, false, 4500); });
     expect_rebuild(f, ORANGE,
-                   [&] { seaside_scene_set_render_policy(f.scene, true, false, false, 4500); });
+                   [&] { seaside_scene_set_render_policy(f.scene, true, SEASIDE_TEARING_OFF, false, 4500); });
     // Night light requests a LUT; headless has none, so the build clears it.
     expect_rebuild(f, ORANGE,
-                   [&] { seaside_scene_set_render_policy(f.scene, true, false, true, 4500); });
+                   [&] { seaside_scene_set_render_policy(f.scene, true, SEASIDE_TEARING_OFF, true, 4500); });
     expect_rebuild(f, ORANGE,
-                   [&] { seaside_scene_set_render_policy(f.scene, true, false, false, 4500); });
+                   [&] { seaside_scene_set_render_policy(f.scene, true, SEASIDE_TEARING_OFF, false, 4500); });
     // A gamma change pending in the scene output goes into a built state.
     expect_rebuild(f, ORANGE, [&] {
         CHECK(viewport);
