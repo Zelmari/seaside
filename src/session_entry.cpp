@@ -2,6 +2,7 @@
 #include "build_info.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
+#include "loop_scheduling.hpp"
 #include "media_playback.hpp"
 #include "output_capture.hpp"
 #include "satellite.hpp"
@@ -451,6 +452,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
         ipc_ = std::move(*ipc);
         control_.set_renderer(seaside_wlr_renderer_name(server_.renderer()));
+        control_.set_gpu_priority(seaside_wlr_renderer_priority(server_.renderer()));
         auto satellite = seaside::Satellite::reserve(loop_, socket_, runtime);
         if (satellite) {
             satellite_ = std::move(*satellite);
@@ -1653,6 +1655,13 @@ run_session(seaside::LoadedConfig config, seaside::Wallpaper wallpaper, seaside:
     if (!session.configure(std::move(config), store, std::move(wallpaper), runtime)) {
         return std::unexpected("configuration-or-ipc");
     }
+    // The renderer and first outputs are up, so their start-up work does not
+    // count against the real-time CPU-time limit. Threads that exist already
+    // keep their policy; later threads and children start at SCHED_OTHER.
+    const auto scheduling = seaside::configure_loop_scheduling();
+    const char *gpu_priority = seaside_wlr_renderer_priority((*server)->renderer());
+    std::fprintf(stderr, "seaside: %s; gpu priority %s\n", seaside::describe(scheduling).c_str(),
+                 gpu_priority ? gpu_priority : "unknown");
     const bool dispatched = (*server)->run().has_value();
     auto result = session.shut_down();
     if (!dispatched) {

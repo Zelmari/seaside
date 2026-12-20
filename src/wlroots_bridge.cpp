@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <new>
 #include <type_traits>
 
@@ -11,6 +12,7 @@ extern "C" {
 #include <wlr/backend.h>
 #include <wlr/config.h>
 #if WLR_HAS_GLES2_RENDERER
+#include <wlr/render/egl.h>
 #include <wlr/render/gles2.h>
 #endif
 #if WLR_HAS_VULKAN_RENDERER && __has_include(<vulkan/vulkan_core.h>)
@@ -420,4 +422,35 @@ const char *seaside_wlr_renderer_name(struct wlr_renderer *renderer) {
 
 void seaside_wlr_renderer_destroy(struct wlr_renderer *renderer) {
     wlr_renderer_destroy(renderer);
+}
+
+const char *seaside_wlr_renderer_priority(struct wlr_renderer *renderer) {
+#if WLR_HAS_GLES2_RENDERER && defined(EGL_CONTEXT_PRIORITY_LEVEL_IMG)
+    if (!renderer || !wlr_renderer_is_gles2(renderer)) {
+        return nullptr;
+    }
+    auto *egl = wlr_gles2_renderer_get_egl(renderer);
+    const EGLDisplay display = wlr_egl_get_display(egl);
+    const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
+    // eglQueryContext needs neither a current context nor the renderer's thread.
+    EGLint priority = 0;
+    if (!extensions || !std::strstr(extensions, "EGL_IMG_context_priority") ||
+        !eglQueryContext(display, wlr_egl_get_context(egl), EGL_CONTEXT_PRIORITY_LEVEL_IMG,
+                         &priority)) {
+        return nullptr;
+    }
+    switch (priority) {
+    case EGL_CONTEXT_PRIORITY_HIGH_IMG:
+        return "high";
+    case EGL_CONTEXT_PRIORITY_MEDIUM_IMG:
+        return "medium";
+    case EGL_CONTEXT_PRIORITY_LOW_IMG:
+        return "low";
+    default:
+        return nullptr;
+    }
+#else
+    (void)renderer;
+    return nullptr;
+#endif
 }

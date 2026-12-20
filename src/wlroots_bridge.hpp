@@ -32,5 +32,8 @@ seaside_wlr_attachment_sync(struct wlr_surface *surface);
 bool seaside_wlr_surface_waits_for_sync_replacement(struct wlr_surface *surface);
 bool seaside_wlr_has_explicit_attachments();
 const char *seaside_wlr_renderer_name(struct wlr_renderer *renderer);
+// "high", "medium" or "low" as EGL reports the GLES renderer context; null for
+// other renderers or when the driver does not expose context priority.
+const char *seaside_wlr_renderer_priority(struct wlr_renderer *renderer);
 
 #endif

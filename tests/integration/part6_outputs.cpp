@@ -361,6 +361,29 @@ TEST_F(OutputTrial, ReportsNoUsableOutputsAndRecoversTheSameOutputAndWorkspace) 
     EXPECT_EQ(watermark, before_rename + 1);
 }
 
+TEST_F(OutputTrial, RenderDiagnosticsReportLoopAndGpuScheduling) {
+    auto output = make_output();
+    ASSERT_TRUE(output);
+    ASSERT_NO_FATAL_FAILURE(attach(output.get(), "monitor", 0));
+    SessionControl control(*scene, *desktop, *outputs);
+    auto diagnostics =
+        control.query("query.diagnostics", *live, *trace, paths.user.string(), "ready", nullptr);
+    ASSERT_TRUE(diagnostics);
+    const auto &scheduling = diagnostics->at("scheduling");
+    // This process never asked for real-time scheduling.
+    EXPECT_EQ(scheduling.at("cpu_policy"), "other");
+    EXPECT_EQ(scheduling.at("cpu_priority"), 0);
+    EXPECT_EQ(scheduling.at("cpu_source"), "none");
+    EXPECT_EQ(scheduling.at("rt_revoked"), false);
+    EXPECT_TRUE(scheduling.at("gpu_priority").is_null());
+    control.set_gpu_priority("high");
+    diagnostics =
+        control.query("query.diagnostics", *live, *trace, paths.user.string(), "ready", nullptr);
+    ASSERT_TRUE(diagnostics);
+    EXPECT_EQ(diagnostics->at("scheduling").at("gpu_priority"), "high");
+    EXPECT_EQ(diagnostics->at("outputs").size(), 1u);
+}
+
 TEST_F(OutputTrial, ReportsScratchpadByNameAndKeepsNumberedWorkspaceQueriesStable) {
     auto left = make_output();
     auto right = make_output();

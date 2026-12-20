@@ -29,6 +29,7 @@ class SessionControl {
     IpcResult window_icon(WindowId id) const;
     void publish(IpcServer &ipc);
     void set_renderer(const char *renderer) noexcept { renderer_ = renderer; }
+    void set_gpu_priority(const char *priority) noexcept { gpu_priority_ = priority; }
 
   private:
     struct FocusState {
@@ -90,6 +91,7 @@ class SessionControl {
     Desktop &desktop_;
     OutputConfig &outputs_;
     const char *renderer_ = nullptr;
+    const char *gpu_priority_ = nullptr;
     std::map<WindowId, PublishedWindow> published_windows_;
     std::map<WorkspaceId, WorkspaceState> published_workspaces_;
     std::map<OutputId, PublishedOutput> published_outputs_;

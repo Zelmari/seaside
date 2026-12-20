@@ -1,4 +1,5 @@
 #include "session_control.hpp"
+#include "loop_scheduling.hpp"
 #include "trace.hpp"
 
 #include <algorithm>
@@ -340,7 +341,17 @@ IpcJson SessionControl::diagnostics(Trace &trace) const {
                                          : Json(nullptr)},
         });
     }
-    return {{"outputs", std::move(outputs)}, {"trace", trace.status()}};
+    // The loop thread's policy is read live: the CPU-time guard or rtkit may
+    // have withdrawn real-time scheduling since startup.
+    const auto cpu = loop_scheduling_status();
+    return {{"outputs", std::move(outputs)},
+            {"trace", trace.status()},
+            {"scheduling",
+             {{"cpu_policy", cpu_policy_name(cpu.policy)},
+              {"cpu_priority", cpu.priority},
+              {"cpu_source", cpu_source_name(cpu.source)},
+              {"rt_revoked", cpu.revoked},
+              {"gpu_priority", gpu_priority_ ? Json(gpu_priority_) : Json(nullptr)}}}};
 }
 
 IpcResult SessionControl::window_icon(WindowId id) const {
