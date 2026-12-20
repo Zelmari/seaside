@@ -287,8 +287,10 @@ struct scene_output {
     struct wlr_drm_syncobj_timeline *composition_timeline;
     // The buffer of the last composed commit, kept so a frame with no damage
     // can show it again without rendering. The front_ fields record the
-    // inputs other than damage that decided what that build rendered.
+    // inputs other than damage that decided what that build rendered, and
+    // why it was composed.
     struct wlr_buffer *front;
+    const char *front_fallback;
     struct wl_array frame_consumers;
     uint64_t unsubmitted_point;
     uint64_t tearing_window;
@@ -297,7 +299,7 @@ struct scene_output {
     bool blur_active, front_blur;
     blocked_blur blocked;
     LutRequest lut_request;
-    int front_render_locks, front_cursor_locks;
+    int front_render_locks;
 };
 static_assert(std::is_standard_layout_v<scene_output>);
 
@@ -2081,6 +2083,10 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
     struct scene_output *view = wl_container_of(listener, view, commit);
     const struct wlr_output_event_commit *event =
         static_cast<const wlr_output_event_commit *>(data);
+    // Defensive: no reachable commit needs this. Enable, mode and render
+    // format commits attach a new swapchain buffer, enable, mode, transform
+    // and scale damage the whole scene output, and a build after an image
+    // description commit renders the same pixels. Keep the invariant local.
     if (event->state->committed & (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE |
                                    WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_TRANSFORM |
                                    WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_IMAGE_DESCRIPTION)) {
@@ -2435,14 +2441,16 @@ static bool front_reusable(struct scene_output *view, bool blur, int render_lock
            !internal.prev_supplied_color_transform && internal.dmabuf_feedback_debounce == 0 &&
            scene_output->scene->WLR_PRIVATE.debug_damage_option == WLR_SCENE_DEBUG_DAMAGE_NONE &&
            view->lut_request == LutRequest::clean && !view->retry_composed && !view->retry_frame &&
-           // Locks and blur decide between scanout and composition.
-           render_locks == view->front_render_locks &&
-           output->software_cursor_locks == view->front_cursor_locks && blur == view->front_blur &&
+           // Locks and blur decide between scanout and composition. A visible
+           // software cursor also blocks scanout, but it appears, moves and
+           // disappears only with damage, and so does a software-cursor lock
+           // that hides the hardware cursor.
+           render_locks == view->front_render_locks && blur == view->front_blur &&
            // A tearing candidate gets a fresh asynchronous flip as before.
            (blur || !tearing_candidate(view));
 }
 
-static bool commit_front(struct scene_output *view, bool blur) {
+static bool commit_front(struct scene_output *view) {
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
     auto &internal = scene_output->WLR_PRIVATE;
@@ -2487,7 +2495,9 @@ static bool commit_front(struct scene_output *view, bool blur) {
     view->pending_commit = output->commit_seq;
     view->pending_mode = "composed";
     view->pending_tearing = false;
-    view->pending_fallback = composed_fallback(view, blur);
+    // The reason recorded with the buffer: after a rejected scanout the
+    // retry flag that explains it is already clear.
+    view->pending_fallback = view->front_fallback;
     return true;
 }
 
@@ -2518,7 +2528,7 @@ static bool commit_frame(struct scene_output *view) {
     // Count this frame's own lock too: it decides scanout eligibility as well.
     const int render_locks = output->attach_render_locks + (render_locked ? 1 : 0);
     if (front_reusable(view, blur, render_locks)) {
-        return commit_front(view, blur);
+        return commit_front(view);
     }
     // Let the swapchain hand the front buffer back for this build, as it
     // would without reuse. A successful composed commit records a new one.
@@ -2624,8 +2634,8 @@ static bool commit_frame(struct scene_output *view) {
     if (committed && state.buffer && !scanout) {
         view->front = wlr_buffer_lock(state.buffer);
         view->front_render_locks = render_locks;
-        view->front_cursor_locks = output->software_cursor_locks;
         view->front_blur = blur;
+        view->front_fallback = composed_fallback(view, blur);
     }
     if (!committed && scanout && state.signal_timeline) {
         wlr_drm_syncobj_timeline_unref(view->unsubmitted_scanout);
