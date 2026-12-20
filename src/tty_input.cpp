@@ -153,14 +153,48 @@ static bool pointer_locked(const TtyInputState *input) {
     return input->constraint && input->constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
 }
 
-static void leave_constraint(TtyInputState *input, bool notify_client) {
+// Xwayland emulates XWarpPointer, and SDL its warp fallback, with a locked
+// pointer and a cursor position hint. Show the cursor where the client left
+// it once the lock ends. The hint is in the locked surface's coordinates.
+static bool warp_to_cursor_hint(TtyInputState *input, struct wlr_pointer_constraint_v1 *lock) {
+    const auto &hint = lock->current.cursor_hint;
+    if (lock->type != WLR_POINTER_CONSTRAINT_V1_LOCKED || !hint.enabled) {
+        return false;
+    }
+    TtyPointerTarget at{};
+    at.surface = lock->surface;
+    seaside_pointer_content content;
+    if (!input->observer->pointer_target(at) || at.surface != lock->surface ||
+        !input->observer->pointer_content(lock->surface, content)) {
+        return false;
+    }
+    const double x = at.lx + (hint.x - at.sx) * content.layout_per_surface_x;
+    const double y = at.ly + (hint.y - at.sy) * content.layout_per_surface_y;
+    // A zero-size box is an unclipped target. Otherwise ignore a hint that
+    // lies outside the visible surface.
+    const bool unclipped = content.bounds.width <= 0 || content.bounds.height <= 0;
+    if ((!unclipped && !seaside_cursor_contains(content.bounds, {x, y})) ||
+        !input->observer->place_pointer(x, y)) {
+        return false;
+    }
+    if (input->seat->pointer_state.focused_surface == lock->surface) {
+        wlr_seat_pointer_warp(input->seat, hint.x, hint.y);
+    }
+    return true;
+}
+
+// Returns whether the cursor moved to the client's position hint. Teardown
+// and device removal leave the cursor where it is.
+static bool leave_constraint(TtyInputState *input, bool notify_client, bool honour_hint = true) {
     if (!input->constraint) {
-        return;
+        return false;
     }
     const bool locked = pointer_locked(input);
     struct wlr_pointer_constraint_v1 *constraint = input->constraint;
     input->constraint = nullptr;
     wl_list_remove(&input->constraint_destroy.link);
+    // Read the hint first: deactivating a one-shot constraint destroys it.
+    const bool warped = locked && honour_hint && warp_to_cursor_hint(input, constraint);
     if (notify_client) {
         // Deactivating a one-shot constraint destroys it synchronously.
         wlr_pointer_constraint_v1_send_deactivated(constraint);
@@ -168,6 +202,7 @@ static void leave_constraint(TtyInputState *input, bool notify_client) {
     if (locked) {
         input->observer->pointer_locked(false);
     }
+    return warped;
 }
 
 static void handle_constraint_destroy(struct wl_listener *listener, void *data) noexcept {
@@ -413,7 +448,10 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
     if (candidate && candidate == input->constraint) {
         return window;
     }
-    leave_constraint(input, true);
+    if (leave_constraint(input, true)) {
+        // The cursor moved to the old lock's hint; hover is out of date.
+        return refresh_constraint(input, window, retry_restore);
+    }
 
     if (input->restore_fullscreen_lock && retry_restore) {
         candidate = restore_pending_lock(input, focus, hover, candidate, window);
@@ -673,7 +711,7 @@ static void forget_constraint_protocol(TtyInputState *input) {
 static void handle_constraints_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     TtyInputState *input = wl_container_of(listener, input, constraints_destroy);
-    leave_constraint(input, false);
+    leave_constraint(input, false, false);
     forget_constraint_protocol(input);
 }
 
@@ -805,7 +843,7 @@ static void remove_device(struct tty_device *device) {
             }
         }
         if (--input->snapshot.pointers == 0 && input->seat) {
-            leave_constraint(input, true);
+            leave_constraint(input, true, false);
             wlr_seat_pointer_notify_clear_focus(input->seat);
             refresh_capabilities(input);
         }
@@ -1574,7 +1612,7 @@ static void detach(TtyInputState *input) {
     }
     input->attached = false;
     cancel_seat_drag(input->seat);
-    leave_constraint(input, true);
+    leave_constraint(input, true, false);
     set_keyboard_focus(input, nullptr);
     wl_list_remove(&input->new_input.link);
     wl_list_remove(&input->backend_destroy.link);
@@ -1629,7 +1667,7 @@ static void handle_seat_destroy(struct wl_listener *listener, void *data) noexce
     TtyInputState *input = wl_container_of(listener, input, seat_destroy);
     seaside_text_input_destroy(input->text_input);
     input->text_input = nullptr;
-    leave_constraint(input, false);
+    leave_constraint(input, false, false);
     wl_list_remove(&input->seat_destroy.link);
     wl_list_remove(&input->pointer_focus_change.link);
     leave_cursor_surface(input);

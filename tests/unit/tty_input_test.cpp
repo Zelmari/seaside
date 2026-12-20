@@ -1292,6 +1292,102 @@ static void exercise_wayland_pointer(void) {
     wl_display_destroy(server);
 }
 
+// A locked pointer's cursor position hint places the cursor on unlock, as
+// Xwayland's XWarpPointer emulation and SDL's warp fallback expect.
+struct hint_scene : pointer_scene {
+    unsigned placements;
+
+    bool pointer_target(seaside::TtyPointerTarget &target) noexcept override {
+        if (!pointer_scene::pointer_target(target)) {
+            return false;
+        }
+        target.lx = x;
+        target.ly = y;
+        return true;
+    }
+
+    bool place_pointer(double px, double py) noexcept override {
+        x = px;
+        y = py;
+        ++placements;
+        return true;
+    }
+};
+
+static struct zwp_locked_pointer_v1 *lock_right(struct wl_display *server,
+                                                struct pointer_client *right, hint_scene *scene) {
+    struct zwp_locked_pointer_v1 *lock = zwp_pointer_constraints_v1_lock_pointer(
+        right->events.constraints, right->surface, right->events.pointer, nullptr,
+        ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    zwp_locked_pointer_v1_add_listener(lock, &lock_listener, &right->events);
+    round_trip(server, right->display);
+    check(scene->locked, "pointer lock did not activate");
+    return lock;
+}
+
+static void exercise_lock_cursor_hint(void) {
+    struct wl_display *server = wl_display_create();
+    struct wlr_backend backend = {};
+    struct wlr_keyboard keyboard = {};
+    struct wlr_pointer pointer = {};
+    hint_scene scene{};
+    scene.x = 120;
+    scene.y = 10;
+    create_pointer_seat(server, &backend, &keyboard, &pointer, &scene);
+    struct pointer_client left = {}, right = {};
+    scene.surfaces[0] = connect_pointer_client(server, &left);
+    scene.surfaces[1] = connect_pointer_client(server, &right);
+    scene.input->set_focus(scene.surfaces[1]);
+    scene.input->refresh_pointer();
+    round_trip(server, right.display);
+
+    // The client destroys its lock after hinting where its cursor now is.
+    struct zwp_locked_pointer_v1 *lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_int(30),
+                                                   wl_fixed_from_int(40));
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    check(scene.placements == 0 && scene.x == 120 && scene.y == 10,
+          "a cursor position hint moved the cursor while the pointer was locked");
+    zwp_locked_pointer_v1_destroy(lock);
+    round_trip(server, right.display);
+    check(!scene.locked && scene.placements == 1 && scene.x == 130 && scene.y == 40,
+          "unlocking did not place the cursor at the client's position hint");
+    struct wlr_seat *seat = scene.input->seat();
+    check(seat->pointer_state.sx == 30 && seat->pointer_state.sy == 40,
+          "the seat kept the pre-unlock surface position");
+
+    // Losing focus deactivates the lock; the hint still applies.
+    lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_int(5),
+                                                   wl_fixed_from_int(6));
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    scene.input->set_focus(scene.surfaces[0]);
+    round_trip(server, right.display);
+    check(!scene.locked && scene.placements == 2 && scene.x == 105 && scene.y == 6,
+          "deactivating a lock did not honour its position hint");
+    zwp_locked_pointer_v1_destroy(lock);
+
+    // Without a hint the cursor stays where the lock held it.
+    scene.input->set_focus(scene.surfaces[1]);
+    round_trip(server, right.display);
+    lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_destroy(lock);
+    round_trip(server, right.display);
+    check(!scene.locked && scene.placements == 2 && scene.x == 105 && scene.y == 6,
+          "unlocking without a hint moved the cursor");
+
+    disconnect_pointer_client(server, &left);
+    disconnect_pointer_client(server, &right);
+    wl_display_destroy_clients(server);
+    scene.input.reset();
+    wlr_pointer_finish(&pointer);
+    wlr_keyboard_finish(&keyboard);
+    wlr_backend_finish(&backend);
+    wl_display_destroy(server);
+}
+
 static const char mime[] = "text/plain;charset=utf-8";
 
 struct data_client {
@@ -1756,6 +1852,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 1 || (argc == 2 && strcmp(argv[1], "pointer") == 0)) {
         exercise_wayland_pointer();
+        exercise_lock_cursor_hint();
     }
     if (argc == 1 || (argc == 2 && strcmp(argv[1], "cursor") == 0)) {
         exercise_wayland_cursor();
