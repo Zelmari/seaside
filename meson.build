@@ -112,7 +112,8 @@ display_protocols = {}
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
-                    'unstable/xdg-decoration/xdg-decoration-unstable-v1']
+                    'unstable/xdg-decoration/xdg-decoration-unstable-v1',
+                    'staging/alpha-modifier/alpha-modifier-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
   header = custom_target(
@@ -836,6 +837,7 @@ part4_fixture = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   display_protocols['alpha-modifier-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
