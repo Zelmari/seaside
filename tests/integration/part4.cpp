@@ -4674,17 +4674,22 @@ bool map_overlay_on_scanout_retry(const Fixture &fixture, Connection &connection
     REQUIRE(connection.wait(game, [&] { return overlay.serial != 0; }));
     // The mapping commit queues layer arrangement at idle. Interleave a
     // rejected scanout before that arrangement; its retry runs just after it.
+    // Frames repaint at idle, so emit this one before the mapping commit is
+    // handled, as when a page flip precedes the client in one epoll batch.
     struct MapFault {
-        uint32_t game_id;
+        uint32_t game_id, overlay_id;
         wlr_output *output;
         bool fired = false, rejected = false, normal_sent = false;
         bool retried = false, normal_at_retry = false;
-    } fault{wl_proxy_get_id(reinterpret_cast<wl_proxy *>(game.surface)), portrait};
+    } fault{wl_proxy_get_id(reinterpret_cast<wl_proxy *>(game.surface)),
+            wl_proxy_get_id(reinterpret_cast<wl_proxy *>(overlay.surface)), portrait};
     auto reject_before_map = [](void *data, wl_protocol_logger_type direction,
                                 const wl_protocol_logger_message *message) {
         auto &fault = *static_cast<MapFault *>(data);
         if (!fault.fired && direction == WL_PROTOCOL_LOGGER_REQUEST &&
-            std::strcmp(message->message->name, "sync") == 0) {
+            std::strcmp(message->message->name, "commit") == 0 &&
+            std::strcmp(wl_resource_get_class(message->resource), "wl_surface") == 0 &&
+            wl_resource_get_id(message->resource) == fault.overlay_id) {
             fault.fired = true;
             part8_reject_frame_now(fault.output);
         }

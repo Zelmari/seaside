@@ -751,6 +751,31 @@ test('part8-display-protocols', part3_fixture, args: ['--display-protocols'],
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,8.2,11,12.2b'},
 )
 
+# Interposes sendmsg to time client socket writes; keep it out of LTO so the
+# definition stays exported for libwayland.
+input_flush_bench = executable(
+  'seaside-bench-input-flush', 'tests/bench/input_flush.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, xkbcommon],
+  cpp_args: ['-fno-lto'], link_args: ['-Wl,--export-dynamic-symbol=sendmsg'],
+  link_with: [core, tty_foundation], install: false,
+)
+benchmark('input-flush', input_flush_bench, timeout: 30)
+input_before_frame = executable(
+  'seaside-input-before-frame', 'tests/integration/input_before_frame.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, xkbcommon],
+  link_args: ['-Wl,--wrap=wl_client_flush', '-Wl,--wrap=wl_display_flush_clients',
+              '-Wl,--wrap=wl_event_loop_add_idle', '-Wl,--wrap=wl_event_source_remove',
+              '-Wl,--wrap=wlr_output_commit_state', '-Wl,--export-dynamic-symbol=sendmsg'],
+  # Keep the sendmsg interposer out of LTO so libwayland binds to it.
+  cpp_args: ['-fno-lto'],
+  link_with: [core, tty_foundation], install: false,
+)
+test('part8-input-before-frame', input_before_frame, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,12.2b'},
+)
+
 part8_night_light = executable(
   'seaside-part8-night-light', 'tests/integration/part8_night_light.cpp',
   include_directories: include_directories('src'),

@@ -1,4 +1,5 @@
 #include "tty_input.hpp"
+#include "seat_flush.hpp"
 #include "text_input.hpp"
 #include "wl_array_span.hpp"
 #include "wlr_input_method_compat.hpp"
@@ -106,6 +107,8 @@ struct TtyInputState {
     struct wl_listener drag_origin_destroy;
     struct wlr_surface *drag_origin;
     struct tty_device *pointer_grab_device;
+    struct wl_event_loop *loop;
+    struct wl_event_source *client_flush;
 };
 static_assert(std::is_standard_layout_v<TtyInputState>);
 
@@ -142,6 +145,28 @@ struct tty_device {
 static_assert(std::is_standard_layout_v<tty_device>);
 
 static void refresh_pointer_focus(TtyInputState *input) noexcept;
+
+static void flush_input_clients(void *data) noexcept {
+    auto *input = static_cast<TtyInputState *>(data);
+    input->client_flush = nullptr;
+    seaside::flush_focused_clients(input->seat);
+}
+
+/* The first input event of a dispatch queues one flush of the focused clients.
+ * It runs after the remaining ready fds, so a burst of events is one write, and
+ * it does not wait for wl_display_run to flush every client next iteration. */
+static void queue_client_flush(TtyInputState *input) {
+    if (!input->client_flush && input->seat && input->loop) {
+        input->client_flush = wl_event_loop_add_idle(input->loop, flush_input_clients, input);
+    }
+}
+
+static void cancel_client_flush(TtyInputState *input) {
+    if (input->client_flush) {
+        wl_event_source_remove(input->client_flush);
+        input->client_flush = nullptr;
+    }
+}
 
 static uint32_t monotonic_msec(void) {
     struct timespec now = {};
@@ -1056,6 +1081,7 @@ static void handle_relative_motion(struct wl_listener *listener, void *data) noe
     struct tty_device *device = wl_container_of(listener, device, event);
     auto *event = static_cast<const wlr_pointer_motion_event *>(data);
     TtyInputState *input = device->input;
+    queue_client_flush(input);
     if (input->seat && input->relative_pointer && input->consumed_button_count == 0) {
         wlr_relative_pointer_manager_v1_send_relative_motion(
             input->relative_pointer, input->seat, (uint64_t)event->time_msec * 1000, event->delta_x,
@@ -1071,6 +1097,7 @@ static void handle_absolute_motion(struct wl_listener *listener, void *data) noe
     struct tty_device *device = wl_container_of(listener, device, absolute_motion);
     auto *event = static_cast<const wlr_pointer_motion_absolute_event *>(data);
     TtyInputState *input = device->input;
+    queue_client_flush(input);
     move_pointer(input, event->time_msec, true, event->x, event->y);
     if (isfinite(event->x) && isfinite(event->y)) {
         input->observer->input_activity(true);
@@ -1116,6 +1143,7 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) noex
     if (!seat) {
         return;
     }
+    queue_client_flush(input);
     const uint32_t button = event->button;
     const bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
     /* Device removal can synthesize a release without local input. */
@@ -1202,6 +1230,7 @@ static void handle_pointer_axis(struct wl_listener *listener, void *data) noexce
     struct tty_device *device = wl_container_of(listener, device, axis);
     auto *event = static_cast<const wlr_pointer_axis_event *>(data);
     TtyInputState *input = device->input;
+    queue_client_flush(input);
     input->observer->input_activity(true);
     if (input->seat && input->consumed_button_count == 0) {
         update_pointer_target(input, event->time_msec);
@@ -1224,6 +1253,7 @@ static void handle_pointer_frame(struct wl_listener *listener, void *data) noexc
     (void)data;
     struct tty_device *device = wl_container_of(listener, device, frame);
     TtyInputState *input = device->input;
+    queue_client_flush(input);
     if (input->seat) {
         if (device->drag_release_pending) {
             device->drag_release_pending = false;
@@ -1374,6 +1404,7 @@ static void deliver_key(TtyInputState *input, struct wlr_keyboard_key_event even
 static void handle_group_key(struct wl_listener *listener, void *data) noexcept {
     TtyInputState *input = wl_container_of(listener, input, group_key);
     auto *event = static_cast<const wlr_keyboard_key_event *>(data);
+    queue_client_flush(input);
     if (event->keycode >= KEY_CNT) {
         return;
     }
@@ -1429,6 +1460,7 @@ static void deliver_modifiers(TtyInputState *input, const struct wlr_keyboard_mo
 static void handle_group_modifiers(struct wl_listener *listener, void *data) noexcept {
     TtyInputState *input = wl_container_of(listener, input, group_modifiers);
     auto *keyboard = static_cast<const wlr_keyboard *>(data);
+    queue_client_flush(input);
     deliver_modifiers(input, &keyboard->modifiers);
 }
 
@@ -1627,6 +1659,7 @@ static const struct wlr_keyboard_impl client_keyboard_impl = {.name = "seaside-s
 static void handle_seat_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     TtyInputState *input = wl_container_of(listener, input, seat_destroy);
+    cancel_client_flush(input);
     seaside_text_input_destroy(input->text_input);
     input->text_input = nullptr;
     leave_constraint(input, false);
@@ -1719,6 +1752,7 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
     }
 
     input->seat = seat;
+    input->loop = wl_display_get_event_loop(display);
     input->text_input = text_input;
     input->group = group;
     input->shortcut_state = shortcut_state;
@@ -1775,8 +1809,17 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
     return true;
 }
 
+void TtyInput::flush_pending_clients() noexcept {
+    auto *input = state_.get();
+    if (input->client_flush) {
+        cancel_client_flush(input);
+        seaside::flush_focused_clients(input->seat);
+    }
+}
+
 TtyInput::~TtyInput() noexcept {
     auto *input = state_.get();
+    cancel_client_flush(input);
     detach(input);
     wlr_seat_destroy(input->seat);
     if (input->relative_pointer) {

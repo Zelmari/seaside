@@ -108,6 +108,9 @@ class TtyInput final {
     bool has_focus_grab() const noexcept;
     void refresh_pointer() noexcept;
     void cursor_presented(wlr_output *output, const timespec *when) noexcept;
+    // Write input queued since the last flush now rather than at idle. Does
+    // nothing when no input was delivered, so it adds no write per frame.
+    void flush_pending_clients() noexcept;
     // Take over a live client grab and return its initiating button, or zero.
     std::uint32_t begin_client_gesture(wlr_seat_client *client, wlr_surface *root,
                                        std::uint32_t serial) noexcept;
