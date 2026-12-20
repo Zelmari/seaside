@@ -322,6 +322,17 @@ capture_test = executable(
   link_with: [capture_foundation, core], install: false,
 )
 test('part11-blur-sync-recovery', capture_test, args: ['blur-recovery'], suite: ['integration', 'part11'], timeout: 10)
+window_capture_pacing = executable(
+  'seaside-window-capture-pacing',
+  ['tests/integration/window_capture_pacing.cpp', xdg_shell_client_header, xdg_shell_private_code],
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
+  link_with: core, install: false,
+)
+test('part3-window-capture-pacing', window_capture_pacing, suite: ['integration', 'part3'],
+  timeout: 20, env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3.1,7'},
+)
 test('part3-output-capture', capture_test, suite: ['integration', 'part3'], timeout: 25,
   env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3.1,7,12.2b'},
 )

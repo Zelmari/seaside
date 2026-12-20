@@ -26,6 +26,7 @@ extern "C" {
 #include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
 #include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
+#include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/transform.h>
@@ -100,11 +101,39 @@ struct window_frame {
 };
 static_assert(std::is_standard_layout_v<window_frame>);
 
-/* Coalesce independent subsurface commits and pace hidden clients at most
- * once per ordinary refresh interval. The one-shot exists only during use. */
+/* The fastest output that currently shows the surface, as the scene picks
+ * for frame pacing. A surface that is hidden or fully occluded has none. */
+static struct wlr_output *visible_output(struct wlr_surface *surface) {
+    struct wlr_output *fastest = nullptr;
+    struct wlr_surface_output *entered;
+    wl_list_for_each(entered, &surface->current_outputs, link) {
+        if (!entered->WLR_PRIVATE.suspended &&
+            (!fastest || entered->output->refresh > fastest->refresh)) {
+            fastest = entered->output;
+        }
+    }
+    return fastest;
+}
+
+/* A shown window follows its output's refresh period, truncated to whole
+ * milliseconds so the capture never falls behind it: 16 ms at 60 Hz, 6 ms
+ * at 144 Hz and 2 ms at 360 Hz. Hidden clients keep an ordinary 60 Hz pace. */
+static int capture_period_ms(const struct seaside_window_source *target) {
+    constexpr int hidden_period_ms = 16;
+    const struct wlr_output *output = visible_output(target->toplevel->base->surface);
+    if (!output || output->refresh <= 0) {
+        return hidden_period_ms;
+    }
+    const int period = 1000000 / output->refresh;
+    return period < 1 ? 1 : period > hidden_period_ms ? hidden_period_ms : period;
+}
+
+/* Coalesce independent subsurface commits to one capture per refresh
+ * period. The one-shot exists only during use. */
 static void schedule(struct seaside_window_source *target) {
     if (target->timer && !target->scheduled) {
-        target->scheduled = wl_event_source_timer_update(target->timer, 16) == 0;
+        target->scheduled =
+            wl_event_source_timer_update(target->timer, capture_period_ms(target)) == 0;
     }
 }
 
@@ -400,7 +429,11 @@ static void draw_surface(struct wlr_surface *surface, int x, int y, void *data) 
 static void callback_surface(struct wlr_surface *surface, int x, int y, void *data) noexcept {
     (void)x;
     (void)y;
-    wlr_surface_send_frame_done(surface, static_cast<const timespec *>(data));
+    // An output that shows the surface already paces its callbacks. Another
+    // one here would let the client draw ahead of that output.
+    if (!visible_output(surface)) {
+        wlr_surface_send_frame_done(surface, static_cast<const timespec *>(data));
+    }
 }
 
 struct capture_sync {
@@ -566,7 +599,7 @@ static int capture_tick(void *data) noexcept {
         }
     }
     // An occluded view can still be on the active workspace. Give the
-    // requested capture its own pacing even if the output skipped that view.
+    // requested capture its own pacing for surfaces that no output shows.
     // The one-shot callbacks are removed on delivery, so the output cannot
     // deliver the same callback a second time.
     if (requested) {
