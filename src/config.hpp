@@ -155,9 +155,13 @@ struct Config {
 
 Config default_config();
 std::string_view default_template() noexcept;
+// Problems that do not stop the config from loading are added to *warnings,
+// for the caller to report once the config is accepted.
 std::expected<Config, Diagnostic> parse_config(std::string_view text,
                                                std::string_view path = "config.toml",
-                                               bool *migrated_playback = nullptr);
+                                               bool *migrated_playback = nullptr,
+                                               std::vector<Diagnostic> *warnings = nullptr);
+void log_config_warnings(const std::vector<Diagnostic> &warnings) noexcept;
 std::string_view tearing_mode_name(TearingMode mode) noexcept;
 std::optional<TearingMode> parse_tearing_mode(std::string_view name) noexcept;
 // Whether a change between two render sections needs the output apply path.

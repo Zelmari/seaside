@@ -89,17 +89,28 @@ TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {
     };
     for (const auto &[text, mode, warns] : cases) {
         SCOPED_TRACE(text);
+        std::vector<seaside::Diagnostic> warnings;
+        // The parser reports a conflict to its caller and never logs it.
         testing::internal::CaptureStderr();
-        const auto parsed = seaside::parse_config(text, "tearing.toml");
-        const auto log = testing::internal::GetCapturedStderr();
+        const auto parsed = seaside::parse_config(text, "tearing.toml", nullptr, &warnings);
+        EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
         ASSERT_TRUE(parsed) << parsed.error().message;
         EXPECT_EQ(parsed->render.tearing, mode);
-        EXPECT_EQ(log.find("tearing.toml") != std::string::npos &&
-                      log.find("overrides allow_tearing") != std::string::npos,
-                  warns)
-            << log;
-        EXPECT_EQ(log.empty(), !warns) << log;
+        ASSERT_EQ(warnings.size(), warns ? 1U : 0U);
+        if (warns) {
+            EXPECT_EQ(warnings[0].path, "tearing.toml");
+            EXPECT_EQ(warnings[0].field, "render.tearing");
+            EXPECT_GT(warnings[0].line, 0U);
+            EXPECT_NE(warnings[0].message.find("overrides allow_tearing"), std::string::npos);
+        }
     }
+    // Rewriting another setting validates the result silently.
+    testing::internal::CaptureStderr();
+    const auto edited =
+        seaside::rewrite_setting("[render]\nallow_tearing=true\ntearing='always'\n",
+                                 seaside::default_config(), {seaside::Setting::idle_minutes, 5});
+    EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+    EXPECT_TRUE(edited);
     for (const auto *text :
          {"[render]\ntearing='on'", "[render]\ntearing=true", "[render]\ntearing='Always'",
           "[render]\ntearing=''", "[render]\ntearing='always'\nallow_tearing='yes'"}) {

@@ -524,7 +524,7 @@ void parse_monitors(Validator &v, const toml::table &table, Config::Monitors &ta
 // [render] tearing, or the older allow_tearing bool. When both are set,
 // tearing wins; if they disagree, say so rather than fail a working config.
 void tearing_mode(Validator &v, const toml::table &table, std::string_view path,
-                  TearingMode &target) {
+                  TearingMode &target, std::vector<Diagnostic> *warnings) {
     const auto *legacy_node = table.get("allow_tearing");
     bool legacy = true;
     v.boolean(table, "allow_tearing", "render.allow_tearing", legacy);
@@ -541,13 +541,11 @@ void tearing_mode(Validator &v, const toml::table &table, std::string_view path,
         v.fail(node, "render.tearing", "Expected off, client, or always");
         return;
     }
-    if (legacy_node && *mode != target) {
+    if (legacy_node && *mode != target && warnings) {
         const auto &where = node->source().begin;
-        std::fprintf(stderr,
-                     "seaside configuration: %.*s:%u:%u render.tearing = \"%s\" overrides "
-                     "allow_tearing = %s; remove allow_tearing\n",
-                     static_cast<int>(std::min<std::size_t>(path.size(), 4096)), path.data(),
-                     where.line, where.column, name->c_str(), legacy ? "true" : "false");
+        warnings->push_back({bounded(path, 4096), where.line, where.column, "render.tearing",
+                             "tearing = \"" + *name + "\" overrides allow_tearing = " +
+                                 (legacy ? "true" : "false") + "; remove allow_tearing"});
     }
     target = *mode;
 }
@@ -594,10 +592,19 @@ std::string_view default_template() noexcept {
     return text;
 }
 
+void log_config_warnings(const std::vector<Diagnostic> &warnings) noexcept {
+    for (const auto &warning : warnings) {
+        std::fprintf(stderr, "seaside configuration: %s:%u:%u %s %s\n", warning.path.c_str(),
+                     warning.line, warning.column, warning.field.c_str(), warning.message.c_str());
+    }
+}
+
 std::expected<Config, Diagnostic> parse_config(std::string_view text, std::string_view path,
-                                               bool *migrated_playback) {
+                                               bool *migrated_playback,
+                                               std::vector<Diagnostic> *warnings) {
     if (migrated_playback)
         *migrated_playback = false;
+    std::vector<Diagnostic> found;
     if (text.size() > max_config_bytes || !safe_table_depth(text)) {
         return std::unexpected(Diagnostic{bounded(path, 4096), 0, 0, "",
                                           "Configuration exceeds size or nesting limit"});
@@ -754,7 +761,7 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
                    "render");
             v.boolean(*table, "direct_scanout", "render.direct_scanout",
                       config.render.direct_scanout);
-            tearing_mode(v, *table, path, config.render.tearing);
+            tearing_mode(v, *table, path, config.render.tearing, warnings ? &found : nullptr);
             v.enumeration<AdaptiveSync>(*table, "adaptive_sync", "render.adaptive_sync",
                                         config.render.adaptive_sync,
                                         {{"off", AdaptiveSync::off},
@@ -817,6 +824,9 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         }
         if (v.failure)
             return std::unexpected(std::move(*v.failure));
+        if (warnings)
+            warnings->insert(warnings->end(), std::make_move_iterator(found.begin()),
+                             std::make_move_iterator(found.end()));
         return config;
     } catch (const toml::parse_error &error) {
         return std::unexpected(Diagnostic{bounded(path, 4096), error.source().begin.line,
