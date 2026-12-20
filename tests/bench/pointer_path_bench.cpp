@@ -6,6 +6,9 @@
 #include "part4.cpp" // NOLINT(bugprone-suspicious-include)
 
 #include <ctime>
+extern "C" {
+#include <wlr/types/wlr_output.h>
+}
 
 namespace {
 
@@ -188,15 +191,58 @@ bool bench_pointer_seat(const Fixture &fixture) {
     return true;
 }
 
+// Brackets each output frame handler, so a projection the desktop defers to
+// before_frame is charged to the reports that caused it.
+struct FrameSpan {
+    FrameSpan() {
+        begin.notify = [](wl_listener *listener, void *) {
+            FrameSpan *span = wl_container_of(listener, span, begin);
+            span->start = thread_cpu_ns();
+            span->open = true;
+        };
+        end.notify = [](wl_listener *listener, void *) {
+            FrameSpan *span = wl_container_of(listener, span, end);
+            span->open = false;
+        };
+        wl_list_init(&begin.link);
+        wl_list_init(&end.link);
+    }
+    ~FrameSpan() {
+        wl_list_remove(&begin.link);
+        wl_list_remove(&end.link);
+    }
+    FrameSpan(const FrameSpan &) = delete;
+    FrameSpan &operator=(const FrameSpan &) = delete;
+
+    // A projection that ends inside a frame handler ran from before_frame.
+    void projected() {
+        if (open) {
+            deferred_ns += thread_cpu_ns() - start;
+            open = false;
+        }
+    }
+
+    wl_listener begin{}, end{};
+    std::uint64_t start = 0, deferred_ns = 0;
+    bool open = false;
+};
+
 bool bench_window_move(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto output = fixture.output();
     REQUIRE(output);
+    FrameSpan span;
+    // The scene's frame listener runs between these two.
+    wl_signal_add(&part3_output_handle(output.get())->events.frame, &span.begin);
     REQUIRE(desktop.add_output(part3_output_handle(output.get()), "headless", output_bounds));
+    wl_signal_add(&part3_output_handle(output.get())->events.frame, &span.end);
     // The session paces interactive resizes to output frames.
     desktop.enable_frame_paced_resize();
     unsigned long projections = 0;
-    desktop.on_projection([&] { ++projections; });
+    desktop.on_projection([&] {
+        ++projections;
+        span.projected();
+    });
     Connection connection(fixture.display);
     Client client;
     REQUIRE(connection.connect(client) && connection.open(client));
@@ -220,6 +266,7 @@ bool bench_window_move(const Fixture &fixture) {
     REQUIRE(begin_drag(fixture, *id, BTN_LEFT, x, y));
     REQUIRE(pump_frames(connection, client));
     const auto projections_before = projections;
+    span.deferred_ns = 0;
     std::vector<std::uint64_t> cpu;
     cpu.reserve(static_cast<std::size_t>(move_frames) * moves_per_frame);
     for (unsigned frame = 0; frame < move_frames; ++frame) {
@@ -237,7 +284,12 @@ bool bench_window_move(const Fixture &fixture) {
     const auto events = static_cast<double>(cpu.size());
     report("window_move_projections_per_event",
            static_cast<double>(projections - projections_before) / events, "count");
-    report("window_move_cpu_per_event", median(std::move(cpu)), "ns");
+    // Total CPU per report: every motion call plus the projections deferred to frames.
+    std::uint64_t total = span.deferred_ns;
+    for (const auto sample : cpu) {
+        total += sample;
+    }
+    report("window_move_cpu_per_event", static_cast<double>(total) / events, "ns");
     desktop.button(0, BTN_LEFT, false, super, x, y);
     fixture.scene.set_frame_observer(nullptr, nullptr);
     const auto final_geometry = desktop.windows().view(*id).geometry;
