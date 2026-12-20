@@ -190,9 +190,12 @@ static struct wlr_buffer *last_commit() {
     return committed.back();
 }
 
+// The scene repaints a frame event at idle. Run that repaint, and any retry
+// it schedules, as the event loop would in the same iteration.
 static void frame(Fixture &f) {
     CHECK(f.output->needs_frame);
     wlr_output_send_frame(f.output);
+    wl_event_loop_dispatch_idle(loop);
 }
 
 static void cursor_frame(Fixture &f) {
@@ -395,15 +398,14 @@ int main() {
     expect_rebuild(f, ORANGE, [&] { wlr_output_lock_attach_render(f.output, false); });
 
     // A rejected reuse fails that frame like a rejected composed frame. The
-    // retry renders.
+    // retry, scheduled for the same iteration, renders.
     reset();
     const auto failed_before = seaside_scene_get_snapshot(f.scene).failed_frames;
     reject_next = true;
     cursor_frame(f);
-    CHECK(counts.reused == 1 && counts.failed == 1 && !counts.commits && !counts.passes);
+    CHECK(counts.reused == 1 && counts.failed == 1);
     CHECK(seaside_scene_get_snapshot(f.scene).failed_frames == failed_before + 1);
-    frame(f);
-    CHECK(counts.builds == 1 && counts.passes == 1 && counts.commits == 1 && counts.reused == 1);
+    CHECK(counts.builds == 1 && counts.passes == 1 && counts.commits == 1);
     CHECK(center_pixel(last_commit()) == ORANGE);
     expect_reuse(f, last_commit(), ORANGE);
 
@@ -415,9 +417,7 @@ int main() {
     wlr_output_schedule_frame(f.output);
     reject_next = true;
     frame(f);
-    CHECK(counts.builds == 1 && counts.failed == 1 && !counts.commits);
-    CHECK(wl_event_loop_dispatch(loop, 0) >= 0);
-    CHECK(counts.builds == 2 && counts.passes == 1 && counts.commits == 1);
+    CHECK(counts.builds == 2 && counts.failed == 1 && counts.passes == 1 && counts.commits == 1);
     CHECK(wlr_swapchain_has_buffer(f.output->swapchain, last_commit()));
     expect_reuse(f, last_commit(), ORANGE);
     CHECK(wl_event_loop_dispatch(loop, 0) >= 0);
