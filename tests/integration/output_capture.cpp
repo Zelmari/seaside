@@ -1378,9 +1378,10 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
                                                 WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
     CHECK(paint(fixture, surface, WIDTH, HEIGHT, CURSOR_RGB) && pump_for(fixture, 50));
     CHECK(async_flips > prior);
-    // A composed tearing candidate's frames with no damage never flip
-    // asynchronously: they show nothing new. Compose long enough for the
-    // scanout feedback countdown to settle first.
+    // A composed tearing candidate's frames with no damage show nothing new,
+    // so they never flip asynchronously: each re-commits the previous
+    // composed buffer, synchronized. Compose long enough for the scanout
+    // feedback countdown to settle first.
     seaside_scene_set_render_policy(scene, false, SEASIDE_TEARING_CLIENT, false, 4500);
     wlr_output_lock_attach_render(fixture->output, true);
     bool composed = true;
@@ -1389,12 +1390,27 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
     }
     prior = async_flips;
     const unsigned prior_sync = sync_flips;
+    struct Reuse {
+        unsigned reused, reused_async;
+    } reuse{};
+    seaside_scene_set_frame_observer(
+        scene,
+        [](void *data, struct wlr_output *, const seaside_scene_frame_observation *frame) {
+            auto &reuse = *static_cast<Reuse *>(data);
+            if (strcmp(frame->event, "commit") == 0 && frame->reused && frame->succeeded) {
+                reuse.reused++;
+                reuse.reused_async += frame->tearing;
+            }
+        },
+        &reuse);
     bool moved = composed && fixture->output->hardware_cursor == fixture->cursor;
     for (unsigned i = 0; moved && i < 3; i++) {
         moved = wlr_output_cursor_move(fixture->cursor, 30 + i, 30) && pump_for(fixture, 50);
     }
+    seaside_scene_set_frame_observer(scene, nullptr, nullptr);
     wlr_output_lock_attach_render(fixture->output, false);
     CHECK(moved && async_flips == prior && sync_flips >= prior_sync + 3);
+    CHECK(reuse.reused >= 3 && !reuse.reused_async);
     return true;
 }
 

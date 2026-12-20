@@ -2687,8 +2687,9 @@ static const char *composed_fallback(const struct scene_output *view, bool blur)
 // composed commit, the build would reproduce that commit's buffer, so it can
 // be committed again without rendering. Damage added in between goes to the
 // ring's current region, which must be empty here, so the ring stays correct.
+// A tearing candidate's frame is reused too: a frame without damage shows
+// nothing new, so it is never an asynchronous flip, built or reused.
 static bool front_reusable(struct scene_output *view, bool blur, int render_locks) {
-    bool forced = false;
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
     auto &internal = scene_output->WLR_PRIVATE;
@@ -2710,12 +2711,10 @@ static bool front_reusable(struct scene_output *view, bool blur, int render_lock
            // software cursor also blocks scanout, but it appears, moves and
            // disappears only with damage, and so does a software-cursor lock
            // that hides the hardware cursor.
-           render_locks == view->front_render_locks && blur == view->front_blur &&
-           // A tearing candidate gets a fresh asynchronous flip as before.
-           (blur || !tearing_candidate(view, &forced));
+           render_locks == view->front_render_locks && blur == view->front_blur;
 }
 
-static bool commit_front(struct scene_output *view) {
+static bool commit_front(struct scene_output *view, bool blur) {
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
     auto &internal = scene_output->WLR_PRIVATE;
@@ -2731,9 +2730,11 @@ static bool commit_front(struct scene_output *view) {
         // backend a fresh release point as a build would, with nothing to wait on.
         wlr_output_state_set_signal_timeline(&state, internal.out_timeline, ++internal.out_point);
     }
-    // Reuse is never a tearing candidate's frame: follow the candidate as a
-    // synchronized build would.
-    track_tearing_candidate(view, 0, monotonic_ns());
+    // A reused frame has no damage, so even a tearing candidate's is
+    // synchronized. Follow the candidate as a build would, so reuse neither
+    // resets nor counts against its asynchronous attempts.
+    bool forced = false;
+    track_tearing_candidate(view, blur ? 0 : tearing_candidate(view, &forced), monotonic_ns());
     const bool committed = wlr_output_commit_state(output, &state);
     observe_commit(view, &state, false, committed, false, true);
     wlr_output_state_finish(&state);
@@ -2781,7 +2782,7 @@ static bool commit_frame(struct scene_output *view) {
     // Count this frame's own lock too: it decides scanout eligibility as well.
     const int render_locks = output->attach_render_locks + (render_locked ? 1 : 0);
     if (front_reusable(view, blur, render_locks)) {
-        return commit_front(view);
+        return commit_front(view, blur);
     }
     // Let the swapchain hand the front buffer back for this build, as it
     // would without reuse. A successful composed commit records a new one.
