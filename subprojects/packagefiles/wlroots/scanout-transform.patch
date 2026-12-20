@@ -254,3 +254,14 @@
  
  	bool scanout = scanout_result == SCANOUT_SUCCESS;
  	if (scene_output->prev_scanout != scanout) {
+--- a/backend/libinput/switch.c
++++ b/backend/libinput/switch.c
+@@ -37,6 +37,8 @@ static bool switch_type_from_libinput(enum libinput_switch type, enum wlr_switch
+ 		*out = WLR_SWITCH_TYPE_KEYPAD_SLIDE;
+ 		return true;
+ #endif
++	default:
++		break;
+ 	}
+ 	return false;
+ }
