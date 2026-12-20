@@ -1809,6 +1809,14 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
     return true;
 }
 
+void TtyInput::flush_pending_clients() noexcept {
+    auto *input = state_.get();
+    if (input->client_flush) {
+        cancel_client_flush(input);
+        seaside::flush_focused_clients(input->seat);
+    }
+}
+
 TtyInput::~TtyInput() noexcept {
     auto *input = state_.get();
     cancel_client_flush(input);

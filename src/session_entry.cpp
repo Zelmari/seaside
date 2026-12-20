@@ -1642,7 +1642,11 @@ run_session(seaside::LoadedConfig config, seaside::Wallpaper wallpaper, seaside:
     if (!input || !(*input)->enable_keyboard((*server)->display())) {
         return std::unexpected("input-or-wayland-keyboard");
     }
-    (*scene)->set_input_seat((*input)->seat());
+    (*scene)->set_input_flush((*input)->seat(),
+                              [](void *data) noexcept {
+                                  static_cast<seaside::TtyInput *>(data)->flush_pending_clients();
+                              },
+                              input->get());
     if (!session.observe(input->get())) {
         return std::unexpected("observation-timer");
     }

@@ -7,6 +7,8 @@
 #include "tty_input.hpp"
 #include "wlr_compat.hpp"
 
+#include <dlfcn.h>
+#include <linux/input-event-codes.h>
 #include <pixman.h>
 #include <poll.h>
 #include <stdio.h>
@@ -26,6 +28,7 @@ extern "C" {
 #include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_seat.h>
 }
 
 namespace {
@@ -44,9 +47,20 @@ struct Calls {
     wl_event_source *captured_idle;
     bool captured_idle_removed;
     wlr_output *reject_next;
+    int watched_fd = -1;
+    unsigned writes;
 } calls;
 
 } // namespace
+
+// libwayland writes to clients with sendmsg; count writes to the test client.
+extern "C" __attribute__((used, visibility("default"))) ssize_t
+sendmsg(int fd, const struct msghdr *message, int flags) {
+    using sendmsg_fn = ssize_t (*)(int, const struct msghdr *, int);
+    static auto real = reinterpret_cast<sendmsg_fn>(dlsym(RTLD_NEXT, "sendmsg"));
+    calls.writes += fd == calls.watched_fd;
+    return real(fd, message, flags);
+}
 
 extern "C" {
 void __real_wl_client_flush(wl_client *client);
@@ -119,6 +133,10 @@ struct Frames {
     bool input_read_before_repaint, readable_at_commit;
     unsigned client_flushes_at_commit;
     int client_fd;
+    // Stand-ins for presentation feedback queued before the frame and frame
+    // callbacks sent after its commit, for a client outside the scene.
+    wlr_seat *seat;
+    bool model_presentation;
 };
 
 void before_frame(void *data, wlr_output *output) noexcept {
@@ -144,6 +162,9 @@ void frame_observed(void *data, wlr_output *output,
     frames.commits += frame->succeeded;
     frames.readable_at_commit = readable(frames.client_fd);
     frames.client_flushes_at_commit = calls.client_flushes;
+    if (frames.model_presentation) {
+        wlr_seat_pointer_send_frame(frames.seat);
+    }
 }
 
 void damage(wlr_output *output) {
@@ -175,6 +196,9 @@ void signal_fd(int fd) {
 int on_flip(int fd, uint32_t, void *data) noexcept {
     auto &sources = *static_cast<Sources *>(data);
     drain(fd);
+    if (sources.frames->model_presentation) {
+        wlr_seat_pointer_send_frame(sources.frames->seat);
+    }
     damage(sources.output);
     wlr_output_send_frame(sources.output);
     return 0;
@@ -309,7 +333,12 @@ int main() {
 
     wlr_output *output = add_output(backend, server->allocator(), renderer);
     check(scene->add_output(output).has_value(), "cannot add output");
-    scene->set_input_seat(input->seat());
+    scene->set_input_flush(
+        input->seat(),
+        [](void *data) noexcept {
+            static_cast<seaside::TtyInput *>(data)->flush_pending_clients();
+        },
+        input.get());
 
     int ends[2];
     check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) == 0, "socketpair failed");
@@ -322,6 +351,7 @@ int main() {
     round_trip(display, loop, client);
     check(globals.compositor && globals.seat, "missing client globals");
     wl_pointer *client_pointer = wl_seat_get_pointer(globals.seat);
+    wl_keyboard *client_keyboard = wl_seat_get_keyboard(globals.seat);
     wl_surface *surface = wl_compositor_create_surface(globals.compositor);
     round_trip(display, loop, client);
     wl_resource *resource = wl_client_get_object(peer, wl_proxy_get_id((wl_proxy *)surface));
@@ -334,6 +364,8 @@ int main() {
     Frames frames{};
     frames.output = output;
     frames.client_fd = ends[1];
+    frames.seat = input->seat();
+    calls.watched_fd = ends[0];
     scene->set_before_frame(before_frame, &frames);
     scene->set_frame_observer(frame_observed, &frames);
 
@@ -365,7 +397,34 @@ int main() {
           "the frame was built before the waiting input was read");
     check(frames.readable_at_commit && frames.client_flushes_at_commit > 0,
           "input did not reach the focused client before the frame's commit");
+    // Not proof on its own: the baseline flushed only from wl_display_run.
     check(calls.display_flushes == 0, "dispatch flushed every client");
+
+    // The input fd ready before the page flip.
+    frames.input_dispatched = frames.readable_at_commit = false;
+    signal_fd(sources.input_fd);
+    signal_fd(sources.frame_fd);
+    iterate(display, loop, client);
+    check(frames.commits == commits + 2 && frames.readable_at_commit,
+          "input ready before the flip did not reach the client before the commit");
+
+    // Without input, events queued before the frame share one write with the
+    // events sent after its commit.
+    frames.model_presentation = true;
+    for (int i = 0; i < 10; ++i) {
+        calls.writes = 0;
+        signal_fd(sources.frame_fd);
+        iterate(display, loop, client);
+        check(calls.writes == 1, "a frame with no input took more than one client write");
+    }
+    // With input, the input still reaches the client before the commit.
+    frames.input_dispatched = frames.readable_at_commit = false;
+    signal_fd(sources.frame_fd);
+    signal_fd(sources.input_fd);
+    iterate(display, loop, client);
+    check(frames.input_read_before_repaint && frames.readable_at_commit,
+          "input did not reach the client before the commit of a presented frame");
+    frames.model_presentation = false;
 
     // Input with no frame is written once per dispatch, before it returns.
     calls.client_flushes = 0;
@@ -376,6 +435,20 @@ int main() {
     check(readable(ends[1]), "input was not written before the dispatch returned");
     read_client(client);
     sources.motions_per_event = 1;
+
+    // Key events take the same path.
+    calls.client_flushes = 0;
+    for (const bool pressed : {true, false}) {
+        wlr_keyboard_key_event key{};
+        key.keycode = KEY_A;
+        key.update_state = true;
+        key.state = pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
+        wlr_keyboard_notify_key(&keyboard, &key);
+    }
+    check(input->snapshot().forwarded_key_events >= 2, "the client did not receive the key");
+    dispatch(loop);
+    check(calls.client_flushes == 1 && readable(ends[1]), "key events were not flushed once");
+    read_client(client);
 
     // A rejected commit retries through wlr_output_schedule_frame.
     auto before = scene->snapshot();
@@ -436,13 +509,27 @@ int main() {
     scene->set_frame_observer(nullptr, nullptr);
     wl_surface_destroy(surface);
     wl_pointer_release(client_pointer);
+    wl_keyboard_release(client_keyboard);
     wl_seat_release(globals.seat);
     wl_compositor_destroy(globals.compositor);
     wl_registry_destroy(registry);
     wl_display_flush(client);
     wl_display_destroy_clients(display);
     wl_display_disconnect(client);
+    calls.watched_fd = -1;
+    observer.surface = nullptr;
+    // Destroying the input removes a flush still queued for its seat.
+    calls.captured_idle = nullptr;
+    calls.captured_idle_removed = false;
+    calls.capture_idle = true;
+    wlr_pointer_motion_event motion{};
+    motion.pointer = &pointer;
+    motion.delta_x = motion.unaccel_dx = 1;
+    wl_signal_emit_mutable(&pointer.events.motion, &motion);
+    calls.capture_idle = false;
+    check(calls.captured_idle != nullptr, "motion did not queue a client flush");
     input.reset();
+    check(calls.captured_idle_removed, "input destruction left its client flush queued");
     wlr_pointer_finish(&pointer);
     wlr_keyboard_finish(&keyboard);
     scene.reset();

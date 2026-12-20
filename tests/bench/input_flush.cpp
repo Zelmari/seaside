@@ -370,7 +370,12 @@ int main() {
     wlr_output_create_global(output, display);
     check(scene->add_output(output).has_value(), "cannot add the output to the scene");
     // As the session does: each repaint flushes the seat's focused clients first.
-    scene->set_input_seat(input->seat());
+    scene->set_input_flush(
+        input->seat(),
+        [](void *data) noexcept {
+            static_cast<seaside::TtyInput *>(data)->flush_pending_clients();
+        },
+        input.get());
     // An opaque full-screen wallpaper gives every frame a real composite.
     std::vector<uint8_t> pixels(static_cast<size_t>(OUTPUT_WIDTH) * OUTPUT_HEIGHT * 4);
     for (size_t i = 0; i < pixels.size(); ++i) {

@@ -767,7 +767,9 @@ input_before_frame = executable(
   dependencies: [wlroots, wayland_server, wayland_client, pixman, xkbcommon],
   link_args: ['-Wl,--wrap=wl_client_flush', '-Wl,--wrap=wl_display_flush_clients',
               '-Wl,--wrap=wl_event_loop_add_idle', '-Wl,--wrap=wl_event_source_remove',
-              '-Wl,--wrap=wlr_output_commit_state'],
+              '-Wl,--wrap=wlr_output_commit_state', '-Wl,--export-dynamic-symbol=sendmsg'],
+  # Keep the sendmsg interposer out of LTO so libwayland binds to it.
+  cpp_args: ['-fno-lto'],
   link_with: [core, tty_foundation], install: false,
 )
 test('part8-input-before-frame', input_before_frame, suite: ['integration', 'part8'], timeout: 20,

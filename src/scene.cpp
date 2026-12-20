@@ -295,8 +295,9 @@ void Scene::schedule_frame(wlr_output *output) noexcept {
     seaside_scene_schedule_frame(output);
 }
 
-void Scene::set_input_seat(wlr_seat *seat) noexcept {
-    seaside_scene_set_input_seat(bridge_.get(), seat);
+void Scene::set_input_flush(wlr_seat *seat, seaside_scene_input_flush_fn flush,
+                            void *data) noexcept {
+    seaside_scene_set_input_flush(bridge_.get(), seat, flush, data);
 }
 
 wl_event_loop *Scene::event_loop() const noexcept {

@@ -42,7 +42,7 @@ class Scene final {
     void set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept;
     void set_before_frame(seaside_scene_before_frame_fn callback, void *data) noexcept;
     void schedule_frame(wlr_output *output) noexcept;
-    void set_input_seat(wlr_seat *seat) noexcept;
+    void set_input_flush(wlr_seat *seat, seaside_scene_input_flush_fn flush, void *data) noexcept;
     wl_event_loop *event_loop() const noexcept;
     seaside_scene_render_status render_status(wlr_output *output) const noexcept;
     static std::expected<SceneImage, SceneError> prepare_wallpaper(Wallpaper wallpaper) noexcept;

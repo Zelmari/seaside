@@ -5,7 +5,6 @@
 #include "popup_grab.hpp"
 #include "popup_scene.hpp"
 #include "scene_blur.hpp"
-#include "seat_flush.hpp"
 #include "window_capture.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
@@ -131,6 +130,8 @@ struct seaside_scene_bridge {
     void *before_frame_data;
     struct wlr_seat *input_seat;
     SceneListener input_seat_destroy;
+    seaside_scene_input_flush_fn input_flush;
+    void *input_flush_data;
 };
 
 struct window_projection {
@@ -2576,8 +2577,12 @@ static void output_repaint(void *data) noexcept {
     if (!handle->enabled || handle->frame_pending) {
         return;
     }
-    // Write input queued in this iteration before spending the frame's CPU time.
-    seaside::flush_focused_clients(output->owner->input_seat);
+    // Write input queued in this iteration before spending the frame's CPU
+    // time. With no input pending this writes nothing, so presentation events
+    // queued before the frame still share one write with its frame callbacks.
+    if (output->owner->input_flush) {
+        output->owner->input_flush(output->owner->input_flush_data);
+    }
     if (output->owner->before_frame) {
         output->owner->before_frame(output->owner->before_frame_data, output->viewport->output);
     }
@@ -2920,14 +2925,17 @@ void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
 
 static void input_seat_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
-    seaside_scene_set_input_seat(SceneListener::owner(listener), nullptr);
+    seaside_scene_set_input_flush(SceneListener::owner(listener), nullptr, nullptr, nullptr);
 }
 
-void seaside_scene_set_input_seat(struct seaside_scene_bridge *scene, struct wlr_seat *seat) {
+void seaside_scene_set_input_flush(struct seaside_scene_bridge *scene, struct wlr_seat *seat,
+                                   seaside_scene_input_flush_fn flush, void *data) {
     wl_list_remove(&scene->input_seat_destroy.listener.link);
     wl_list_init(&scene->input_seat_destroy.listener.link);
-    scene->input_seat = seat;
-    if (seat) {
+    scene->input_seat = flush ? seat : nullptr;
+    scene->input_flush = seat ? flush : nullptr;
+    scene->input_flush_data = seat && flush ? data : nullptr;
+    if (scene->input_seat) {
         scene->input_seat_destroy.connect(seat->events.destroy, *scene, input_seat_destroy);
     }
 }
@@ -2986,7 +2994,7 @@ void seaside_scene_move_drag_icon(struct seaside_scene_bridge *scene, int x, int
 
 void seaside_scene_destroy(struct seaside_scene_bridge *scene) {
     if (scene) {
-        seaside_scene_set_input_seat(scene, nullptr);
+        seaside_scene_set_input_flush(scene, nullptr, nullptr, nullptr);
         detach(scene);
         delete scene;
     }
