@@ -31,14 +31,17 @@ struct seaside_layer_scene {
     void *data;
     struct layer_surface *selected;
     uint64_t arranges;
+    // The next update reports a work-area change, or a shown layer that is gone.
+    bool work_changed, shown_removed;
 };
 static_assert(std::is_standard_layout_v<seaside_layer_scene>);
 
 struct layer_output {
     struct wlr_output *output;
-    struct seaside_scene_rect bounds, work;
+    // published is the work area the desktop last read.
+    struct seaside_scene_rect bounds, work, published;
     int top_reservation;
-    bool fullscreen;
+    bool fullscreen, dirty;
     struct wl_list link;
 };
 static_assert(std::is_standard_layout_v<layer_output>);
@@ -51,7 +54,8 @@ struct layer_surface {
     struct wl_listener commit, unmap, destroy, new_popup;
     struct wl_list link, popups;
     uint32_t width, height;
-    bool configured, visible, mapped;
+    // reported is the visibility the desktop last saw.
+    bool configured, visible, mapped, dirty, reported;
 };
 static_assert(std::is_standard_layout_v<layer_surface>);
 
@@ -305,15 +309,37 @@ static void arrange_output(struct seaside_layer_scene *layers, struct layer_outp
     output->work = output->fullscreen ? window_area(layers, output) : work;
 }
 
+static bool same_area(struct seaside_scene_rect a, struct seaside_scene_rect b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+/* Arrange only the outputs whose layers changed. Ask for a full projection
+ * only when a work area changed, and for a focus refresh only when a shown
+ * layer changed. A layer that fullscreen hides before and after the change,
+ * such as a notification over a game, costs one arrange and nothing else. */
 static void update_layers(void *data) noexcept {
     struct seaside_layer_scene *layers = static_cast<seaside_layer_scene *>(data);
     layers->update = nullptr;
+    bool work_changed = layers->work_changed;
+    bool shown_changed = layers->shown_removed;
+    layers->work_changed = layers->shown_removed = false;
     struct layer_output *output;
     wl_list_for_each(output, &layers->outputs, link) {
-        arrange_output(layers, output);
+        if (output->dirty) {
+            output->dirty = false;
+            arrange_output(layers, output);
+        }
+        work_changed = work_changed || !same_area(output->work, output->published);
     }
-    if (layers->changed) {
-        layers->changed(layers->data);
+    struct layer_surface *surface;
+    wl_list_for_each(surface, &layers->surfaces, link) {
+        shown_changed = shown_changed || surface->visible != surface->reported ||
+                        (surface->dirty && surface->visible);
+        surface->reported = surface->visible;
+        surface->dirty = false;
+    }
+    if (layers->changed && (work_changed || shown_changed)) {
+        layers->changed(layers->data, work_changed);
     }
 }
 
@@ -323,13 +349,19 @@ static void schedule_update(struct seaside_layer_scene *layers) {
     }
 }
 
+static void mark_changed(struct layer_surface *surface) {
+    surface->dirty = true;
+    surface->output->dirty = true;
+    schedule_update(surface->owner);
+}
+
 static void surface_commit(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct layer_surface *surface = wl_container_of(listener, surface, commit);
     struct wlr_layer_surface_v1 *role = surface->role;
     const bool mapped = role->surface->mapped;
     if (role->initial_commit || role->current.committed || surface->mapped != mapped) {
-        schedule_update(surface->owner);
+        mark_changed(surface);
     }
     surface->mapped = mapped;
 }
@@ -347,7 +379,7 @@ static void surface_unmap(struct wl_listener *listener, void *data) noexcept {
     if (surface->owner->selected == surface) {
         surface->owner->selected = nullptr;
     }
-    schedule_update(surface->owner);
+    mark_changed(surface);
 }
 
 static void surface_destroy(struct wl_listener *listener, void *data) noexcept {
@@ -357,6 +389,8 @@ static void surface_destroy(struct wl_listener *listener, void *data) noexcept {
     if (layers->selected == surface) {
         layers->selected = nullptr;
     }
+    surface->output->dirty = true;
+    layers->shown_removed = layers->shown_removed || surface->reported;
     wl_list_remove(&surface->commit.link);
     wl_list_remove(&surface->unmap.link);
     wl_list_remove(&surface->destroy.link);
@@ -505,7 +539,7 @@ bool seaside_layer_scene_add_output(struct seaside_layer_scene *layers, struct w
         return false;
     }
     record->output = output;
-    record->bounds = record->work = bounds;
+    record->bounds = record->work = record->published = bounds;
     wl_list_insert(layers->outputs.prev, &record->link);
     return true;
 }
@@ -529,8 +563,9 @@ void seaside_layer_scene_reserve_top(struct seaside_layer_scene *layers, struct 
         record->top_reservation = height;
         arrange_output(layers, record);
         if (project_now && layers->changed) {
-            layers->changed(layers->data);
+            layers->changed(layers->data, true);
         } else {
+            layers->work_changed = true;
             schedule_update(layers);
         }
     }
@@ -550,6 +585,7 @@ void seaside_layer_scene_remove_output(struct seaside_layer_scene *layers,
     }
     wl_list_remove(&record->link);
     free(record);
+    layers->work_changed = true;
     schedule_update(layers);
 }
 
@@ -563,6 +599,14 @@ struct seaside_scene_rect seaside_layer_scene_work_area(struct seaside_layer_sce
     if (record->fullscreen != fullscreen) {
         record->fullscreen = fullscreen;
         arrange_output(layers, record);
+    }
+    // The desktop projects with this area and the layers now shown here.
+    record->published = record->work;
+    struct layer_surface *surface;
+    wl_list_for_each(surface, &layers->surfaces, link) {
+        if (surface->output == record) {
+            surface->reported = surface->visible;
+        }
     }
     return record->work;
 }

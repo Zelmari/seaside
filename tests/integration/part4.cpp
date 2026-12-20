@@ -3388,6 +3388,108 @@ bool run_fullscreen_work_area(const Fixture &fixture) {
     return true;
 }
 
+bool run_layer_changes_over_fullscreen(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    const auto &windows = desktop.windows();
+    auto primary = fixture.output();
+    auto other = fixture.output();
+    REQUIRE(primary && other);
+    REQUIRE(desktop.add_output(part3_output_handle(primary.get()), "HEADLESS-1", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(other.get()), "HEADLESS-2", {160, 0, 160, 90}));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client owner;
+    REQUIRE(connection.connect(owner) && owner.layers && owner.outputs[0] && owner.outputs[1]);
+    REQUIRE(connection.wait(owner, [&] { return owner.keyboard && owner.pointer; }));
+    constexpr auto top = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+    constexpr auto left = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+    constexpr auto right = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    Layer panel;
+    panel.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | left | right, 0, 12,
+                 12);
+    REQUIRE(map_layer(connection, owner, panel, 160, 12, blue));
+
+    std::array<Client, 8> clients;
+    std::vector<Client *> settled;
+    std::array<WindowId, 8> ids{};
+    REQUIRE(map_two_workspaces(fixture, connection, owner, clients, settled, ids));
+    const auto game = ids[7];
+    auto &player = clients[7];
+    REQUIRE(
+        desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(player.keyboard_surface == player.surface && player.configured.activated);
+
+    const auto projections = std::make_shared<unsigned>(0);
+    desktop.on_projection([projections] { ++*projections; });
+    struct ResetProjection {
+        seaside::Desktop &desktop;
+        ~ResetProjection() { desktop.on_projection({}); }
+    } reset{desktop};
+
+    // A notification over the game stays hidden. Its two commits and its
+    // destruction each arrange the game's output once and project nothing.
+    auto before = scene.snapshot();
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        Layer notification;
+        notification.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | right, 40,
+                            10, 0);
+        REQUIRE(map_layer(connection, owner, notification, 40, 10, green));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 150, 2, 0));
+        notification.destroy();
+        REQUIRE(connection.roundtrip(owner));
+    }
+    auto after = scene.snapshot();
+    REQUIRE(*projections == 0 && after.window_placements == before.window_placements);
+    REQUIRE(after.layer_arranges - before.layer_arranges == 6);
+
+    // On the other output a notification is shown. That refreshes focus once
+    // when it appears and once when it goes, without placing any window or
+    // arranging the game's output.
+    before = after;
+    {
+        Layer notification;
+        notification.create(owner, owner.outputs[1], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | right, 40,
+                            10, 0);
+        REQUIRE(map_layer(connection, owner, notification, 40, 10, green));
+        REQUIRE(wait_pixel(connection, owner, other.get(), 150, 2, green));
+        REQUIRE(*projections == 1);
+        notification.destroy();
+        REQUIRE(connection.roundtrip(owner));
+    }
+    after = scene.snapshot();
+    REQUIRE(*projections == 2 && after.window_placements == before.window_placements);
+    REQUIRE(after.layer_arranges - before.layer_arranges == 3);
+
+    // A launcher with exclusive keyboard focus is shown over the game and
+    // takes the keyboard from it, and gives it back when it closes.
+    before = after;
+    {
+        Layer launcher;
+        launcher.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, 0, 40, 20, 0);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            launcher.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        REQUIRE(map_layer(connection, owner, launcher, 40, 20, green));
+        REQUIRE(connection.wait(owner, [&] {
+            return owner.keyboard_surface == launcher.surface && !player.configured.activated;
+        }));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, green));
+        launcher.destroy();
+        REQUIRE(connection.wait(owner, [&] {
+            return player.keyboard_surface == player.surface && player.configured.activated;
+        }));
+    }
+    after = scene.snapshot();
+    REQUIRE(after.window_placements == before.window_placements);
+    REQUIRE(player.configured.fullscreen && windows.view(game).fullscreen);
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
 bool run_fullscreen_aspect(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -5876,7 +5978,10 @@ int main(int argc, char **argv) {
         config.window.gaps_outer = 0;
         config.window.gaps_inner = 0;
         config.window.border_width = 0;
-        return run_fixture(config, run_fullscreen_work_area) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_fixture(config, run_fullscreen_work_area) &&
+                       run_fixture(config, run_layer_changes_over_fullscreen)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 3 && scenario == "projection-drm") {
         config.window.tiling = false;

@@ -253,13 +253,47 @@ bool Desktop::fullscreen_inhibits_idle(wlr_output *output) const noexcept {
     return entry != outputs_.end() && entry->second.fullscreen;
 }
 
-void Desktop::on_layer_changed(void *self) noexcept {
+void Desktop::on_layer_changed(void *self, bool work_area_changed) noexcept {
     auto &desktop = *static_cast<Desktop *>(self);
     try {
-        desktop.project();
+        if (work_area_changed) {
+            desktop.project();
+        } else {
+            desktop.refresh_layer_focus();
+        }
     } catch (...) {
         desktop.failed_ = true;
     }
+}
+
+// A shown layer appeared, disappeared or changed its keyboard mode without
+// changing any work area. Window placement is unchanged, so update only what
+// depends on the layers: seat focus, the focused window's activation and the
+// pointer target.
+void Desktop::refresh_layer_focus() {
+    const WindowId focused = seat_focus_candidate();
+    auto *layer_focus = scene_.layer_keyboard_focus(focused_output_handle());
+    if (focused) {
+        scene_.set_window_activated(focused, !layer_focus);
+    }
+    update_keyboard_focus(layer_focus, focused);
+    if (input_) {
+        input_->refresh_pointer();
+    }
+    if (projected_) {
+        projected_();
+    }
+}
+
+WindowId Desktop::seat_focus_candidate() const {
+    WindowId focused = windows_.focused_window().value_or(0);
+    if (const auto workspace = windows_.focused_workspace();
+        focused && workspace && opening_.contains(*workspace) && !presented_.contains(focused)) {
+        const auto shown = presented_.find(keyboard_window_.value_or(0));
+        focused =
+            shown != presented_.end() && shown->second.workspace == *workspace ? shown->first : 0;
+    }
+    return focused;
 }
 
 void Desktop::project_focus(std::optional<WindowId> previous) {
@@ -326,13 +360,7 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
             record.work = work;
         }
     }
-    WindowId focused = windows_.focused_window().value_or(0);
-    if (const auto workspace = windows_.focused_workspace();
-        focused && workspace && opening_.contains(*workspace) && !presented_.contains(focused)) {
-        const auto shown = presented_.find(keyboard_window_.value_or(0));
-        focused =
-            shown != presented_.end() && shown->second.workspace == *workspace ? shown->first : 0;
-    }
+    const WindowId focused = seat_focus_candidate();
     const auto *resized = windows_.state().window(resize);
     const auto *dragged =
         drag_ && drag_->started && drag_->resize ? windows_.state().window(drag_->window) : nullptr;
