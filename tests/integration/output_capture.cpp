@@ -1374,6 +1374,22 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
                                                 WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
     CHECK(paint(fixture, surface, WIDTH, HEIGHT, CURSOR_RGB) && pump_for(fixture, 50));
     CHECK(async_flips > prior);
+    // A composed tearing candidate keeps a fresh asynchronous flip on frames
+    // with no damage instead of re-committing its previous buffer. Compose
+    // long enough for the scanout feedback countdown to settle first.
+    seaside_scene_set_render_policy(scene, false, true, false, 4500);
+    wlr_output_lock_attach_render(fixture->output, true);
+    bool composed = true;
+    for (unsigned i = 0; composed && i < 32; i++) {
+        composed = paint(fixture, surface, WIDTH, HEIGHT, i) && pump_for(fixture, 20);
+    }
+    prior = async_flips;
+    bool moved = composed && fixture->output->hardware_cursor == fixture->cursor;
+    for (unsigned i = 0; moved && i < 3; i++) {
+        moved = wlr_output_cursor_move(fixture->cursor, 30 + i, 30) && pump_for(fixture, 50);
+    }
+    wlr_output_lock_attach_render(fixture->output, false);
+    CHECK(moved && async_flips >= prior + 3);
     return true;
 }
 

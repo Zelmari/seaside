@@ -57,6 +57,9 @@ struct seaside_scene_frame_observation {
     bool tearing;
     /* Monotonic presentation feedback. Zero means unavailable. */
     uint64_t presentation_ns;
+    /* A commit that showed the previous composed buffer again because the
+     * frame had no damage. No render pass ran for it. */
+    bool reused;
 };
 
 typedef void (*seaside_scene_frame_fn)(void *data, struct wlr_output *output,
