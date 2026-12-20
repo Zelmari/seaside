@@ -823,6 +823,19 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '5.2,5.3,6.1,8.1,8.2,10.6,12.2b'},
 )
 
+# Adaptive-sync transitions on a modelled capable display. The rig wraps the
+# output commit because the headless backend rejects adaptive sync.
+adaptive_sync_rig = ['tests/bench/adaptive_sync_rig.cpp', 'tests/integration/part3_bridge.cpp',
+                     'src/output_config.cpp', xdg_shell_client_header, xdg_shell_private_code]
+adaptive_sync_bench = executable(
+  'seaside-bench-adaptive-sync', ['tests/bench/adaptive_sync_bench.cpp'] + adaptive_sync_rig,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: ['-Wl,--wrap=wlr_output_commit_state'],
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation], install: false,
+)
+benchmark('adaptive-sync', adaptive_sync_bench, timeout: 30)
+
 part4_fixture = executable(
   'seaside-part4-fixture',
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
