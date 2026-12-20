@@ -770,6 +770,14 @@ tearing_reject_bench = executable(
   link_with: core, install: false,
 )
 benchmark('tearing-reject', tearing_reject_bench, timeout: 60)
+tearing_mode_bench = executable(
+  'seaside-bench-tearing-mode', ['tests/bench/tearing_mode.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+benchmark('tearing-mode', tearing_mode_bench, timeout: 60)
 part8_tearing_fallback = executable(
   'seaside-part8-tearing-fallback',
   ['tests/integration/part8_tearing_fallback.cpp'] + tearing_fixture_sources,
