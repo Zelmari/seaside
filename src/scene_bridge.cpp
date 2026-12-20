@@ -38,6 +38,7 @@ extern "C" {
 #include <wlr/backend/drm.h>
 #include <wlr/backend/headless.h>
 #include <wlr/config.h>
+#include <wlr/version.h>
 #if WLR_HAS_GLES2_RENDERER
 #include <GLES2/gl2.h>
 #include <wlr/render/egl.h>
@@ -266,15 +267,27 @@ struct blocked_blur {
     }
 };
 
-/* Time-based state for wlroots' scanout-format feedback debounce. The
- * counter's settled value matches DMABUF_FEEDBACK_DEBOUNCE_FRAMES in
- * types/scene/wlr_scene.c; see settle_feedback. */
+/* Time-based state for wlroots' scanout-format feedback debounce; see
+ * settle_feedback. Seaside reads and writes the scene output's private
+ * dmabuf_feedback_debounce counter, whose settled value is
+ * DMABUF_FEEDBACK_DEBOUNCE_FRAMES in types/scene/wlr_scene.c. Both are
+ * internals of the vendored release: recheck them when it changes. */
+static_assert(WLR_VERSION_NUM == ((0 << 16) | (20 << 8) | 2),
+              "Recheck DMABUF_FEEDBACK_DEBOUNCE_FRAMES and wlr_scene_output's private "
+              "dmabuf_feedback_debounce counter for this wlroots release");
 constexpr uint8_t feedback_settled_frames = 30;
-constexpr uint64_t feedback_settle_ns = 500'000'000;
-constexpr uint64_t feedback_frame_cap_ns = feedback_settle_ns / feedback_settled_frames;
+static_assert(sizeof(wlr_scene_output::WLR_PRIVATE.dmabuf_feedback_debounce) == 1,
+              "wlroots changed the scene's feedback debounce counter");
+// Into scanout: after 30 frames or 100 ms, whichever comes first, so a game
+// settles at least as fast as before. Out of it: after 500 ms, at least 30
+// frames, so a brief overlay at a high refresh rate does not flip a format.
+constexpr uint64_t feedback_enter_ns = 100'000'000;
+constexpr uint64_t feedback_leave_ns = 500'000'000;
+constexpr uint64_t feedback_frame_cap_ns = feedback_leave_ns / feedback_settled_frames;
 struct feedback_debounce {
     uint64_t last_ns;
     uint64_t progress_ns;
+    unsigned progress_frames;
     bool scanout;
 };
 
@@ -2406,10 +2419,10 @@ static void refresh_composition_feedback(struct wlr_scene_buffer *buffer, int, i
  * at 60 Hz but 83 ms at 360 Hz, so at high refresh rates a brief overlay flips
  * a fullscreen client's buffer format and back. Keep the counter's meaning,
  * 0 for settled composition, 30 for settled scanout and anything between for
- * no change, but move it by time: each frame that disagrees with the settled
- * state advances a change by its duration, capped at one 60 Hz frame so slow
- * displays still need 30 frames, and each frame that agrees takes it back. */
-
+ * no change, but decide the change here. Frames that disagree with the
+ * settled state advance a change, by one frame and by their duration capped
+ * at one 60 Hz frame; frames that agree take it back. Entering scanout takes
+ * 30 frames or 100 ms; leaving it takes 500 ms. */
 static void settle_feedback(struct scene_output *view, uint8_t before) {
     auto &counter = view->viewport->WLR_PRIVATE.dmabuf_feedback_debounce;
     // The scene moved the counter up for a scanout candidate and down
@@ -2426,16 +2439,23 @@ static void settle_feedback(struct scene_output *view, uint8_t before) {
     debounce.last_ns = now_ns;
     if (candidate != debounce.scanout) {
         debounce.progress_ns += elapsed;
-        if (debounce.progress_ns >= feedback_settle_ns) {
+        ++debounce.progress_frames;
+        const bool settled = candidate ? debounce.progress_frames >= feedback_settled_frames ||
+                                             debounce.progress_ns >= feedback_enter_ns
+                                       : debounce.progress_ns >= feedback_leave_ns;
+        if (settled) {
             debounce.scanout = candidate;
             debounce.progress_ns = 0;
+            debounce.progress_frames = 0;
         }
     } else {
         debounce.progress_ns -= std::min(debounce.progress_ns, elapsed);
+        debounce.progress_frames -= std::min(debounce.progress_frames, 1u);
     }
-    counter = debounce.progress_ns ? feedback_settled_frames / 2
-              : debounce.scanout   ? feedback_settled_frames
-                                   : 0;
+    const bool changing = debounce.progress_ns || debounce.progress_frames;
+    counter = changing           ? feedback_settled_frames / 2
+              : debounce.scanout ? feedback_settled_frames
+                                 : 0;
 }
 
 static bool commit_frame(struct scene_output *view) {

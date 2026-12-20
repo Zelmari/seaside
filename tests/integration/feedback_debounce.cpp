@@ -1,6 +1,6 @@
-// The scanout-format feedback debounce settles by time, not by frame count,
-// so a 500 Hz output takes as long as a 60 Hz one and a brief interruption of
-// direct scanout does not flip the recommendation.
+// The scanout-format feedback debounce enters scanout as fast as frame
+// counting did, but leaves it by time: a brief interruption of direct
+// scanout on a 500 Hz output does not flip the recommendation.
 
 #include "scene_bridge.hpp"
 #include "wlr_scene_compat.hpp"
@@ -105,13 +105,13 @@ int main(void) {
         return done();
     };
 
-    // Frame counting would settle after 30 frames, 60 ms at 500 Hz.
+    // Entering scanout takes 30 frames (60 ms at 500 Hz) or 100 ms.
     CHECK(run([&] { return observer.frames > 0; }, std::chrono::milliseconds(1000)));
     const auto first = Clock::now();
-    CHECK(run([&] { return observer.frames >= 60; }, std::chrono::milliseconds(1000)));
-    CHECK(observer.counter < settled || Clock::now() - first >= std::chrono::milliseconds(450));
-    CHECK(run([&] { return observer.counter == settled; }, std::chrono::milliseconds(2000)));
-    CHECK(Clock::now() - first >= std::chrono::milliseconds(450));
+    const unsigned initial = observer.frames;
+    CHECK(run([&] { return observer.counter == settled; }, std::chrono::milliseconds(1000)));
+    CHECK(observer.frames - initial <= 31 ||
+          Clock::now() - first <= std::chrono::milliseconds(150));
 
     // 100 ms without a candidate, 50 frames, does not settle composition.
     wlr_output_lock_attach_render(output, true);
@@ -126,9 +126,11 @@ int main(void) {
     wlr_output_lock_attach_render(output, false);
     CHECK(run([&] { return observer.counter == settled; }, std::chrono::milliseconds(1000)));
 
-    // A sustained interruption still settles composition.
+    // A sustained interruption still settles composition, after 500 ms.
     wlr_output_lock_attach_render(output, true);
+    const auto sustained = Clock::now();
     CHECK(run([&] { return observer.counter == 0; }, std::chrono::milliseconds(2000)));
+    CHECK(Clock::now() - sustained >= std::chrono::milliseconds(450));
     wlr_output_lock_attach_render(output, false);
 
     wl_list_remove(&observer.commit.link);
