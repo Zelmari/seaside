@@ -17,7 +17,8 @@ stop`, and `seasidectl trace export`. The trace records compositor commit and
 backend present observations while armed. It stops at 60 seconds, 20,000
 entries, or 16 MiB. `observed_ns` is a decimal string in the compositor's
 steady-clock domain. `presentation_ns` is the backend presentation timestamp
-when available. Successful export returns the completed JSONL path under
+when available. `reused` marks a composed commit that showed the previous
+frame's buffer again because nothing on the output changed. Successful export returns the completed JSONL path under
 `$XDG_STATE_HOME/seaside/traces/` or the usual state-directory fallback.
 
 Required services still gate startup. A service loss during a running session

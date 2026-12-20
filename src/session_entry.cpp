@@ -576,6 +576,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                                                ? IpcJson(observation->presentation_mode)
                                                : IpcJson(nullptr)},
                      {"tearing", observation->tearing},
+                     {"reused", observation->reused},
                      {"presentation_ns", observation->presentation_ns
                                              ? IpcJson(std::to_string(observation->presentation_ns))
                                              : IpcJson(nullptr)}});

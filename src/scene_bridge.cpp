@@ -285,14 +285,19 @@ struct scene_output {
     bool pending_tearing;
     struct wlr_drm_syncobj_timeline *unsubmitted_scanout;
     struct wlr_drm_syncobj_timeline *composition_timeline;
+    // The buffer of the last composed commit, kept so a frame with no damage
+    // can show it again without rendering. The front_ fields record the
+    // inputs other than damage that decided what that build rendered.
+    struct wlr_buffer *front;
     struct wl_array frame_consumers;
     uint64_t unsubmitted_point;
     uint64_t tearing_window;
     bool scanout_tearing_rejected, composed_tearing_rejected;
     bool retry_composed, retry_frame;
-    bool blur_active;
+    bool blur_active, front_blur;
     blocked_blur blocked;
     LutRequest lut_request;
+    int front_render_locks, front_cursor_locks;
 };
 static_assert(std::is_standard_layout_v<scene_output>);
 
@@ -2067,10 +2072,20 @@ static void clear_output_blur(struct scene_output *output) {
     }
 }
 
+static void drop_front(struct scene_output *view) {
+    wlr_buffer_unlock(view->front);
+    view->front = nullptr;
+}
+
 static void output_commit(struct wl_listener *listener, void *data) noexcept {
     struct scene_output *view = wl_container_of(listener, view, commit);
     const struct wlr_output_event_commit *event =
         static_cast<const wlr_output_event_commit *>(data);
+    if (event->state->committed & (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE |
+                                   WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_TRANSFORM |
+                                   WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_IMAGE_DESCRIPTION)) {
+        drop_front(view);
+    }
     if (event->state->committed &
         (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED |
          WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)) {
@@ -2118,6 +2133,7 @@ static void output_present(struct wl_listener *listener, void *data) noexcept {
                 event->presented && event->when.tv_sec >= 0 && event->when.tv_nsec >= 0
                     ? (uint64_t)event->when.tv_sec * 1000000000 + (uint64_t)event->when.tv_nsec
                     : 0,
+            .reused = false,
         };
         view->owner->frame_observer(view->owner->frame_observer_data, view->viewport->output,
                                     &observation);
@@ -2388,6 +2404,93 @@ static void refresh_composition_feedback(struct wlr_scene_buffer *buffer, int, i
     }
 }
 
+static const char *composed_fallback(const struct scene_output *view, bool blur) {
+    return view->retry_composed           ? "scanout commit rejected"
+           : blur                         ? "backdrop blur requires composition"
+           : !view->owner->direct_scanout ? "direct scanout disabled"
+           : !wlr_output_is_direct_scanout_allowed(view->viewport->output)
+               ? "output requires composition"
+               : "scene or buffer not eligible for scanout";
+}
+
+// A composed build renders only the damage, into a buffer that holds earlier
+// frames, and wlroots rotates the damage ring's history only when it renders.
+// With no damage, and every other input to the build unchanged since the last
+// composed commit, the build would reproduce that commit's buffer, so it can
+// be committed again without rendering. Damage added in between goes to the
+// ring's current region, which must be empty here, so the ring stays correct.
+static bool front_reusable(struct scene_output *view, bool blur, int render_locks) {
+    struct wlr_scene_output *scene_output = view->viewport;
+    struct wlr_output *output = scene_output->output;
+    auto &internal = scene_output->WLR_PRIVATE;
+    return view->front && output->needs_frame && output->swapchain &&
+           wlr_swapchain_has_buffer(output->swapchain, view->front) &&
+           pixman_region32_empty(&internal.pending_commit_damage) &&
+           pixman_region32_empty(&scene_output->damage_ring.current) &&
+           // A gamma or color transform change makes the build damage the
+           // whole output, and a scanout-to-composition transition is still
+           // counting down to its composition format feedback.
+           !internal.gamma_lut_changed &&
+           internal.gamma_lut_color_transform == internal.prev_gamma_lut_color_transform &&
+           !internal.prev_supplied_color_transform && internal.dmabuf_feedback_debounce == 0 &&
+           scene_output->scene->WLR_PRIVATE.debug_damage_option == WLR_SCENE_DEBUG_DAMAGE_NONE &&
+           view->lut_request == LutRequest::clean && !view->retry_composed && !view->retry_frame &&
+           // Locks and blur decide between scanout and composition.
+           render_locks == view->front_render_locks &&
+           output->software_cursor_locks == view->front_cursor_locks && blur == view->front_blur &&
+           // A tearing candidate gets a fresh asynchronous flip as before.
+           (blur || !tearing_candidate(view));
+}
+
+static bool commit_front(struct scene_output *view, bool blur) {
+    struct wlr_scene_output *scene_output = view->viewport;
+    struct wlr_output *output = scene_output->output;
+    auto &internal = scene_output->WLR_PRIVATE;
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_buffer(&state, view->front);
+    pixman_region32_t none;
+    pixman_region32_init(&none);
+    wlr_output_state_set_damage(&state, &none);
+    pixman_region32_fini(&none);
+    if (internal.in_timeline) {
+        // The buffer finished rendering before its first commit. Give the
+        // backend a fresh release point as a build would, with nothing to wait on.
+        wlr_output_state_set_signal_timeline(&state, internal.out_timeline, ++internal.out_point);
+    }
+    if (view->tearing_window) {
+        view->tearing_window = 0;
+        view->scanout_tearing_rejected = view->composed_tearing_rejected = false;
+    }
+    view->render_status.tearing_reason = nullptr;
+    const bool committed = wlr_output_commit_state(output, &state);
+    wlr_output_state_finish(&state);
+    if (view->owner->frame_observer) {
+        const seaside_scene_frame_observation observation{
+            .event = "commit",
+            .presentation_mode = "composed",
+            .commit_seq = committed ? output->commit_seq : 0,
+            .succeeded = committed,
+            .tearing = false,
+            .presentation_ns = 0,
+            .reused = true,
+        };
+        view->owner->frame_observer(view->owner->frame_observer_data, output, &observation);
+    }
+    if (!committed) {
+        // Handle it as a rejected composed frame: the next frame renders.
+        drop_front(view);
+        view->retry_frame = true;
+        wlr_output_schedule_frame(output);
+        return false;
+    }
+    view->pending_commit = output->commit_seq;
+    view->pending_mode = "composed";
+    view->pending_tearing = false;
+    view->pending_fallback = composed_fallback(view, blur);
+    return true;
+}
+
 static bool commit_frame(struct scene_output *view) {
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
@@ -2411,10 +2514,15 @@ static bool commit_frame(struct scene_output *view) {
         return false;
     }
     const bool blur = view->blur_active = prepare_blur(view);
+    const bool render_locked = blur || implicit_output;
+    // Count this frame's own lock too: it decides scanout eligibility as well.
+    const int render_locks = output->attach_render_locks + (render_locked ? 1 : 0);
+    if (front_reusable(view, blur, render_locks)) {
+        return commit_front(view, blur);
+    }
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     const bool retry_lut = view->lut_request == LutRequest::retry;
-    const bool render_locked = blur || implicit_output;
     if (render_locked) {
         wlr_output_lock_attach_render(output, true);
     }
@@ -2504,8 +2612,22 @@ static bool commit_frame(struct scene_output *view) {
             .succeeded = committed,
             .tearing = async,
             .presentation_ns = 0,
+            .reused = false,
         };
         view->owner->frame_observer(view->owner->frame_observer_data, output, &observation);
+    }
+    if (committed && state.buffer && !scanout) {
+        if (view->front != state.buffer) {
+            drop_front(view);
+            view->front = wlr_buffer_lock(state.buffer);
+        }
+        view->front_render_locks = render_locks;
+        view->front_cursor_locks = output->software_cursor_locks;
+        view->front_blur = blur;
+    } else {
+        // Never reuse a client buffer: a scanout commit without a new release
+        // point would let the client write into the buffer on screen.
+        drop_front(view);
     }
     if (!committed && scanout && state.signal_timeline) {
         wlr_drm_syncobj_timeline_unref(view->unsubmitted_scanout);
@@ -2521,13 +2643,7 @@ static bool commit_frame(struct scene_output *view) {
             view->pending_commit = output->commit_seq;
             view->pending_mode = scanout ? "scanout" : "composed";
             view->pending_tearing = async;
-            view->pending_fallback = scanout                ? nullptr
-                                     : view->retry_composed ? "scanout commit rejected"
-                                     : blur                 ? "backdrop blur requires composition"
-                                     : !view->owner->direct_scanout ? "direct scanout disabled"
-                                     : !wlr_output_is_direct_scanout_allowed(output)
-                                         ? "output requires composition"
-                                         : "scene or buffer not eligible for scanout";
+            view->pending_fallback = scanout ? nullptr : composed_fallback(view, blur);
         }
         if (async) {
             view->render_status.tearing = SEASIDE_OUTPUT_SUPPORTED;
@@ -2601,6 +2717,7 @@ static void output_destroy(struct wl_listener *listener, void *data) noexcept {
     wlr_scene_node_destroy(&output->banner->node);
     wlr_drm_syncobj_timeline_unref(output->unsubmitted_scanout);
     wlr_drm_syncobj_timeline_unref(output->composition_timeline);
+    drop_front(output);
     wl_array_release(&output->frame_consumers);
     if (scene->appearance) {
         scene->appearance->viewport_changed(output->viewport->output, 0, 0);
@@ -2841,6 +2958,8 @@ void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool di
             if (color_changed) {
                 view->lut_request = LutRequest::pending;
             }
+            // Scanout eligibility can change without damage.
+            drop_front(view);
             view->tearing_window = 0;
             view->render_status.tearing_reason = nullptr;
             wlr_output_schedule_frame(view->viewport->output);
@@ -2868,6 +2987,7 @@ void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, do
     struct scene_output *output;
     wl_list_for_each(output, &scene->outputs, link) {
         output->blocked.clear();
+        drop_front(output);
         wlr_output_schedule_frame(output->viewport->output);
     }
 }
