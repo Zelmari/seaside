@@ -1,0 +1,146 @@
+// Tearing survives rejected asynchronous commits: the frame falls back to a
+// synchronized commit of the same buffer, async resumes after a transient
+// rejection and backs off after repeated clean ones.
+#include "scene_bridge.hpp"
+#include "tearing_fixture.hpp"
+#include "wlr_compat.hpp"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+extern "C" {
+#include <wlr/types/wlr_output.h>
+}
+
+#define CHECK(condition)                                                                           \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            fprintf(stderr, "tearing fallback check failed at %d: %s\n", __LINE__, #condition);    \
+            return false;                                                                          \
+        }                                                                                          \
+    } while (0)
+
+namespace {
+
+constexpr uint64_t MS = 1000000;
+
+const char *reason(TearingFixture &fixture) {
+    const char *text =
+        seaside_scene_get_render_status(fixture.scene(), fixture.output()).tearing_reason;
+    return text ? text : "";
+}
+
+bool present(TearingFixture &fixture, TearingFixture::Frame *frame) {
+    TearingFixture::advance_clock(MS);
+    return fixture.present(frame);
+}
+
+// Present one frame; return whether async was attempted and the outcome.
+bool attempt(TearingFixture &fixture, bool *tried, TearingFixture::Frame *frame) {
+    const unsigned before = part8_async.async_attempts;
+    CHECK(present(fixture, frame));
+    *tried = part8_async.async_attempts != before;
+    return true;
+}
+
+bool check_same_frame_fallback() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    CHECK(present(*fixture, &frame) && frame.async);
+    const auto failed = seaside_scene_get_snapshot(fixture->scene()).failed_frames;
+    const unsigned attempts = part8_async.attempts;
+    part8_async.reject_next = 1;
+    CHECK(present(*fixture, &frame));
+    // Two commits of one build: the rejected async one and its fallback.
+    CHECK(!frame.async && frame.builds == 1 && !frame.late);
+    CHECK(part8_async.attempts == attempts + 2 && part8_async.rejected == 1);
+    CHECK(seaside_scene_get_snapshot(fixture->scene()).failed_frames == failed);
+    CHECK(strcmp(reason(*fixture), "backend rejected asynchronous presentation") == 0);
+    // A transient rejection does not stop tearing.
+    CHECK(present(*fixture, &frame) && frame.async && frame.builds == 1);
+    CHECK(*reason(*fixture) == '\0');
+    return true;
+}
+
+bool check_backoff() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    bool tried = false;
+    part8_async.reject_all = true;
+    // The first attempt after a candidate change is taken as transient.
+    CHECK(fixture->reset_candidate());
+    // Then three clean rejections, all presented in the same frame.
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(attempt(*fixture, &tried, &frame) && tried && frame.builds == 1 && !frame.late);
+    }
+    // Then retries at 250 ms, doubling to 8 s and capped there.
+    for (const uint64_t backoff : {250, 500, 1000, 2000, 4000, 8000, 8000}) {
+        CHECK(attempt(*fixture, &tried, &frame) && !tried && !frame.late);
+        CHECK(strstr(reason(*fixture), "back-off"));
+        TearingFixture::advance_clock((backoff - 3) * MS);
+        CHECK(attempt(*fixture, &tried, &frame) && !tried);
+        TearingFixture::advance_clock(2 * MS);
+        CHECK(attempt(*fixture, &tried, &frame) && tried && !frame.async);
+    }
+    // Success resets the back-off: three clean failures before 250 ms again.
+    part8_async.reject_all = false;
+    TearingFixture::advance_clock(8000 * MS);
+    CHECK(attempt(*fixture, &tried, &frame) && tried && frame.async);
+    CHECK(*reason(*fixture) == '\0');
+    part8_async.reject_all = true;
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(attempt(*fixture, &tried, &frame) && tried);
+    }
+    CHECK(attempt(*fixture, &tried, &frame) && !tried);
+    TearingFixture::advance_clock(250 * MS);
+    CHECK(attempt(*fixture, &tried, &frame) && tried);
+    // The capability is still reported; only this candidate is backing off.
+    CHECK(seaside_scene_get_render_status(fixture->scene(), fixture->output()).tearing ==
+          SEASIDE_OUTPUT_SUPPORTED);
+    return true;
+}
+
+bool check_cursor_frames() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    bool tried = false;
+    CHECK(attempt(*fixture, &tried, &frame) && tried && frame.async);
+    CHECK(fixture->move_cursor() && attempt(*fixture, &tried, &frame) && !tried);
+    CHECK(attempt(*fixture, &tried, &frame) && tried && frame.async);
+    CHECK(fixture->hide_cursor(true) && attempt(*fixture, &tried, &frame) && !tried);
+    CHECK(attempt(*fixture, &tried, &frame) && tried && frame.async);
+    CHECK(part8_async.rejected == 0);
+    return true;
+}
+
+bool check_synchronized_state() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    bool tried = false;
+    for (const uint32_t field : {WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED,
+                                 WLR_OUTPUT_STATE_COLOR_TRANSFORM, WLR_OUTPUT_STATE_MODE}) {
+        TearingFixture::inject_state(field);
+        CHECK(attempt(*fixture, &tried, &frame) && !tried && frame.builds == 1);
+        TearingFixture::inject_state(0);
+        CHECK(attempt(*fixture, &tried, &frame) && tried && frame.async);
+    }
+    return true;
+}
+
+} // namespace
+
+int main() {
+    bool ok = true;
+    ok &= check_same_frame_fallback();
+    ok &= check_backoff();
+    ok &= check_cursor_frames();
+    ok &= check_synchronized_state();
+    if (ok) {
+        puts("tearing fallback PASS same-frame=yes backoff=250ms..8s cursor=sync state=sync");
+    }
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+}

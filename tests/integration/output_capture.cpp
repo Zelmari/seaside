@@ -1318,9 +1318,13 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
     }
     fprintf(stderr, "Fullscreen async rejection: async=%u synchronized=%u\n", async_flips,
             sync_flips);
-    CHECK(async_flips == 1 && sync_flips >= 6);
-    // Changing output configuration retries async once even with the same
-    // surface and hint, and tearing stays synchronized after a second rejection.
+    // Each rejected flip is presented synchronized in the same frame. The
+    // first rejection is taken as transient; after three more clean ones the
+    // output backs off for 250 ms, so at most one later frame tries again
+    // even if the 50 ms pumps run late on a loaded machine.
+    CHECK(async_flips >= 4 && async_flips <= 5 && sync_flips >= 6);
+    // Changing output configuration starts again with the same surface and
+    // hint: the back-off is cleared and both following frames try async.
     struct wlr_output_state state;
     for (unsigned i = 0; i < 2; i++) {
         wlr_output_state_init(&state);
@@ -1335,7 +1339,7 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
         unsigned attempts = async_flips;
         CHECK(paint(fixture, surface, WIDTH, HEIGHT, i) && pump_for(fixture, 50));
         CHECK(paint(fixture, surface, WIDTH, HEIGHT, i + 1) && pump_for(fixture, 50));
-        CHECK(async_flips == attempts + 1);
+        CHECK(async_flips == attempts + 2);
     }
     wlr_output_state_init(&state);
     wlr_output_state_set_scale(&state, 1);

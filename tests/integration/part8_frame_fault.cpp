@@ -16,7 +16,10 @@ extern "C" bool __real_wlr_output_commit_state(struct wlr_output *output,
 static bool commit_async_model(struct wlr_output *output, const struct wlr_output_state *state) {
     struct part8_async_model &model = part8_async;
     model.attempts++;
+    // Accept the VRR or gamma change the headless backend cannot model.
     struct wlr_output_state accepted = *state;
+    accepted.committed &=
+        ~(WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED | WLR_OUTPUT_STATE_COLOR_TRANSFORM);
     if (state->tearing_page_flip) {
         model.async_attempts++;
         if (model.reject_all || model.cursor_dirty || model.reject_next) {

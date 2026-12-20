@@ -25,6 +25,8 @@ extern "C" {
 #include <wlr/render/pixman.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_buffer.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_output.h>
 }
 #include <xf86drm.h>
@@ -39,6 +41,8 @@ struct wlr_output *fake_drm;
 unsigned builds, frame_dones, late_attempts;
 bool attempt_open;
 uint64_t clock_base_ns, clock_offset_ns;
+bool atomic_interface, atomic_async = true, legacy_async = true;
+uint32_t injected_state;
 
 } // namespace
 
@@ -50,13 +54,21 @@ bool __wrap_wlr_output_is_drm(struct wlr_output *output) {
 
 int __real_drmGetCap(int fd, uint64_t capability, uint64_t *value);
 int __wrap_drmGetCap(int fd, uint64_t capability, uint64_t *value) {
-    // The headless backend has no DRM fd. Advertise both async flip caps.
+    // The headless backend has no DRM fd. Report the configured caps.
     if (fd == -1 && fake_drm &&
         (capability == DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP || capability == DRM_CAP_ASYNC_PAGE_FLIP)) {
-        *value = 1;
+        *value = capability == DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP ? atomic_async : legacy_async;
         return 0;
     }
     return __real_drmGetCap(fd, capability, value);
+}
+
+int __real_drmSetClientCap(int fd, uint64_t capability, uint64_t value);
+int __wrap_drmSetClientCap(int fd, uint64_t capability, uint64_t value) {
+    if (fd == -1 && fake_drm && capability == DRM_CLIENT_CAP_ATOMIC) {
+        return atomic_interface ? 0 : -EOPNOTSUPP;
+    }
+    return __real_drmSetClientCap(fd, capability, value);
 }
 
 bool __real_wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
@@ -70,7 +82,21 @@ bool __wrap_wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
         late_attempts += attempt_open ? 1 : 0;
         attempt_open = true;
     }
-    return __real_wlr_scene_output_build_state(scene_output, state, options);
+    const bool built = __real_wlr_scene_output_build_state(scene_output, state, options);
+    if (built && scene_output->output == fake_drm && injected_state) {
+        if (injected_state & WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED) {
+            wlr_output_state_set_adaptive_sync_enabled(state, true);
+        }
+        if (injected_state & WLR_OUTPUT_STATE_COLOR_TRANSFORM) {
+            wlr_output_state_set_color_transform(state, nullptr);
+        }
+        if (injected_state & WLR_OUTPUT_STATE_MODE) {
+            wlr_output_state_set_custom_mode(state, scene_output->output->width,
+                                             scene_output->output->height,
+                                             scene_output->output->refresh);
+        }
+    }
+    return built;
 }
 
 void __real_wlr_scene_output_send_frame_done(struct wlr_scene_output *scene_output,
@@ -118,6 +144,13 @@ struct TearingFixture::State {
     struct wl_registry *registry = nullptr;
     struct wl_compositor *compositor = nullptr;
     struct wl_shm *shm = nullptr;
+    struct wl_subcompositor *subcompositor = nullptr;
+    struct wl_client *server_client = nullptr;
+    struct wlr_output *second = nullptr;
+    struct wl_surface *child = nullptr, *icon_surface = nullptr;
+    struct wl_subsurface *subsurface = nullptr;
+    struct wp_tearing_control_v1 *child_hint = nullptr;
+    struct wlr_drag_icon *icon = nullptr;
     struct xdg_wm_base *shell = nullptr;
     struct wp_tearing_control_manager_v1 *tearing = nullptr;
     struct wl_surface *surface = nullptr;
@@ -147,6 +180,9 @@ static void registry_add(void *data, struct wl_registry *registry, uint32_t name
             wl_registry_bind(registry, name, &wl_compositor_interface, 4));
     } else if (strcmp(interface, wl_shm_interface.name) == 0) {
         state->shm = static_cast<wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
+    } else if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
+        state->subcompositor = static_cast<wl_subcompositor *>(
+            wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
         state->shell =
             static_cast<xdg_wm_base *>(wl_registry_bind(registry, name, &xdg_wm_base_interface, 1));
@@ -233,7 +269,32 @@ static uint64_t window_event(void *data, const struct seaside_scene_window_event
     return 0;
 }
 
+static void destroy_icon(TearingFixture::State *state) noexcept {
+    if (state->icon) {
+        wlr_surface_unmap(state->icon->surface);
+        wl_signal_emit_mutable(&state->icon->events.destroy, state->icon);
+        delete state->icon;
+        state->icon = nullptr;
+    }
+}
+
 TearingFixture::State::~State() noexcept {
+    destroy_icon(this);
+    if (child_hint) {
+        wp_tearing_control_v1_destroy(child_hint);
+    }
+    if (subsurface) {
+        wl_subsurface_destroy(subsurface);
+    }
+    if (child) {
+        wl_surface_destroy(child);
+    }
+    if (icon_surface) {
+        wl_surface_destroy(icon_surface);
+    }
+    if (subcompositor) {
+        wl_subcompositor_destroy(subcompositor);
+    }
     for (auto *buffer : buffers) {
         if (buffer) {
             wl_buffer_destroy(buffer);
@@ -282,7 +343,13 @@ TearingFixture::State::~State() noexcept {
     if (output) {
         wlr_output_destroy(output);
     }
+    if (second) {
+        wlr_output_destroy(second);
+    }
     fake_drm = nullptr;
+    injected_state = 0;
+    atomic_interface = false;
+    atomic_async = legacy_async = true;
     server.reset();
 }
 
@@ -426,7 +493,8 @@ bool TearingFixture::State::start() noexcept {
 
     int fds[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
-    if (!wl_client_create(display, fds[0])) {
+    server_client = wl_client_create(display, fds[0]);
+    if (!server_client) {
         close(fds[0]);
         close(fds[1]);
         return false;
@@ -545,4 +613,85 @@ bool TearingFixture::reset_candidate() noexcept {
 
 void TearingFixture::advance_clock(uint64_t nanoseconds) noexcept {
     clock_offset_ns += nanoseconds;
+}
+
+void TearingFixture::set_drm_caps(bool atomic, bool atomic_cap, bool legacy_cap) noexcept {
+    atomic_interface = atomic;
+    atomic_async = atomic_cap;
+    legacy_async = legacy_cap;
+}
+
+void TearingFixture::inject_state(uint32_t fields) noexcept {
+    injected_state = fields;
+}
+
+bool TearingFixture::add_async_subsurface() noexcept {
+    State &state = *state_;
+    CHECK(state.subcompositor && !state.child);
+    state.child = wl_compositor_create_surface(state.compositor);
+    CHECK(state.child);
+    state.subsurface =
+        wl_subcompositor_get_subsurface(state.subcompositor, state.child, state.surface);
+    state.child_hint =
+        wp_tearing_control_manager_v1_get_tearing_control(state.tearing, state.child);
+    CHECK(state.subsurface && state.child_hint);
+    wp_tearing_control_v1_set_presentation_hint(state.child_hint,
+                                                WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+    wl_surface_attach(state.child, state.buffers[1], 0, 0);
+    wl_surface_damage_buffer(state.child, 0, 0, width, height);
+    wl_surface_commit(state.child);
+    wp_tearing_control_v1_set_presentation_hint(state.hint,
+                                                WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC);
+    return true;
+}
+
+struct wlr_output *TearingFixture::add_output() noexcept {
+    State &state = *state_;
+    state.second = wlr_headless_add_output(state.server->backend(), width, height);
+    if (!state.second || !wlr_output_init_render(state.second, state.server->allocator(),
+                                                 state.server->renderer())) {
+        return nullptr;
+    }
+    struct wlr_output_state output_state;
+    wlr_output_state_init(&output_state);
+    wlr_output_state_set_enabled(&output_state, true);
+    wlr_output_state_set_custom_mode(&output_state, width, height, 1000);
+    const bool enabled = wlr_output_commit_state(state.second, &output_state);
+    wlr_output_state_finish(&output_state);
+    if (!enabled || !seaside_scene_add_output(state.scene, state.second) ||
+        !seaside_scene_place_output(state.scene, state.second, width, 0)) {
+        return nullptr;
+    }
+    return state.second;
+}
+
+bool TearingFixture::show_drag_icon(int x, int y) noexcept {
+    State &state = *state_;
+    if (!state.icon) {
+        if (!state.icon_surface) {
+            state.icon_surface = wl_compositor_create_surface(state.compositor);
+            CHECK(state.icon_surface);
+            wl_surface_attach(state.icon_surface, state.buffers[0], 0, 0);
+            wl_surface_damage_buffer(state.icon_surface, 0, 0, 8, 8);
+            wl_surface_commit(state.icon_surface);
+            CHECK(sync());
+        }
+        struct wl_resource *resource = wl_client_get_object(
+            state.server_client, wl_proxy_get_id(reinterpret_cast<wl_proxy *>(state.icon_surface)));
+        CHECK(resource);
+        // A drag icon as wlr_data_device would create for a client's drag.
+        state.icon = new wlr_drag_icon{};
+        state.icon->surface = wlr_surface_from_resource(resource);
+        CHECK(wlr_surface_has_buffer(state.icon->surface));
+        wlr_surface_map(state.icon->surface);
+        wl_signal_init(&state.icon->events.destroy);
+        seaside_scene_set_drag_icon(state.scene, state.icon);
+    }
+    seaside_scene_move_drag_icon(state.scene, x, y);
+    return true;
+}
+
+bool TearingFixture::hide_drag_icon() noexcept {
+    destroy_icon(state_.get());
+    return true;
 }

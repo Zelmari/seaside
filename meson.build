@@ -760,7 +760,7 @@ tearing_fixture_sources = [
 tearing_fixture_link_args = [
   '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
   '-Wl,--wrap=wlr_scene_output_build_state', '-Wl,--wrap=wlr_scene_output_send_frame_done',
-  '-Wl,--wrap=clock_gettime',
+  '-Wl,--wrap=clock_gettime', '-Wl,--wrap=drmSetClientCap',
 ]
 tearing_reject_bench = executable(
   'seaside-bench-tearing-reject', ['tests/bench/tearing_reject.cpp'] + tearing_fixture_sources,
@@ -770,6 +770,17 @@ tearing_reject_bench = executable(
   link_with: core, install: false,
 )
 benchmark('tearing-reject', tearing_reject_bench, timeout: 60)
+part8_tearing_fallback = executable(
+  'seaside-part8-tearing-fallback',
+  ['tests/integration/part8_tearing_fallback.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+test('part8-tearing-fallback', part8_tearing_fallback, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
 
 part8_night_light = executable(
   'seaside-part8-night-light', 'tests/integration/part8_night_light.cpp',

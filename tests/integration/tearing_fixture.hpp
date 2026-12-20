@@ -45,6 +45,20 @@ class TearingFixture {
     static void advance_clock(uint64_t nanoseconds) noexcept;
     // Exchange pending client and compositor messages until both are idle.
     bool sync() noexcept;
+    // Capabilities the fake device reports. Set before create(): they are
+    // read when the output is added to the scene.
+    static void set_drm_caps(bool atomic_interface, bool atomic_async, bool legacy_async) noexcept;
+    // Add WLR_OUTPUT_STATE_* fields to the next scene builds, as a VRR,
+    // gamma or mode change riding on a frame would. The model strips them.
+    static void inject_state(uint32_t fields) noexcept;
+    // Show the window's content on a subsurface whose own hint is async,
+    // with the root surface's hint set to vsync.
+    bool add_async_subsurface() noexcept;
+    // Add a second, ordinary headless output to the right of the first.
+    struct wlr_output *add_output() noexcept;
+    // Show a drag icon at layout position x, y, or remove it.
+    bool show_drag_icon(int x, int y) noexcept;
+    bool hide_drag_icon() noexcept;
 
     struct State;
 

@@ -266,6 +266,37 @@ struct blocked_blur {
     }
 };
 
+// The hardware cursor as KMS last received it. wlroots puts the cursor plane
+// in every atomic commit, and the kernel rejects an asynchronous flip whose
+// cursor plane properties changed.
+struct cursor_plane {
+    const struct wlr_texture *texture;
+    int x, y;
+    int32_t hotspot_x, hotspot_y;
+    bool operator==(const cursor_plane &) const = default;
+};
+
+// Buffer attributes whose change makes a driver reject an asynchronous flip,
+// as amdgpu does for a new pitch or modifier.
+struct flip_layout {
+    bool scanout;
+    uint32_t format;
+    uint64_t modifier;
+    uint32_t stride;
+    int width, height;
+    bool operator==(const flip_layout &) const = default;
+};
+
+// Asynchronous presentation for the current tearing candidate. A rejected
+// flip falls back to a synchronized commit of the same buffer in the same
+// frame. Consecutive clean rejections back off.
+struct tearing_attempts {
+    bool tried;
+    struct flip_layout layout; // of the last attempt
+    unsigned failures;
+    uint64_t backoff_ns, retry_after_ns;
+};
+
 struct scene_output {
     struct seaside_scene_bridge *owner;
     struct wlr_scene_output *viewport;
@@ -288,7 +319,8 @@ struct scene_output {
     struct wl_array frame_consumers;
     uint64_t unsubmitted_point;
     uint64_t tearing_window;
-    bool scanout_tearing_rejected, composed_tearing_rejected;
+    struct tearing_attempts tearing;
+    struct cursor_plane committed_cursor;
     bool retry_composed, retry_frame;
     bool blur_active;
     blocked_blur blocked;
@@ -2067,10 +2099,22 @@ static void clear_output_blur(struct scene_output *output) {
     }
 }
 
+static cursor_plane cursor_plane_of(const struct wlr_output *output) {
+    const struct wlr_output_cursor *cursor = output->hardware_cursor;
+    if (!cursor || !cursor->enabled || !cursor->visible || !cursor->texture) {
+        return {};
+    }
+    // Each new image gets a new texture, allocated before the old one is
+    // destroyed. Two image changes between commits could reuse an address;
+    // that flip is then rejected and falls back within the frame.
+    return {cursor->texture, (int)cursor->x, (int)cursor->y, cursor->hotspot_x, cursor->hotspot_y};
+}
+
 static void output_commit(struct wl_listener *listener, void *data) noexcept {
     struct scene_output *view = wl_container_of(listener, view, commit);
     const struct wlr_output_event_commit *event =
         static_cast<const wlr_output_event_commit *>(data);
+    view->committed_cursor = cursor_plane_of(view->viewport->output);
     if (event->state->committed &
         (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED |
          WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)) {
@@ -2388,6 +2432,77 @@ static void refresh_composition_feedback(struct wlr_scene_buffer *buffer, int, i
     }
 }
 
+static uint64_t monotonic_ns() {
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) == 0
+               ? (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec
+               : 0;
+}
+
+// State a driver will not change in an asynchronous flip.
+constexpr uint32_t synchronized_state =
+    WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED |
+    WLR_OUTPUT_STATE_COLOR_TRANSFORM | WLR_OUTPUT_STATE_RENDER_FORMAT |
+    WLR_OUTPUT_STATE_IMAGE_DESCRIPTION;
+constexpr unsigned tearing_failure_limit = 3;
+// Distinct from "backend has no asynchronous page flips", which is reported
+// when the device lacks the capability and tearing is never attempted.
+constexpr const char *tearing_rejected = "backend rejected asynchronous presentation";
+constexpr const char *tearing_backing_off =
+    "backend rejected asynchronous presentation; retrying after a back-off";
+constexpr uint64_t tearing_backoff_min_ns = 250000000, tearing_backoff_max_ns = 8000000000;
+
+static flip_layout flip_layout_of(struct wlr_buffer *buffer, bool scanout) {
+    flip_layout layout{scanout, 0, 0, 0, buffer->width, buffer->height};
+    struct wlr_dmabuf_attributes attributes{};
+    if (wlr_buffer_get_dmabuf(buffer, &attributes)) {
+        layout.format = attributes.format;
+        layout.modifier = attributes.modifier;
+        layout.stride = attributes.stride[0];
+    }
+    return layout;
+}
+
+static void accept_async(struct scene_output *view, const flip_layout &layout) {
+    view->tearing = {
+        .tried = true, .layout = layout, .failures = 0, .backoff_ns = 0, .retry_after_ns = 0};
+    view->render_status.tearing = SEASIDE_OUTPUT_SUPPORTED;
+    view->render_status.tearing_reason = nullptr;
+}
+
+static void reject_async(struct scene_output *view, const flip_layout &layout, uint64_t now) {
+    struct tearing_attempts &tearing = view->tearing;
+    // The first attempt for a candidate, and the first after a switch of
+    // render path or buffer layout, may fail for reasons that pass at once.
+    const bool transient = !tearing.tried || layout != tearing.layout;
+    tearing.tried = true;
+    tearing.layout = layout;
+    view->render_status.tearing_reason = tearing_rejected;
+    if (transient || ++tearing.failures < tearing_failure_limit) {
+        return;
+    }
+    tearing.backoff_ns =
+        std::clamp(tearing.backoff_ns * 2, tearing_backoff_min_ns, tearing_backoff_max_ns);
+    tearing.retry_after_ns = now + tearing.backoff_ns;
+}
+
+static void observe_commit(const struct scene_output *view, const struct wlr_output_state *state,
+                           bool scanout, bool committed, bool async) {
+    if (!view->owner->frame_observer) {
+        return;
+    }
+    struct wlr_output *output = view->viewport->output;
+    const seaside_scene_frame_observation observation{
+        .event = "commit",
+        .presentation_mode = state->buffer ? (scanout ? "scanout" : "composed") : nullptr,
+        .commit_seq = committed ? output->commit_seq : 0,
+        .succeeded = committed,
+        .tearing = async,
+        .presentation_ns = 0,
+    };
+    view->owner->frame_observer(view->owner->frame_observer_data, output, &observation);
+}
+
 static bool commit_frame(struct scene_output *view) {
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
@@ -2470,6 +2585,9 @@ static bool commit_frame(struct scene_output *view) {
             built = fence_implicit_output(&state);
         }
     }
+    // An undamaged frame shows nothing new, so tearing it gains nothing.
+    const bool damaged =
+        !(state.committed & WLR_OUTPUT_STATE_DAMAGE) || pixman_region32_not_empty(&state.damage);
     const wlr_box identity{0, 0, state.buffer ? state.buffer->width : 0,
                            state.buffer ? state.buffer->height : 0};
     if (scanout && (!wlr_fbox_empty(&state.buffer_src_box) ||
@@ -2480,33 +2598,46 @@ static bool commit_frame(struct scene_output *view) {
         // Only change this submitted state, never the scene's damage history.
         state.committed &= ~WLR_OUTPUT_STATE_DAMAGE;
     }
-    bool *tearing_rejected =
-        scanout ? &view->scanout_tearing_rejected : &view->composed_tearing_rejected;
+    const uint64_t now = monotonic_ns();
     bool async = false;
     if (built && state.buffer) {
         const uint64_t candidate = blur ? 0 : tearing_candidate(view);
         if (candidate != view->tearing_window) {
             view->tearing_window = candidate;
-            view->scanout_tearing_rejected = view->composed_tearing_rejected = false;
+            view->tearing = {};
+            view->render_status.tearing_reason = nullptr;
         }
-        async = candidate && !*tearing_rejected;
-        view->render_status.tearing_reason =
-            candidate && *tearing_rejected ? "backend rejected asynchronous presentation" : nullptr;
+        const bool backing_off = candidate && now < view->tearing.retry_after_ns;
+        if (backing_off) {
+            view->render_status.tearing_reason = tearing_backing_off;
+        } else if (view->render_status.tearing_reason == tearing_backing_off) {
+            view->render_status.tearing_reason = tearing_rejected;
+        }
+        // A changed cursor plane cannot ride an asynchronous flip. Deferring
+        // the cursor instead would stall it: tearing has no vsynced frames.
+        async = candidate && !backing_off && damaged &&
+                cursor_plane_of(output) == view->committed_cursor;
     }
     const bool lut = built && prepare_night_light(view, &state);
+    // The kernel rejects an asynchronous flip that also changes these.
+    async = async && !(state.committed & synchronized_state);
     state.tearing_page_flip = async;
-    const bool committed = built && wlr_output_commit_state(output, &state);
-    if (view->owner->frame_observer) {
-        const seaside_scene_frame_observation observation{
-            .event = "commit",
-            .presentation_mode = state.buffer ? (scanout ? "scanout" : "composed") : nullptr,
-            .commit_seq = committed ? output->commit_seq : 0,
-            .succeeded = committed,
-            .tearing = async,
-            .presentation_ns = 0,
-        };
-        view->owner->frame_observer(view->owner->frame_observer_data, output, &observation);
+    bool committed = built && wlr_output_commit_state(output, &state);
+    if (async) {
+        const flip_layout layout = flip_layout_of(state.buffer, scanout);
+        if (committed) {
+            accept_async(view, layout);
+        } else {
+            // A rejected asynchronous flip fails in atomic check with no side
+            // effects. Present the same buffer synchronized in this frame
+            // rather than render it again on the next one.
+            observe_commit(view, &state, scanout, false, true);
+            reject_async(view, layout, now);
+            state.tearing_page_flip = async = false;
+            committed = wlr_output_commit_state(output, &state);
+        }
     }
+    observe_commit(view, &state, scanout, committed, async);
     if (!committed && scanout && state.signal_timeline) {
         wlr_drm_syncobj_timeline_unref(view->unsubmitted_scanout);
         view->unsubmitted_scanout = wlr_drm_syncobj_timeline_ref(state.signal_timeline);
@@ -2529,17 +2660,7 @@ static bool commit_frame(struct scene_output *view) {
                                          ? "output requires composition"
                                          : "scene or buffer not eligible for scanout";
         }
-        if (async) {
-            view->render_status.tearing = SEASIDE_OUTPUT_SUPPORTED;
-            view->render_status.tearing_reason = nullptr;
-        }
         view->retry_composed = view->retry_frame = false;
-    } else if (async) {
-        view->render_status.tearing_reason = "backend rejected asynchronous presentation";
-        // A successful synchronized fallback cannot establish async support.
-        // Reconsider it on a new candidate, render path or output configuration.
-        *tearing_rejected = true;
-        wlr_output_schedule_frame(output);
     } else if (lut) {
         // A combined commit cannot distinguish a bad scanout buffer from a
         // rejected LUT. Try the same LUT once on a synchronized composed frame.
