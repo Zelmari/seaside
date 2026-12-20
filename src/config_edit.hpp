@@ -13,12 +13,22 @@ enum class Setting {
     night_light_temperature,
     power_profile,
     idle_minutes,
-    allow_edge_drag
+    allow_edge_drag,
+    adaptive_sync
+};
+
+// toggle resolves against the active mode when the edit is applied. restore
+// is the mode it turns back on, the last one that was not off.
+struct AdaptiveSyncEdit {
+    AdaptiveSyncAction action = AdaptiveSyncAction::toggle;
+    AdaptiveSync restore = AdaptiveSync::fullscreen;
+    bool operator==(const AdaptiveSyncEdit &) const = default;
 };
 
 struct SettingEdit {
     Setting setting;
-    std::variant<std::monostate, bool, int, std::string, NightLightAction> value{};
+    std::variant<std::monostate, bool, int, std::string, NightLightAction, AdaptiveSyncEdit>
+        value{};
     std::optional<Chord> chord{};
     std::optional<std::uint64_t> revision{};
 };

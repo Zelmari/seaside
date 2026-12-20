@@ -20,6 +20,7 @@ constexpr std::array settings{
     SettingName{Setting::power_profile, "power.profile"},
     SettingName{Setting::idle_minutes, "idle.display_off_after_minutes"},
     SettingName{Setting::allow_edge_drag, "window.allow_edge_drag"},
+    SettingName{Setting::adaptive_sync, "render.adaptive_sync"},
 };
 
 SettingError invalid(std::string message) {
@@ -302,6 +303,19 @@ std::expected<std::optional<Scalar>, SettingError> scalar_value(const Config &ac
             return *value;
         if (std::holds_alternative<std::monostate>(edit.value))
             return std::nullopt;
+        break;
+    case Setting::adaptive_sync:
+        if (const auto *value = std::get_if<AdaptiveSyncEdit>(&edit.value)) {
+            auto action = value->action;
+            if (action == AdaptiveSyncAction::toggle) {
+                const auto restore = value->restore == AdaptiveSync::always
+                                         ? AdaptiveSyncAction::always
+                                         : AdaptiveSyncAction::fullscreen;
+                action = active.render.adaptive_sync == AdaptiveSync::off ? restore
+                                                                          : AdaptiveSyncAction::off;
+            }
+            return std::string(adaptive_sync_action_name(action));
+        }
         break;
     case Setting::keybinds:
         break;

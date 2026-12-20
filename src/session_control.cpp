@@ -2,6 +2,7 @@
 #include "trace.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace seaside {
@@ -318,6 +319,27 @@ IpcJson SessionControl::night_light(const ConfigTransaction &config) const {
             {"outputs", std::move(outputs)}};
 }
 
+IpcJson SessionControl::adaptive_sync(const ConfigTransaction &config) const {
+    constexpr std::array modes{"off", "fullscreen", "always"};
+    auto outputs = Json::array();
+    for (const auto &[id, output] : outputs_.outputs()) {
+        if (!output.enabled) {
+            continue;
+        }
+        auto row = capability(output.adaptive_sync_supported, output.status.adaptive_sync,
+                              output.adaptive_sync_supported == false ? "output lacks adaptive sync"
+                              : output.adaptive_sync_rejected ? "backend rejected adaptive sync"
+                                                              : nullptr);
+        row["output_id"] = output.id;
+        row["requested"] = output.adaptive_sync_requested;
+        // A change waits for the output's next frame, or for focus to settle.
+        row["pending"] = outputs_.adaptive_sync_pending(output);
+        outputs.push_back(std::move(row));
+    }
+    return {{"mode", modes.at(static_cast<std::size_t>(config.active().render.adaptive_sync))},
+            {"outputs", std::move(outputs)}};
+}
+
 IpcJson SessionControl::diagnostics(Trace &trace) const {
     auto outputs = Json::array();
     for (const auto &[id, output] : outputs_.outputs()) {
@@ -390,6 +412,10 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
     if (method == "query.night_light") {
         return night_light(config.transaction());
     }
+    if (method == "query.adaptive_sync") {
+        outputs_.refresh();
+        return adaptive_sync(config.transaction());
+    }
     if (method == "query.settings") {
         const auto &active = config.transaction().active();
         return Json{
@@ -397,7 +423,8 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
             {"keybinds", bindings(active.keybinds)["bindings"]},
             {"night_light", night_light(config.transaction())},
             {"idle", {{"display_off_after_minutes", active.idle.display_off_after_minutes}}},
-            {"window", {{"allow_edge_drag", active.window.allow_edge_drag}}}};
+            {"window", {{"allow_edge_drag", active.window.allow_edge_drag}}},
+            {"render", {{"adaptive_sync", adaptive_sync(config.transaction())}}}};
     }
     return std::unexpected(IpcError{"unknown_method", "Unknown query"});
 }

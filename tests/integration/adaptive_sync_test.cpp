@@ -168,5 +168,72 @@ TEST_F(AdaptiveSync, ReportsARejectedChangeInTheOutputStatus) {
     EXPECT_EQ(row(), (IpcJson{{"supported", true}, {"applied", true}, {"reason", nullptr}}));
 }
 
+TEST_F(AdaptiveSync, RuntimeModeChangesRideTheNextFrameAndAreReportedOnIt) {
+    test::Directory directory;
+    const ConfigPaths paths{directory.path() / "config/seaside/config.toml",
+                            directory.path() / "state/seaside/last-good-config.toml"};
+    ConfigStore store;
+    ASSERT_NO_FATAL_FAILURE(start(seaside::AdaptiveSync::off));
+    auto *loop = rig.scene().event_loop();
+    auto trace = Trace::create(loop, paths.recovery.parent_path());
+    ASSERT_TRUE(trace);
+    auto live =
+        LiveConfig::create(loop, store, paths, load_startup_config(store, paths), {}, {}, {});
+    ASSERT_TRUE(live) << live.error();
+    SessionControl control(rig.scene(), rig.desktop(), rig.outputs());
+    const auto query = [&](const char *method) {
+        auto result = control.query(method, **live, **trace, "", "ready", nullptr);
+        return result ? *result : IpcJson();
+    };
+
+    for (const auto mode : {seaside::AdaptiveSync::always, seaside::AdaptiveSync::off,
+                            seaside::AdaptiveSync::fullscreen}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        ASSERT_TRUE(rig.repaint_game());
+        ASSERT_TRUE(rig.pump(30ms));
+        const bool expected = mode == seaside::AdaptiveSync::always;
+        const auto commits = commit_counters().commits;
+        rig.outputs().set_adaptive_sync(mode);
+        EXPECT_EQ(commit_counters().commits, commits);
+        if (rig.adaptive_sync_applied() != expected) {
+            EXPECT_TRUE(query("query.adaptive_sync")["outputs"][0]["pending"]);
+            ASSERT_TRUE(
+                rig.wait([&] { return commit_counters().commits > commits; }, a_few_frames));
+        }
+        EXPECT_EQ(rig.adaptive_sync_applied(), expected);
+        EXPECT_EQ(query("query.outputs")["outputs"][0]["adaptive_sync"]["applied"], expected);
+        const auto status = query("query.adaptive_sync")["outputs"][0];
+        EXPECT_EQ(status["requested"], expected);
+        EXPECT_EQ(status["applied"], expected);
+        EXPECT_EQ(status["pending"], false);
+    }
+    EXPECT_EQ(since().bufferless, 0U);
+    EXPECT_EQ(since().sync_on_buffer, 2U);
+    EXPECT_EQ(query("query.adaptive_sync")["mode"], "off");
+
+    // With fullscreen mode set at run time, the game turns it on again. The
+    // session publishes with the committed configuration, as the rig does.
+    rig.config().render.adaptive_sync = seaside::AdaptiveSync::fullscreen;
+    ASSERT_TRUE(rig.set_game_fullscreen(true));
+    ASSERT_TRUE(rig.wait([&] { return rig.adaptive_sync_applied(); }, a_few_frames));
+    EXPECT_EQ(since().bufferless, 0U);
+}
+
+TEST(AdaptiveSyncConfig, OnlyAnAdaptiveSyncChangeSkipsTheOutputApplyPath) {
+    const auto active = default_config();
+    auto candidate = active;
+    EXPECT_FALSE(adaptive_sync_only_change(active, candidate));
+    candidate.render.adaptive_sync = seaside::AdaptiveSync::always;
+    EXPECT_TRUE(adaptive_sync_only_change(active, candidate));
+    candidate.window.gaps_outer += 1;
+    EXPECT_TRUE(adaptive_sync_only_change(active, candidate));
+    auto scanout = candidate;
+    scanout.render.direct_scanout = !scanout.render.direct_scanout;
+    EXPECT_FALSE(adaptive_sync_only_change(active, scanout));
+    auto monitors = candidate;
+    monitors.monitors.defaults.scale = 2;
+    EXPECT_FALSE(adaptive_sync_only_change(active, monitors));
+}
+
 } // namespace
 } // namespace seaside

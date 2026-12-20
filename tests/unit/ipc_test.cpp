@@ -497,6 +497,25 @@ TEST_F(IpcFixture, DeferredReplyKeepsIdUntilFlushAndUsesCompletionWatermark) {
     EXPECT_EQ(receive(fd)["error"]["message"], "export did not finish");
 }
 
+TEST(IpcProtocol, AdaptiveSyncSettingAcceptsModesAndToggle) {
+    for (const auto *mode : {"off", "fullscreen", "always", "toggle"}) {
+        SCOPED_TRACE(mode);
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.adaptive_sync"}, {"value", mode}});
+        ASSERT_TRUE(edit);
+        EXPECT_EQ(edit->setting, Setting::adaptive_sync);
+        EXPECT_EQ(std::get<AdaptiveSyncEdit>(edit->value).action,
+                  parse_adaptive_sync_action(mode).value());
+    }
+    for (const auto &value : {IpcJson("on"), IpcJson(true), IpcJson(1), IpcJson(nullptr)}) {
+        SCOPED_TRACE(value.dump());
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.adaptive_sync"}, {"value", value}});
+        ASSERT_FALSE(edit);
+        EXPECT_EQ(edit.error().code, "invalid_args");
+    }
+}
+
 TEST_F(IpcFixture, SettingsUpdatesValidateTypesAndWaitForTheCommitEvent) {
     IpcServer::Completion completion;
     auto deferred = make_server("wayland-12",

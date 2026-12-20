@@ -69,6 +69,10 @@ TEST_F(BindingsTest, EveryApprovedKeyboardActionParsesWithItsArguments) {
                         "night_light on",
                         "night_light off",
                         "night_light toggle",
+                        "adaptive_sync off",
+                        "adaptive_sync fullscreen",
+                        "adaptive_sync always",
+                        "adaptive_sync toggle",
                         "exit",
                         "exec foot"}) {
         SCOPED_TRACE(action);
@@ -109,6 +113,9 @@ TEST_F(BindingsTest, ArityDirectionsAndIntegerOverflowAreRejected) {
                         "transfer_workspace DP-1",
                         "transfer_workspace connector:",
                         "night_light auto",
+                        "adaptive_sync",
+                        "adaptive_sync on",
+                        "adaptive_sync always extra",
                         "exec",
                         "exec    "}) {
         SCOPED_TRACE(action);
@@ -134,6 +141,7 @@ TEST_F(BindingsTest, TypedActionResultsRetainTheirSpecificKindsAndArguments) {
         std::pair{"toggle_window_fullscreen", K::toggle_window_fullscreen},
         std::pair{"close_window", K::close_window},
         std::pair{"night_light toggle", K::night_light},
+        std::pair{"adaptive_sync toggle", K::adaptive_sync},
         std::pair{"exit", K::exit},
         std::pair{"exec foot", K::exec},
     };
@@ -168,6 +176,16 @@ TEST_F(BindingsTest, TypedActionResultsRetainTheirSpecificKindsAndArguments) {
               seaside::NightLightAction::off);
     EXPECT_EQ(seaside::parse_action("night_light toggle", chord).value().night_light,
               seaside::NightLightAction::toggle);
+    for (auto [text, mode] : {std::pair{"off", seaside::AdaptiveSyncAction::off},
+                              std::pair{"fullscreen", seaside::AdaptiveSyncAction::fullscreen},
+                              std::pair{"always", seaside::AdaptiveSyncAction::always},
+                              std::pair{"toggle", seaside::AdaptiveSyncAction::toggle}}) {
+        SCOPED_TRACE(text);
+        EXPECT_EQ(seaside::parse_action(std::string("adaptive_sync ") + text, chord)
+                      .value()
+                      .adaptive_sync,
+                  mode);
+    }
     EXPECT_EQ(seaside::parse_action("exec foot", chord).value().text, "foot");
     EXPECT_EQ(
         seaside::parse_action("move_window", seaside::parse_chord("Super+MouseLeftDrag").value())

@@ -129,6 +129,16 @@ std::expected<void, Diagnostic> place_coordinates(std::vector<Change> &changes) 
 }
 } // namespace
 
+bool adaptive_sync_only_change(const Config &active, const Config &candidate) noexcept {
+    if (active.render.adaptive_sync == candidate.render.adaptive_sync ||
+        active.monitors != candidate.monitors) {
+        return false;
+    }
+    auto render = candidate.render;
+    render.adaptive_sync = active.render.adaptive_sync;
+    return render == active.render;
+}
+
 OutputConfig::OutputConfig(DrmOutputControl &drm, Desktop &desktop) : drm_(drm), desktop_(desktop) {
     desktop_.scene().set_adaptive_sync_handler(adaptive_sync_done, this);
 }

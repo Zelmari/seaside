@@ -7,6 +7,9 @@
 
 namespace seaside {
 
+// True when render.adaptive_sync is the only output-affecting change.
+bool adaptive_sync_only_change(const Config &active, const Config &candidate) noexcept;
+
 class OutputConfig {
   public:
     struct Output {

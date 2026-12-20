@@ -348,6 +348,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
         }
         startup_commands_ = config.config.autostart.commands;
+        remember_adaptive_sync(config.config.render.adaptive_sync);
         desktop_.apply_config(config.config);
         input_->set_sensitivity(config.config.input.mouse.sensitivity);
         input_->set_inverse_scroll(config.config.input.mouse.scroll_direction ==
@@ -432,6 +433,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                                 : seaside::ipc::decode_setting_edit(params);
                 if (!edit)
                     return std::unexpected(std::move(edit.error()));
+                if (const auto *sync = std::get_if<seaside::AdaptiveSyncEdit>(&edit->value))
+                    edit = adaptive_sync_edit(*sync);
                 config_->edit(std::move(*edit), [this, done = std::move(done)](
                                                     LiveConfig::EditResult result) {
                     if (!result) {
@@ -758,6 +761,19 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             } catch (...) {
                 return std::unexpected(DesktopActionError::invalid_state);
             }
+        case ActionKind::adaptive_sync:
+            desktop_.finish_focus_cycle();
+            try {
+                config_->edit(adaptive_sync_edit({action.adaptive_sync}),
+                              [](LiveConfig::EditResult result) {
+                                  if (!result)
+                                      std::fprintf(stderr, "seaside: adaptive sync: %s\n",
+                                                   result.error().message.c_str());
+                              });
+                return true;
+            } catch (...) {
+                return std::unexpected(DesktopActionError::invalid_state);
+            }
         default:
             return desktop_.dispatch(action, modifiers, window);
         }
@@ -876,7 +892,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
             wallpaper = std::move(*pending);
         }
-        if (candidate.monitors != active.monitors || candidate.render != active.render) {
+        if (seaside::adaptive_sync_only_change(active, candidate)) {
+            // Rides the next buffer commit of each output; nothing blocks here.
+            outputs_.set_adaptive_sync(candidate.render.adaptive_sync);
+        } else if (candidate.monitors != active.monitors || candidate.render != active.render) {
             applying_config_ = true;
             try {
                 const auto applied = outputs_.apply(candidate);
@@ -920,6 +939,24 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                                  config.night_light.enabled, config.night_light.temperature_kelvin);
         scene_.set_blur(config.render.blur.enabled, config.render.blur.strength,
                         config.render.blur.passes);
+    }
+
+    void remember_adaptive_sync(seaside::AdaptiveSync mode) noexcept {
+        if (mode != seaside::AdaptiveSync::off) {
+            adaptive_sync_restore_ = mode;
+        }
+    }
+
+    // A toggle turns back on the last mode that was not off. An explicit
+    // mode counts as soon as it is queued, ahead of a toggle behind it.
+    seaside::SettingEdit adaptive_sync_edit(seaside::AdaptiveSyncEdit edit) noexcept {
+        if (edit.action == seaside::AdaptiveSyncAction::fullscreen) {
+            remember_adaptive_sync(seaside::AdaptiveSync::fullscreen);
+        } else if (edit.action == seaside::AdaptiveSyncAction::always) {
+            remember_adaptive_sync(seaside::AdaptiveSync::always);
+        }
+        edit.restore = adaptive_sync_restore_;
+        return {seaside::Setting::adaptive_sync, edit};
     }
 
     void apply_idle_timeout() {
@@ -1039,6 +1076,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     void config_changed(LiveConfig::Change change) {
         const auto &transaction = config_->transaction();
         if (change == LiveConfig::Change::committed) {
+            remember_adaptive_sync(transaction.active().render.adaptive_sync);
             apply_render_policy();
             apply_idle_timeout();
             desktop_.apply_config(transaction.active());
@@ -1603,6 +1641,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     Outcome outcome_;
     bool attaching_startup_ = true;
     bool applying_config_ = false;
+    seaside::AdaptiveSync adaptive_sync_restore_ = seaside::AdaptiveSync::fullscreen;
     bool output_config_pending_ = false;
     bool idle_power_changed_ = false;
     bool config_error_visible_ = false;

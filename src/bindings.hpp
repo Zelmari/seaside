@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -51,6 +52,7 @@ enum class ActionKind {
     toggle_window_fullscreen,
     close_window,
     night_light,
+    adaptive_sync,
     media_play_pause,
     media_previous,
     media_next,
@@ -59,12 +61,17 @@ enum class ActionKind {
 };
 enum class Direction { none, left, right, up, down };
 enum class NightLightAction { on, off, toggle };
+// toggle switches between off and the last mode that was not off.
+enum class AdaptiveSyncAction { off, fullscreen, always, toggle };
+std::optional<AdaptiveSyncAction> parse_adaptive_sync_action(std::string_view value) noexcept;
+std::string_view adaptive_sync_action_name(AdaptiveSyncAction action) noexcept;
 struct Action {
     ActionKind kind = ActionKind::exit;
     Direction direction = Direction::none;
     std::int64_t argument = 0;
     std::string text;
     NightLightAction night_light = NightLightAction::toggle;
+    AdaptiveSyncAction adaptive_sync = AdaptiveSyncAction::toggle;
     bool operator==(const Action &) const = default;
 };
 using BindingMap = std::map<Chord, Action>;
