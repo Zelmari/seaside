@@ -873,10 +873,11 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
             target = TtyPointerTarget{};
         }
     }
-    // A lookup pinned to an implicit grab's surface isn't a hit-test. Focus
-    // changes and grab callbacks can also change the scene during notification.
-    const bool reuse_hover = input->constraint && !implicit_grab &&
-                             !wlr_seat_pointer_has_grab(seat) &&
+    // Both paths above hit-test the current position, with or without an
+    // active constraint. A lookup pinned to an implicit grab's surface isn't a
+    // hit-test. Focus changes and grab callbacks can also change the scene
+    // during notification.
+    const bool reuse_hover = !implicit_grab && !wlr_seat_pointer_has_grab(seat) &&
                              target.surface == seat->pointer_state.focused_surface;
     if (target.surface) {
         wlr_seat_pointer_notify_enter(seat, target.surface, target.sx, target.sy);

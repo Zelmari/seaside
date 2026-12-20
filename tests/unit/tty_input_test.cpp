@@ -1309,6 +1309,12 @@ static void exercise_wayland_pointer(void) {
     wl_region_destroy(empty);
     round_trip(server, right.display);
     check(right.events.confines == 2, "initially empty region activated confinement");
+    // An inactive constraint object must not cost unlocked motion a second hit-test.
+    const unsigned before_unlocked = scene.target_queries;
+    relative(&pointer, 1, 1);
+    relative(&pointer, -1, -1);
+    check(scene.target_queries == before_unlocked + 2 && right.events.confines == 2,
+          "unlocked motion repeated its hit-test while a constraint object existed");
     zwp_confined_pointer_v1_destroy(confine);
     round_trip(server, right.display);
     relative(&pointer, -60, -60);
