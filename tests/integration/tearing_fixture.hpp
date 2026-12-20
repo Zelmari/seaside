@@ -2,6 +2,7 @@
 #define SEASIDE_TEARING_FIXTURE_H
 
 #include "part8_frame_fault.hpp"
+#include "tearing_mode.hpp"
 
 #include <memory>
 #include <stdint.h>
@@ -40,6 +41,12 @@ class TearingFixture {
     bool set_async_hint(bool async) noexcept;
     // Drop and re-establish the tearing candidate, as a policy change does.
     bool reset_candidate() noexcept;
+    // Change the scene's tearing mode, as a settings update does. The first
+    // frame after it presents in the new mode. The default is client.
+    void set_tearing_mode(enum seaside_tearing_mode mode) noexcept;
+    // Set the window's root surface content type (wp_content_type_v1_type).
+    // It applies with the next present().
+    bool set_content_type(uint32_t type) noexcept;
     // Advance the monotonic clock seen by the compositor. It does not run on
     // its own, so time-based behaviour is deterministic.
     static void advance_clock(uint64_t nanoseconds) noexcept;

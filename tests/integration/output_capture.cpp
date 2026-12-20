@@ -1297,7 +1297,7 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
             wp_tearing_control_v1_destroy(hint);
         }
         count_flips = false;
-        seaside_scene_set_render_policy(scene, true, false, false, 4500);
+        seaside_scene_set_render_policy(scene, true, SEASIDE_TEARING_OFF, false, 4500);
         place_window(scene, 1, 2, 3, true);
     }};
 
@@ -1311,7 +1311,7 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
     fullscreen.visible = true;
     fullscreen.fullscreen = true;
     seaside_scene_place_window(scene, 1, &fullscreen);
-    seaside_scene_set_render_policy(scene, true, true, false, 4500);
+    seaside_scene_set_render_policy(scene, true, SEASIDE_TEARING_CLIENT, false, 4500);
     count_flips = reject_tearing = true;
     for (unsigned i = 0; i < 6; i++) {
         CHECK(paint(fixture, surface, WIDTH, HEIGHT, i) && pump_for(fixture, 50));

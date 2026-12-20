@@ -915,7 +915,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     void apply_render_policy() {
         const auto &transaction = config_->transaction();
         const auto &config = transaction.active();
-        scene_.set_render_policy(config.render.direct_scanout, config.render.allow_tearing,
+        scene_.set_render_policy(config.render.direct_scanout,
+                                 config.render.allow_tearing ? SEASIDE_TEARING_CLIENT
+                                                             : SEASIDE_TEARING_OFF,
                                  config.night_light.enabled, config.night_light.temperature_kelvin);
         scene_.set_blur(config.render.blur.enabled, config.render.blur.strength,
                         config.render.blur.passes);

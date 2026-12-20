@@ -111,6 +111,7 @@ idle_inhibit_code = custom_target(
 display_protocols = {}
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
+                    'staging/content-type/content-type-v1',
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1']
   name = protocol.split('/')[-1]
@@ -756,6 +757,7 @@ test('part8-display-protocols', part3_fixture, args: ['--display-protocols'],
 tearing_fixture_sources = [
   'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
   xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
+  display_protocols['content-type-v1'],
 ]
 tearing_fixture_link_args = [
   '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
@@ -787,6 +789,17 @@ part8_tearing_fallback = executable(
   link_with: core, install: false,
 )
 test('part8-tearing-fallback', part8_tearing_fallback, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
+part8_tearing_mode = executable(
+  'seaside-part8-tearing-mode',
+  ['tests/integration/part8_tearing_mode.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+test('part8-tearing-mode', part8_tearing_mode, suite: ['integration', 'part8'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
 )
 

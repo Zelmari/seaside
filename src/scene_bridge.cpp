@@ -49,6 +49,7 @@ extern "C" {
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_content_type_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_presentation_time.h>
@@ -95,6 +96,7 @@ struct seaside_scene_bridge {
     SceneListener new_decoration;
     SceneListener set_icon, icon_manager_destroy;
     struct wlr_tearing_control_manager_v1 *tearing;
+    struct wlr_content_type_manager_v1 *content_type;
     struct seaside_window_capture *capture;
     struct seaside_layer_scene *layers;
     double cursor_x, cursor_y;
@@ -119,7 +121,8 @@ struct seaside_scene_bridge {
     bool attached;
     bool titlebars;
     uint32_t active_border_color, inactive_border_color;
-    bool direct_scanout, allow_tearing, night_light;
+    bool direct_scanout, night_light;
+    enum seaside_tearing_mode tearing_mode;
     int temperature_kelvin;
     double blur_strength;
     int blur_passes;
@@ -317,7 +320,7 @@ struct scene_output {
     struct seaside_scene_render_status render_status;
     uint32_t pending_commit;
     const char *pending_mode, *pending_fallback;
-    bool pending_tearing;
+    bool pending_tearing, pending_forced;
     struct wlr_drm_syncobj_timeline *unsubmitted_scanout;
     struct wlr_drm_syncobj_timeline *composition_timeline;
     struct wl_array frame_consumers;
@@ -2152,6 +2155,8 @@ static void output_present(struct wl_listener *listener, void *data) noexcept {
         view->render_status.fallback_reason = view->pending_fallback;
         view->render_status.tearing_applied =
             view->pending_tearing && !(event->flags & WLR_OUTPUT_PRESENT_VSYNC);
+        view->render_status.tearing_forced =
+            view->render_status.tearing_applied && view->pending_forced;
         if (view->unsubmitted_scanout) {
             // A replacement flip has retired earlier scanout buffers. Only
             // now can the point for an unsubmitted buffer be signalled safely.
@@ -2224,6 +2229,24 @@ static bool view_requests_async(const struct seaside_scene_bridge *scene,
     return found.second;
 }
 
+static void find_media_content(struct wlr_surface *surface, int, int, void *data) noexcept {
+    auto *found = static_cast<std::pair<struct wlr_content_type_manager_v1 *, bool> *>(data);
+    if (surface->mapped) {
+        const auto type = wlr_surface_get_content_type_v1(found->first, surface);
+        found->second |=
+            type == WP_CONTENT_TYPE_V1_TYPE_VIDEO || type == WP_CONTENT_TYPE_V1_TYPE_PHOTO;
+    }
+}
+
+// Video and photo content keeps its frames whole even when tearing is forced:
+// a player paces its own frames, so presenting them early gains nothing.
+static bool view_shows_media(const struct seaside_scene_bridge *scene,
+                             const struct scene_view *view) {
+    std::pair<struct wlr_content_type_manager_v1 *, bool> found{scene->content_type, false};
+    wlr_surface_for_each_surface(view->toplevel->base->surface, find_media_content, &found);
+    return found.second;
+}
+
 static void find_drag_icon(struct wlr_scene_buffer *buffer, int, int, void *data) noexcept {
     auto *found = static_cast<std::pair<const struct wlr_scene_output *, bool> *>(data);
     found->second |= (buffer->WLR_PRIVATE.active_outputs >> found->first->WLR_PRIVATE.index) & 1;
@@ -2236,9 +2259,12 @@ static bool drag_icon_on(const struct seaside_scene_bridge *scene,
     return found.second;
 }
 
-static uint64_t tearing_candidate(const struct scene_output *output) {
+// The window to present asynchronously, or 0. *forced is set when only
+// SEASIDE_TEARING_ALWAYS makes it a candidate: the window did not ask.
+static uint64_t tearing_candidate(const struct scene_output *output, bool *forced) {
     const struct seaside_scene_bridge *scene = output->owner;
-    if (!scene->allow_tearing || output->lut_request != LutRequest::clean ||
+    *forced = false;
+    if (scene->tearing_mode == SEASIDE_TEARING_OFF || output->lut_request != LutRequest::clean ||
         output->render_status.tearing == SEASIDE_OUTPUT_UNSUPPORTED ||
         output->banner->node.enabled || drag_icon_on(scene, output->viewport) ||
         seaside_layer_scene_has_overlay(scene->layers, output->viewport->output) ||
@@ -2254,7 +2280,14 @@ static uint64_t tearing_candidate(const struct scene_output *output) {
             top = view;
         }
     }
-    if (top && top->placement.fullscreen && view_requests_async(scene, top)) {
+    if (!top || !top->placement.fullscreen) {
+        return 0;
+    }
+    if (view_requests_async(scene, top)) {
+        return top->id;
+    }
+    if (scene->tearing_mode == SEASIDE_TEARING_ALWAYS && !view_shows_media(scene, top)) {
+        *forced = true;
         return top->id;
     }
     return 0;
@@ -2654,9 +2687,9 @@ static bool commit_frame(struct scene_output *view) {
         state.committed &= ~WLR_OUTPUT_STATE_DAMAGE;
     }
     const uint64_t now = monotonic_ns();
-    bool async = false;
+    bool async = false, forced = false;
     if (built && state.buffer) {
-        const uint64_t candidate = blur ? 0 : tearing_candidate(view);
+        const uint64_t candidate = blur ? 0 : tearing_candidate(view, &forced);
         if (candidate != view->tearing_window) {
             view->tearing_window = candidate;
             view->tearing.tried = false;
@@ -2714,6 +2747,7 @@ static bool commit_frame(struct scene_output *view) {
             view->pending_commit = output->commit_seq;
             view->pending_mode = scanout ? "scanout" : "composed";
             view->pending_tearing = async;
+            view->pending_forced = async && forced;
             view->pending_fallback = scanout                ? nullptr
                                      : view->retry_composed ? "scanout commit rejected"
                                      : blur                 ? "backdrop blur requires composition"
@@ -2925,9 +2959,10 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
     struct wlr_xdg_toplevel_icon_manager_v1 *icon_manager =
         wlr_xdg_toplevel_icon_manager_v1_create(display, 1);
     scene->tearing = wlr_tearing_control_manager_v1_create(display, 1);
+    scene->content_type = wlr_content_type_manager_v1_create(display, 1);
     scene->layers = seaside_layer_scene_create(display, scene->windows, scene->drag_icons);
     if (!scene->activation || !decoration_manager || !icon_manager || !scene->tearing ||
-        !scene->layers) {
+        !scene->content_type || !scene->layers) {
         seaside_layer_scene_destroy(scene->layers);
         wlr_scene_node_destroy(&scene->scene->tree.node);
         return nullptr;
@@ -3009,13 +3044,14 @@ void seaside_scene_set_border_colors(struct seaside_scene_bridge *scene, uint32_
 }
 
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
-                                     bool allow_tearing, bool night_light, int temperature_kelvin) {
+                                     enum seaside_tearing_mode tearing, bool night_light,
+                                     int temperature_kelvin) {
     const bool color_changed = scene->night_light != night_light ||
                                (night_light && scene->temperature_kelvin != temperature_kelvin);
-    const bool redraw = color_changed || scene->allow_tearing != allow_tearing ||
-                        scene->direct_scanout != direct_scanout;
+    const bool redraw =
+        color_changed || scene->tearing_mode != tearing || scene->direct_scanout != direct_scanout;
     scene->direct_scanout = direct_scanout;
-    scene->allow_tearing = allow_tearing;
+    scene->tearing_mode = tearing;
     scene->night_light = night_light;
     scene->temperature_kelvin = temperature_kelvin;
     if (redraw) {

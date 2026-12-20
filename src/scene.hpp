@@ -36,7 +36,7 @@ class Scene final {
     void set_titlebars(bool visible) noexcept;
     void set_border_colors(std::uint32_t active, std::uint32_t inactive) noexcept;
     void set_dark_appearance(bool dark) noexcept;
-    void set_render_policy(bool direct_scanout, bool allow_tearing, bool night_light,
+    void set_render_policy(bool direct_scanout, seaside_tearing_mode tearing, bool night_light,
                            int temperature_kelvin) noexcept;
     void set_blur(bool enabled, double strength, int passes) noexcept;
     void set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept;

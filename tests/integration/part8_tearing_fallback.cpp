@@ -213,7 +213,7 @@ bool check_failed_fallback_not_charged() {
     bool tried = false;
     // Compose every frame, so the failed commit's retry keeps the same
     // render path and buffer layout and cannot count as transient.
-    seaside_scene_set_render_policy(fixture->scene(), false, true, false, 4500);
+    seaside_scene_set_render_policy(fixture->scene(), false, SEASIDE_TEARING_CLIENT, false, 4500);
     wlr_output_lock_attach_render(fixture->output(), true);
     CHECK(present(*fixture, &frame) && frame.async);
     // Both commits of the first attempt fail; that is not the flip's fault.

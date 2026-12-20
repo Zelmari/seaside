@@ -608,6 +608,7 @@ static bool session_global_visible(const struct wl_client *client, const struct 
             "wp_presentation",
             "wp_viewporter",
             "wp_fractional_scale_manager_v1",
+            "wp_content_type_manager_v1",
             "wp_cursor_shape_manager_v1",
             "wp_single_pixel_buffer_manager_v1",
             "xdg_wm_base",

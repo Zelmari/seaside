@@ -273,9 +273,9 @@ void Scene::set_dark_appearance(bool dark) noexcept try {
     std::fputs("seaside: could not update the config banner palette\n", stderr);
 }
 
-void Scene::set_render_policy(bool direct_scanout, bool allow_tearing, bool night_light,
+void Scene::set_render_policy(bool direct_scanout, seaside_tearing_mode tearing, bool night_light,
                               int temperature_kelvin) noexcept {
-    seaside_scene_set_render_policy(bridge_.get(), direct_scanout, allow_tearing, night_light,
+    seaside_scene_set_render_policy(bridge_.get(), direct_scanout, tearing, night_light,
                                     temperature_kelvin);
 }
 

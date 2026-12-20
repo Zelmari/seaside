@@ -1,5 +1,6 @@
 #include "tearing_fixture.hpp"
 
+#include "content-type-v1-client-protocol.h"
 #include "cursor_generation.hpp"
 #include "scene_bridge.hpp"
 #include "server.hpp"
@@ -158,6 +159,9 @@ struct TearingFixture::State {
     struct xdg_surface *xdg = nullptr;
     struct xdg_toplevel *toplevel = nullptr;
     struct wp_tearing_control_v1 *hint = nullptr;
+    struct wp_content_type_manager_v1 *content_types = nullptr;
+    struct wp_content_type_v1 *content_type = nullptr;
+    enum seaside_tearing_mode mode = SEASIDE_TEARING_CLIENT;
     struct wl_buffer *buffers[2] = {};
     unsigned next_buffer = 0;
     bool configured = false;
@@ -190,6 +194,9 @@ static void registry_add(void *data, struct wl_registry *registry, uint32_t name
     } else if (strcmp(interface, wp_tearing_control_manager_v1_interface.name) == 0) {
         state->tearing = static_cast<wp_tearing_control_manager_v1 *>(
             wl_registry_bind(registry, name, &wp_tearing_control_manager_v1_interface, 1));
+    } else if (strcmp(interface, wp_content_type_manager_v1_interface.name) == 0) {
+        state->content_types = static_cast<wp_content_type_manager_v1 *>(
+            wl_registry_bind(registry, name, &wp_content_type_manager_v1_interface, 1));
     }
 }
 
@@ -304,6 +311,9 @@ TearingFixture::State::~State() noexcept {
     if (hint) {
         wp_tearing_control_v1_destroy(hint);
     }
+    if (content_type) {
+        wp_content_type_v1_destroy(content_type);
+    }
     if (toplevel) {
         xdg_toplevel_destroy(toplevel);
     }
@@ -315,6 +325,9 @@ TearingFixture::State::~State() noexcept {
     }
     if (tearing) {
         wp_tearing_control_manager_v1_destroy(tearing);
+    }
+    if (content_types) {
+        wp_content_type_manager_v1_destroy(content_types);
     }
     if (shell) {
         xdg_wm_base_destroy(shell);
@@ -490,7 +503,7 @@ bool TearingFixture::State::start() noexcept {
     fake_drm = output;
     CHECK(seaside_scene_add_output(scene, output) &&
           seaside_scene_place_output(scene, output, 0, 0));
-    seaside_scene_set_render_policy(scene, true, true, false, 4500);
+    seaside_scene_set_render_policy(scene, true, mode, false, 4500);
 
     int fds[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
@@ -506,7 +519,7 @@ bool TearingFixture::State::start() noexcept {
     CHECK(registry);
     wl_registry_add_listener(registry, &registry_listener, this);
     CHECK(sync() && sync());
-    CHECK(compositor && shm && shell && tearing);
+    CHECK(compositor && shm && shell && tearing && content_types);
     xdg_wm_base_add_listener(shell, &shell_listener, this);
     CHECK(create_buffers());
 
@@ -606,10 +619,26 @@ bool TearingFixture::set_async_hint(bool async) noexcept {
 
 bool TearingFixture::reset_candidate() noexcept {
     Frame frame{};
-    seaside_scene_set_render_policy(state_->scene, true, false, false, 4500);
+    seaside_scene_set_render_policy(state_->scene, true, SEASIDE_TEARING_OFF, false, 4500);
     CHECK(present(&frame));
-    seaside_scene_set_render_policy(state_->scene, true, true, false, 4500);
+    seaside_scene_set_render_policy(state_->scene, true, state_->mode, false, 4500);
     return present(&frame);
+}
+
+void TearingFixture::set_tearing_mode(enum seaside_tearing_mode mode) noexcept {
+    state_->mode = mode;
+    seaside_scene_set_render_policy(state_->scene, true, mode, false, 4500);
+}
+
+bool TearingFixture::set_content_type(uint32_t type) noexcept {
+    State &state = *state_;
+    if (!state.content_type) {
+        state.content_type =
+            wp_content_type_manager_v1_get_surface_content_type(state.content_types, state.surface);
+        CHECK(state.content_type);
+    }
+    wp_content_type_v1_set_content_type(state.content_type, type);
+    return true;
 }
 
 void TearingFixture::advance_clock(uint64_t nanoseconds) noexcept {
