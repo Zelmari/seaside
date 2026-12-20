@@ -483,8 +483,9 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         client->shm = static_cast<wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
         wl_shm_add_listener(client->shm, &shm_listener, client);
     } else if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+        check(version >= 2, "the cursor-shape manager does not offer version 2");
         client->cursor_shapes = static_cast<wp_cursor_shape_manager_v1 *>(
-            wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1));
+            wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 2));
     } else if (strcmp(interface, zwp_pointer_constraints_v1_interface.name) == 0) {
         client->constraints = static_cast<zwp_pointer_constraints_v1 *>(
             wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1));
@@ -1063,6 +1064,13 @@ static void exercise_wayland_cursor(void) {
     check(scene.cursor_requests == focus_change + 1 && scene.last_cursor_shape &&
               strcmp(scene.last_cursor_shape, "ew-resize") == 0,
           "new pointer focus did not set the resize cursor");
+    // Version 2 adds shapes that are not CSS cursor names.
+    wp_cursor_shape_device_v1_set_shape(right_device, right_seat->pointer_serial,
+                                        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE);
+    round_trip(server, right.display);
+    check(scene.cursor_requests == focus_change + 2 && scene.last_cursor_shape &&
+              strcmp(scene.last_cursor_shape, "all-resize") == 0,
+          "a version 2 cursor shape was not forwarded");
     wl_pointer_set_cursor(right_seat->pointer, right_seat->pointer_serial, nullptr, 4, 2);
     round_trip(server, right.display);
     check(!scene.last_cursor_shape && !scene.last_cursor_surface && scene.hotspot_x == 4 &&

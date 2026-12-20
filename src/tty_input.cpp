@@ -1734,7 +1734,7 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
         }
     }
     if (seat && needs_cursor) {
-        cursor_shapes = wlr_cursor_shape_manager_v1_create(display, 1);
+        cursor_shapes = wlr_cursor_shape_manager_v1_create(display, 2);
     }
     if (!seat || !text_input ||
         (input->options.pointer_targets &&

@@ -2784,7 +2784,7 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
         wlr_scene_node_destroy(&scene->scene->tree.node);
         return nullptr;
     }
-    scene->shell = wlr_xdg_shell_create(display, 6);
+    scene->shell = wlr_xdg_shell_create(display, 7);
     if (!scene->shell) {
         wlr_scene_node_destroy(&scene->scene->tree.node);
         return nullptr;

@@ -37,6 +37,7 @@
 #include <fstream>
 #include <functional>
 #include <linux/input-event-codes.h>
+#include <map>
 #include <memory>
 #include <png.h>
 #include <poll.h>
@@ -258,6 +259,7 @@ struct Client {
     unsigned seat_globals = 0;
     unsigned seat_index = 1;
     std::vector<std::string> interfaces;
+    std::map<std::string, std::uint32_t, std::less<>> versions;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
     Configure pending;
@@ -461,6 +463,7 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
             std::uint32_t version) {
     auto &client = *static_cast<Client *>(data);
     client.interfaces.emplace_back(interface);
+    client.versions[interface] = version;
     if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
         client.compositor = static_cast<wl_compositor *>(
             wl_registry_bind(registry, name, &wl_compositor_interface,
@@ -4654,6 +4657,9 @@ bool run_workspace_globals(const Fixture &fixture) {
          {"wp_single_pixel_buffer_manager_v1", "wp_tearing_control_manager_v1"}) {
         REQUIRE(std::ranges::find(ordinary.interfaces, name) != ordinary.interfaces.end());
     }
+    // Versions whose additions Seaside honours.
+    REQUIRE(ordinary.versions.at("xdg_wm_base") == 7);
+    REQUIRE(ordinary.versions.at("wp_cursor_shape_manager_v1") == 2);
     fixture.desktop.remove_output(part3_output_handle(output.get()));
     return true;
 }
