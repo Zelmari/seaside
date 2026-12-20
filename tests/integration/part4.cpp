@@ -3384,7 +3384,99 @@ bool run_fullscreen_work_area(const Fixture &fixture) {
     REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
     REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
     REQUIRE(expect_top(16));
-    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+
+    // A panel that unmaps, maps again and is destroyed while the game is
+    // fullscreen changes the tiles' work area each time. Each tile behind the
+    // game that changes size is configured once per change.
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    const auto change_under_fullscreen = [&](const auto &change, int top) {
+        std::array<WindowRect, 8> previous;
+        std::array<unsigned, 8> counts;
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            previous[i] = windows.view(ids[i]).geometry;
+            counts[i] = clients[i].configures;
+        }
+        REQUIRE(change());
+        REQUIRE(settle_clients(connection, settled));
+        REQUIRE(player.configured.fullscreen && windows.view(game).fullscreen &&
+                player.configures == counts[7]);
+        REQUIRE(windows.view(ids[0]).geometry.y == top && windows.view(ids[4]).geometry.y == top);
+        for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+            const auto geometry = windows.view(ids[i]).geometry;
+            REQUIRE(geometry.y >= top && geometry.y + geometry.height <= output_bounds.height);
+            REQUIRE(clients[i].configures - counts[i] == (geometry == previous[i] ? 0u : 1u));
+            REQUIRE(clients[i].configured.width == geometry.width &&
+                    clients[i].configured.height == geometry.height);
+        }
+        return true;
+    };
+    REQUIRE(change_under_fullscreen(
+        [&] {
+            wl_surface_attach(panel.surface, nullptr, 0, 0);
+            wl_surface_commit(panel.surface);
+            return connection.roundtrip(owner);
+        },
+        0));
+    REQUIRE(change_under_fullscreen(
+        [&] {
+            const auto serial = panel.serial;
+            wl_surface_commit(panel.surface);
+            return connection.wait(owner, [&] { return panel.serial != serial; }) &&
+                   connection.attach_layer(owner, panel, blue);
+        },
+        16));
+    REQUIRE(change_under_fullscreen(
+        [&] {
+            panel.destroy();
+            return connection.roundtrip(owner);
+        },
+        0));
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+    REQUIRE(expect_top(0));
+
+    // Fullscreen hides the config-error banner but keeps its strip, so the
+    // tiles keep their size and the banner returns at the same height.
+    auto &scene = fixture.scene;
+    const auto banner =
+        seaside::render_config_banner("Configuration error\nInvalid value", output_bounds.width, 1);
+    REQUIRE(banner);
+    const int banner_height = banner->logical_height;
+    const auto &banner_pixel = banner->pixels;
+    const auto banner_color =
+        static_cast<std::uint32_t>(banner_pixel[0] | banner_pixel[1] << 8 | banner_pixel[2] << 16);
+    scene.set_config_error(
+        seaside::Diagnostic{.path = {}, .field = {}, .message = "Invalid value"});
+    REQUIRE(
+        connection.wait(owner, [&] { return windows.view(ids[4]).geometry.y == banner_height; }));
+    REQUIRE(expect_top(banner_height));
+    REQUIRE(wait_pixel(connection, owner, output.get(), 0, 0, banner_color));
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        tiles[i] = windows.view(ids[i]).geometry;
+        configures[i] = clients[i].configures;
+    }
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(wait_pixel(connection, owner, output.get(), 0, 0, 0));
+    for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+        REQUIRE(clients[i].configures == configures[i] &&
+                windows.view(ids[i]).geometry == tiles[i]);
+    }
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+    REQUIRE(expect_top(banner_height));
+    REQUIRE(wait_pixel(connection, owner, output.get(), 0, 0, banner_color));
+    for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+        REQUIRE(clients[i].configures == configures[i] &&
+                windows.view(ids[i]).geometry == tiles[i]);
+    }
+    scene.set_config_error(std::nullopt);
+    REQUIRE(connection.wait(owner, [&] { return windows.view(ids[4]).geometry.y == 0; }));
+    REQUIRE(expect_top(0));
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
     return true;
 }
 
@@ -3449,14 +3541,19 @@ bool run_layer_changes_over_fullscreen(const Fixture &fixture) {
     // On the other output a notification is shown. That refreshes focus once
     // when it appears and once when it goes, without placing any window or
     // arranging the game's output.
-    before = after;
+    // The refresh also moves pointer focus to it under a stationary cursor.
+    seat.x = 160 + 150;
+    seat.y = 2;
+    seat.input->refresh_pointer();
+    REQUIRE(connection.roundtrip(owner) && !owner.pointer_surface);
+    before = scene.snapshot();
     {
         Layer notification;
         notification.create(owner, owner.outputs[1], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | right, 40,
                             10, 0);
         REQUIRE(map_layer(connection, owner, notification, 40, 10, green));
         REQUIRE(wait_pixel(connection, owner, other.get(), 150, 2, green));
-        REQUIRE(*projections == 1);
+        REQUIRE(*projections == 1 && owner.pointer_surface == notification.surface);
         notification.destroy();
         REQUIRE(connection.roundtrip(owner));
     }
@@ -3481,6 +3578,35 @@ bool run_layer_changes_over_fullscreen(const Fixture &fixture) {
         REQUIRE(connection.wait(owner, [&] {
             return player.keyboard_surface == player.surface && player.configured.activated;
         }));
+    }
+    after = scene.snapshot();
+    REQUIRE(after.window_placements == before.window_placements);
+
+    // A hidden layer over the game that asks for exclusive keyboard focus
+    // without remapping is shown and takes the keyboard. Going back to no
+    // keyboard focus hides it and returns the keyboard to the game.
+    {
+        Layer menu;
+        menu.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, 0, 40, 20, 0);
+        REQUIRE(map_layer(connection, owner, menu, 40, 20, green));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, 0));
+        REQUIRE(player.keyboard_surface == player.surface && player.configured.activated);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            menu.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        wl_surface_commit(menu.surface);
+        REQUIRE(connection.wait(owner, [&] {
+            return owner.keyboard_surface == menu.surface && !player.configured.activated;
+        }));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, green));
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            menu.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        wl_surface_commit(menu.surface);
+        REQUIRE(connection.wait(owner, [&] {
+            return player.keyboard_surface == player.surface && player.configured.activated;
+        }));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, 0));
+        menu.destroy();
+        REQUIRE(connection.roundtrip(owner));
     }
     after = scene.snapshot();
     REQUIRE(after.window_placements == before.window_placements);
