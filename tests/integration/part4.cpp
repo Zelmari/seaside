@@ -5653,6 +5653,8 @@ extern "C" int __wrap_wl_event_source_timer_update(wl_event_source *source, int 
     return __real_wl_event_source_timer_update(source, delay);
 }
 
+// Benchmarks reuse these fixtures from their own entry point.
+#ifndef SEASIDE_PART4_NO_MAIN
 int main(int argc, char **argv) {
     auto config = seaside::default_config();
     if (argc == 1) {
@@ -5879,3 +5881,4 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "Unknown desktop fixture scenario: %s\n", argv[1]);
     return EXIT_FAILURE;
 }
+#endif
