@@ -25,6 +25,7 @@ class Desktop final {
     Desktop &operator=(const Desktop &) = delete;
 
     void set_input(TtyInput *input) noexcept;
+    // Project interactive resizes and window moves once per output frame.
     void enable_frame_paced_resize() noexcept;
     bool add_output(wlr_output *output, std::string_view id, WindowRect bounds) noexcept;
     void remove_output(wlr_output *output) noexcept;
@@ -77,6 +78,8 @@ class Desktop final {
         std::uint32_t resize_edges = 0;
         WindowRect initial_geometry{};
         std::optional<PointerPosition> pending{};
+        // A paced move has updated the model but not yet projected it.
+        bool move_pending = false;
         std::pair<int, int> applied_edge_delta{};
         std::pair<int, int> delta(double target_x, double target_y) const noexcept;
     };
@@ -114,7 +117,7 @@ class Desktop final {
     void update_keyboard_focus(wlr_surface *layer_focus, WindowId focused) noexcept;
     bool stage_opening(WindowId id);
     bool finish_opening(WorkspaceId workspace);
-    void apply_drag_motion(double x, double y);
+    void apply_drag_motion(double x, double y, bool paced_move = false);
     wlr_output *window_output_handle(WindowId id) const noexcept;
     bool update_size_limits(WindowId id);
     bool discard_drag();

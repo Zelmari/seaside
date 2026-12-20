@@ -1203,7 +1203,7 @@ void Desktop::motion(double x, double y) noexcept try {
             return;
         }
     }
-    apply_drag_motion(x, y);
+    apply_drag_motion(x, y, frame_paced_resize_);
 } catch (...) {
     failed_ = true;
 }
@@ -1211,17 +1211,21 @@ void Desktop::motion(double x, double y) noexcept try {
 void Desktop::before_output_frame(void *self, wlr_output *output) noexcept {
     auto &desktop = *static_cast<Desktop *>(self);
     try {
-        if (desktop.drag_ && desktop.drag_->pending &&
-            desktop.window_output_handle(desktop.drag_->window) == output) {
-            const auto latest = *std::exchange(desktop.drag_->pending, std::nullopt);
-            desktop.apply_drag_motion(latest.x, latest.y);
+        if (desktop.drag_ && desktop.window_output_handle(desktop.drag_->window) == output) {
+            if (desktop.drag_->pending) {
+                const auto latest = *std::exchange(desktop.drag_->pending, std::nullopt);
+                desktop.apply_drag_motion(latest.x, latest.y);
+            } else if (std::exchange(desktop.drag_->move_pending, false)) {
+                desktop.project_window(desktop.drag_->window, false,
+                                       !desktop.windows_.focus_cycle_active());
+            }
         }
     } catch (...) {
         desktop.failed_ = true;
     }
 }
 
-void Desktop::apply_drag_motion(double x, double y) {
+void Desktop::apply_drag_motion(double x, double y, bool paced_move) {
     const auto [dx, dy] = drag_->delta(x, y);
     const WindowId id = drag_->window;
     if (drag_->resize) {
@@ -1266,7 +1270,17 @@ void Desktop::apply_drag_motion(double x, double y) {
     if (windows_.move_window_by(id, dx, dy)) {
         // Detachment reflows the layout and starting an edge preview changes its layer.
         // Between that placement and drop/cancel, only this subtree follows the pointer.
-        project_window(id, false, continuing);
+        // The model takes every report, so clamping and the drop point are unchanged;
+        // the scene and the published state follow once per output frame.
+        auto *output = paced_move && continuing ? window_output_handle(id) : nullptr;
+        if (output) {
+            if (!std::exchange(drag_->move_pending, true)) {
+                scene_.schedule_frame(output);
+            }
+        } else {
+            drag_->move_pending = false;
+            project_window(id, false, continuing);
+        }
     }
 }
 
