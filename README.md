@@ -91,7 +91,25 @@ or compare two builds with
 `tools/bench --baseline build-main --candidate build`.
 [Benchmark contract](Specification/CONTRIBUTING.md#benchmarks)
 
-<!-- bench-results -->
+Results on a 32-thread WSL2 machine with no GPU, against Seaside 1.4.0.
+Counts are exact; timings are medians of 7 rounds.
+
+| Path | 1.4.0 | Now |
+|---|---|---|
+| Input waiting while a frame is built, time to reach the client | 264 µs | 4 µs |
+| Tearing frames kept when the pointer is locked (out of 600) | 10 | 599 |
+| Tearing frames kept while the cursor moves (out of 600) | 0 | 400 |
+| Fullscreen games without a tearing hint torn under `tearing = "always"` (out of 600) | 0 | 600 |
+| Render passes for a cursor-only frame | 1 | 0 |
+| Hit-tests per confined pointer motion | 4 | 2 |
+| Empty `wl_pointer.frame` events per fullscreen commit | 2 | 0 |
+| Layout passes per window-move report | 1 | 0.05 |
+| Blocking commits for 8 fullscreen enter/leave cycles with adaptive sync | 16 | 0 |
+| Resize configures to other windows per fullscreen transition | 7 | 0 |
+| Layout passes when a notification appears and goes over a fullscreen game | 3 | 0 |
+| Time one IPC client holds the event loop per turn (median) | 490 µs | 244 µs |
+| Window capture tick at 500 Hz | 16 ms | 2 ms |
+| Scanout-format switch for a fullscreen client at 60 Hz | 465 ms | 96 ms |
 
 ## Find what you need
 
