@@ -751,6 +751,26 @@ test('part8-display-protocols', part3_fixture, args: ['--display-protocols'],
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,8.2,11,12.2b'},
 )
 
+# A fake DRM output whose driver rejects asynchronous commits, shared by the
+# tearing benchmark and tests. It drives frames and the monotonic clock itself.
+tearing_fixture_sources = [
+  'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
+  xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
+]
+tearing_fixture_link_args = [
+  '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
+  '-Wl,--wrap=wlr_scene_output_build_state', '-Wl,--wrap=wlr_scene_output_send_frame_done',
+  '-Wl,--wrap=clock_gettime',
+]
+tearing_reject_bench = executable(
+  'seaside-bench-tearing-reject', ['tests/bench/tearing_reject.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+benchmark('tearing-reject', tearing_reject_bench, timeout: 60)
+
 part8_night_light = executable(
   'seaside-part8-night-light', 'tests/integration/part8_night_light.cpp',
   include_directories: include_directories('src'),
