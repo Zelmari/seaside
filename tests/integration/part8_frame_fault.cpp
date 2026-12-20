@@ -1,3 +1,4 @@
+#include "part8_frame_fault.hpp"
 #include "part3_bridge.hpp"
 #include "wlr_compat.hpp"
 
@@ -7,15 +8,41 @@ extern "C" {
 }
 
 static struct wlr_output *reject_next;
+struct part8_async_model part8_async;
 
 extern "C" bool __real_wlr_output_commit_state(struct wlr_output *output,
                                                const struct wlr_output_state *state);
+
+static bool commit_async_model(struct wlr_output *output, const struct wlr_output_state *state) {
+    struct part8_async_model &model = part8_async;
+    model.attempts++;
+    struct wlr_output_state accepted = *state;
+    if (state->tearing_page_flip) {
+        model.async_attempts++;
+        if (model.reject_all || model.cursor_dirty || model.reject_next) {
+            model.reject_next -= model.reject_next ? 1 : 0;
+            model.rejected++;
+            return false;
+        }
+        accepted.tearing_page_flip = false;
+    }
+    if (!__real_wlr_output_commit_state(output, &accepted)) {
+        return false;
+    }
+    model.cursor_dirty = false;
+    model.presented++;
+    model.async_presented += state->tearing_page_flip ? 1 : 0;
+    return true;
+}
 
 extern "C" bool __wrap_wlr_output_commit_state(struct wlr_output *output,
                                                const struct wlr_output_state *state) {
     if (output == reject_next && (state->committed & WLR_OUTPUT_STATE_BUFFER)) {
         reject_next = nullptr;
         return false;
+    }
+    if (output && output == part8_async.output && (state->committed & WLR_OUTPUT_STATE_BUFFER)) {
+        return commit_async_model(output, state);
     }
     return __real_wlr_output_commit_state(output, state);
 }
