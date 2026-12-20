@@ -332,7 +332,8 @@ int main() {
     paint(f, ORANGE);
     frame(f);
     CHECK(counts.builds == 1 && counts.passes == 1 && !counts.reused);
-    CHECK(last_commit() != front);
+    // The front buffer was released for the build, so the headless swapchain
+    // may render into the same buffer again; the pixels must be the new ones.
     front = last_commit();
     CHECK(center_pixel(front) == ORANGE);
     expect_reuse(f, front, ORANGE);

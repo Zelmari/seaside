@@ -2520,6 +2520,9 @@ static bool commit_frame(struct scene_output *view) {
     if (front_reusable(view, blur, render_locks)) {
         return commit_front(view, blur);
     }
+    // Let the swapchain hand the front buffer back for this build, as it
+    // would without reuse. A successful composed commit records a new one.
+    drop_front(view);
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     const bool retry_lut = view->lut_request == LutRequest::retry;
@@ -2616,18 +2619,13 @@ static bool commit_frame(struct scene_output *view) {
         };
         view->owner->frame_observer(view->owner->frame_observer_data, output, &observation);
     }
+    // Never reuse a client buffer: a scanout commit without a new release
+    // point would let the client write into the buffer on screen.
     if (committed && state.buffer && !scanout) {
-        if (view->front != state.buffer) {
-            drop_front(view);
-            view->front = wlr_buffer_lock(state.buffer);
-        }
+        view->front = wlr_buffer_lock(state.buffer);
         view->front_render_locks = render_locks;
         view->front_cursor_locks = output->software_cursor_locks;
         view->front_blur = blur;
-    } else {
-        // Never reuse a client buffer: a scanout commit without a new release
-        // point would let the client write into the buffer on screen.
-        drop_front(view);
     }
     if (!committed && scanout && state.signal_timeline) {
         wlr_drm_syncobj_timeline_unref(view->unsubmitted_scanout);
