@@ -1012,6 +1012,15 @@ server_loop_tests = executable(
 test('part3-server-loop', server_loop_tests, suite: ['unit', 'part3'], timeout: 30,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '2.1,3,12.2b'},
 )
+# Event-loop wake-up delay, idle and with every CPU busy; run with
+# `meson test --benchmark loop-wakeup`. JSON lines on stdout.
+loop_wakeup_bench = executable(
+  'seaside-bench-loop-wakeup', 'tests/bench/loop_wakeup.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wayland_server, systemd, threads],
+  link_with: session_foundation, install: false,
+)
+benchmark('loop-wakeup', loop_wakeup_bench, timeout: 60)
 config_tests = executable(
   'seaside-config-tests',
   ['tests/unit/config_test.cpp', 'tests/unit/bindings_test.cpp', 'tests/unit/config_store_test.cpp',
