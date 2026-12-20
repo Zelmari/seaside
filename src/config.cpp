@@ -591,6 +591,11 @@ bool render_needs_output_apply(const Config::Render &active,
     return ignored != active;
 }
 
+bool config_needs_output_apply(const Config &active, const Config &candidate) noexcept {
+    return candidate.monitors != active.monitors ||
+           render_needs_output_apply(active.render, candidate.render);
+}
+
 Config default_config() {
     Config config;
     config.keybinds = default_bindings();

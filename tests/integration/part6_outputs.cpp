@@ -117,7 +117,12 @@ class OutputTrial : public testing::Test {
         outputs = std::make_unique<OutputConfig>(drm, *desktop);
         auto live_config = LiveConfig::create(
             loop, store, paths, load_startup_config(store, paths), {},
-            [this](const Config &, const Config &candidate, const LiveConfig::Prepared &) {
+            [this](const Config &active, const Config &candidate,
+                   const LiveConfig::Prepared &) -> std::expected<void, Diagnostic> {
+                // As the session does: only some changes reach the outputs.
+                if (!config_needs_output_apply(active, candidate))
+                    return {};
+                ++output_applies;
                 return outputs->apply(candidate);
             },
             {});
@@ -200,6 +205,7 @@ class OutputTrial : public testing::Test {
     std::unique_ptr<LiveConfig> live;
     std::unique_ptr<Trace> trace;
     wl_event_loop *loop = nullptr;
+    unsigned output_applies = 0;
 };
 
 TEST_F(OutputTrial, RestoresAnEarlierOutputWhenASecondCommitFails) {
@@ -720,6 +726,65 @@ position='auto'
     EXPECT_EQ(connected("unlisted").status.settings.x, 232);
     EXPECT_EQ(connected("unlisted").status.settings.y, 0);
     EXPECT_EQ(desktop->windows().state().output_count(), 2U);
+}
+
+TEST_F(OutputTrial, ReportsTheTearingModeAndSwitchesItWithoutAnOutputApply) {
+    auto output = make_output();
+    ASSERT_TRUE(output);
+    ASSERT_NO_FATAL_FAILURE(attach(output.get(), "monitor", 0));
+    SessionControl control(*scene, *desktop, *outputs);
+    const auto query = [&](std::string_view method) {
+        auto result = control.query(method, *live, *trace, paths.user.string(), "ready", nullptr);
+        EXPECT_TRUE(result);
+        return result.value_or(IpcJson::object());
+    };
+    const auto id = connected("monitor").id;
+    // A headless output has no asynchronous page flips.
+    const IpcJson unsupported{{"supported", false},
+                              {"applied", false},
+                              {"reason", "backend has no asynchronous page flips"},
+                              {"source", nullptr}};
+    auto expected_row = unsupported;
+    expected_row["output_id"] = id;
+    EXPECT_EQ(query("query.tearing"),
+              (IpcJson{{"mode", "client"}, {"outputs", IpcJson::array({expected_row})}}));
+    const auto settings_render = query("query.settings")["render"];
+    EXPECT_EQ(settings_render["tearing"], "client");
+    // render.adaptive_sync shares the object; tearing must not replace it.
+    EXPECT_TRUE(settings_render.contains("adaptive_sync"));
+    EXPECT_EQ(settings_render.size(), 2U);
+    EXPECT_EQ(query("query.outputs")["outputs"].at(0)["tearing"], unsupported);
+
+    // A settings update of the tearing mode commits without an output apply.
+    const auto applies = output_applies;
+    const auto commits = drm.commits.size();
+    std::optional<LiveConfig::EditResult> edited;
+    live->edit({Setting::tearing, std::string("always")},
+               [&](LiveConfig::EditResult result) { edited = std::move(result); });
+    ASSERT_TRUE(wait([&] {
+        return edited && live->transaction().active().render.tearing == TearingMode::always;
+    }));
+    ASSERT_TRUE(*edited);
+    EXPECT_EQ(output_applies, applies);
+    EXPECT_EQ(drm.commits.size(), commits);
+    EXPECT_EQ(query("query.tearing")["mode"], "always");
+    EXPECT_EQ(query("query.settings")["render"]["tearing"], "always");
+    // Another render change still goes through the outputs.
+    ASSERT_NO_FATAL_FAILURE(replace("[render]\ntearing='always'\ndirect_scanout=false\n"));
+    ASSERT_TRUE(wait([this] { return !live->transaction().active().render.direct_scanout; }));
+    EXPECT_EQ(output_applies, applies + 1);
+
+    // The source of applied tearing.
+    seaside_scene_render_status render{};
+    render.tearing = SEASIDE_OUTPUT_SUPPORTED;
+    EXPECT_EQ(ipc_tearing_status(render)["source"], nullptr);
+    render.tearing_applied = true;
+    EXPECT_EQ(ipc_tearing_status(render)["source"], "client");
+    render.tearing_forced = true;
+    EXPECT_EQ(
+        ipc_tearing_status(render),
+        (IpcJson{
+            {"supported", true}, {"applied", true}, {"reason", nullptr}, {"source", "forced"}}));
 }
 
 TEST_F(OutputTrial, KeepsUsableOutputsWhenAdaptiveSyncIsUnsupportedOrRejected) {

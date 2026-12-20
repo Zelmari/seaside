@@ -171,6 +171,8 @@ TearingMode toggle_tearing_mode(TearingMode current, TearingMode last_on) noexce
 // The tearing mode alone does not: the scene applies it on the next frame.
 bool render_needs_output_apply(const Config::Render &active,
                                const Config::Render &candidate) noexcept;
+// Whether a config change must go through the output apply path at all.
+bool config_needs_output_apply(const Config &active, const Config &candidate) noexcept;
 MonitorSettings effective_monitor_settings(const MonitorSettings &defaults,
                                            const MonitorOverride &override);
 

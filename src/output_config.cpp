@@ -494,8 +494,7 @@ std::expected<bool, Diagnostic> OutputConfig::apply_change(const Config &active,
     }
     // A tearing mode change alone needs no output commit; the render policy
     // applies it to the next frame.
-    if (candidate.monitors == active.monitors &&
-        !render_needs_output_apply(active.render, candidate.render)) {
+    if (!config_needs_output_apply(active, candidate)) {
         return false;
     }
     if (auto applied = apply(candidate); !applied) {
