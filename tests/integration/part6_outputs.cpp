@@ -375,6 +375,8 @@ TEST_F(OutputTrial, RenderDiagnosticsReportLoopAndGpuScheduling) {
     EXPECT_EQ(scheduling.at("cpu_priority"), 0);
     EXPECT_EQ(scheduling.at("cpu_source"), "none");
     EXPECT_EQ(scheduling.at("rt_revoked"), false);
+    EXPECT_EQ(scheduling.at("rt_revocations"), 0);
+    EXPECT_TRUE(scheduling.at("rt_last_revoked_ns").is_null());
     EXPECT_TRUE(scheduling.at("gpu_priority").is_null());
     control.set_gpu_priority("high");
     diagnostics =
