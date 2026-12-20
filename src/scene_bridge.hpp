@@ -164,7 +164,7 @@ void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
                                       seaside_scene_frame_fn callback, void *data);
 void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
                                     seaside_scene_before_frame_fn callback, void *data);
-void seaside_scene_schedule_frame(struct wlr_output *output);
+bool seaside_scene_schedule_frame(struct wlr_output *output);
 typedef void (*seaside_scene_input_flush_fn)(void *data);
 /* Each repaint first calls flush, which writes input already queued for the
  * seat's clients. The scene forgets both when the seat is destroyed. */

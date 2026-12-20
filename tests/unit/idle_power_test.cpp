@@ -265,6 +265,64 @@ TEST_F(IdleTrial, ShortenedExtendedAndDisabledTimeoutUseTheCurrentIdleTime) {
     EXPECT_EQ(changes_.size(), 8u);
 }
 
+TEST_F(IdleTrial, InputBurstPreservesDeadlineAndRearmsAnExhaustedWake) {
+    for (unsigned i = 0; i < 8000; ++i) {
+        now_ += 125us;
+        idle_->activity();
+    }
+    ASSERT_NO_FATAL_FAILURE(advance(15min - 1ms));
+    EXPECT_TRUE(changes_.empty());
+    ASSERT_NO_FATAL_FAILURE(advance(1ms));
+    ASSERT_EQ(changes_.size(), 2u);
+
+    rejection_target_ = &right_;
+    remaining_rejections_ = 2;
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    ASSERT_NO_FATAL_FAILURE(advance(250ms));
+    EXPECT_EQ(std::ranges::count(changes_, PowerChange{&right_, true}), 2);
+    now_ += 999ms;
+    idle_->activity();
+    now_ += 1ms; // Dispatch crosses the cooldown; the input itself did not.
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_EQ(changes_.size(), 5u);
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_EQ(std::ranges::count(changes_, PowerChange{&right_, true}), 3);
+    EXPECT_EQ(std::ranges::count(changes_, PowerChange{&left_, true}), 1);
+}
+
+TEST_F(IdleTrial, InputRestartsSeatDeadlineWhenNoOutputActuallySlept) {
+    idle_->remove(&left_);
+    rejection_target_ = &right_;
+    remaining_rejections_ = 2;
+    ASSERT_NO_FATAL_FAILURE(advance(15min));
+    ASSERT_NO_FATAL_FAILURE(advance(250ms));
+    ASSERT_EQ(changes_.size(), 2u);
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    ASSERT_NO_FATAL_FAILURE(advance(15min - 1ms));
+    EXPECT_EQ(changes_.size(), 2u);
+    ASSERT_NO_FATAL_FAILURE(advance(1ms));
+    EXPECT_EQ(std::ranges::count(changes_, PowerChange{&right_, false}), 3);
+}
+
+TEST_F(IdleTrial, RemovingTheOnlyRetryDuringAnInputBurstKeepsTheOtherOutputAwake) {
+    rejection_target_ = &right_;
+    remaining_rejections_ = 1;
+    ASSERT_NO_FATAL_FAILURE(advance(15min));
+    idle_->remove(&right_);
+    for (unsigned i = 0; i < 1000; ++i) {
+        now_ += 125us;
+        idle_->activity();
+    }
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    ASSERT_EQ(changes_.size(), 3u);
+    EXPECT_EQ(changes_.back(), (PowerChange{&left_, true}));
+    ASSERT_NO_FATAL_FAILURE(advance(250ms));
+    EXPECT_EQ(changes_.size(), 3u);
+}
+
 TEST_F(IdleTrial, FullscreenOnEitherDisplayProtectsTheWholeSeat) {
     fullscreen_ = &left_;
     ASSERT_NO_FATAL_FAILURE(check());

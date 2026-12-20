@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <linux/input-event-codes.h>
 #include <utility>
@@ -121,6 +122,31 @@ wlr_output *Desktop::window_output_handle(WindowId id) const noexcept {
     const auto found = std::ranges::find_if(
         outputs_, [&](const auto &entry) { return entry.second.id == output; });
     return found == outputs_.end() ? nullptr : found->first;
+}
+
+// Ask every enabled output that shows the window, before or after its next
+// projection, for a frame. A move can cross onto an output faster than the
+// one it belongs to, and that output may be the only one still producing frames.
+bool Desktop::schedule_window_frames(WindowId id) {
+    const auto overlaps = [](WindowRect a, WindowRect b) {
+        return std::int64_t{a.x} < std::int64_t{b.x} + b.width &&
+               std::int64_t{b.x} < std::int64_t{a.x} + a.width &&
+               std::int64_t{a.y} < std::int64_t{b.y} + b.height &&
+               std::int64_t{b.y} < std::int64_t{a.y} + a.height;
+    };
+    const auto geometry = windows_.view(id).geometry;
+    const auto shown = presented_.find(id);
+    bool scheduled = false;
+    for (const auto &[handle, record] : outputs_) {
+        const auto bounds = windows_.output_bounds(record.id);
+        if (bounds &&
+            (overlaps(*bounds, geometry) ||
+             (shown != presented_.end() && overlaps(*bounds, shown->second.geometry))) &&
+            scene_.schedule_frame(handle)) {
+            scheduled = true;
+        }
+    }
+    return scheduled;
 }
 
 bool Desktop::add_output(wlr_output *output, std::string_view id, WindowRect bounds) noexcept try {
@@ -767,7 +793,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             if (limits_changed) {
                 project_window(event.id);
             } else if (input_ && (current.fullscreen || was_fitting)) {
-                input_->refresh_pointer();
+                input_->refresh_pointer_after_commit(scene_.window_surface(event.id));
             }
             return 0;
         }
@@ -1231,7 +1257,7 @@ void Desktop::motion(double x, double y) noexcept try {
             return;
         }
     }
-    apply_drag_motion(x, y);
+    apply_drag_motion(x, y, frame_paced_resize_);
 } catch (...) {
     failed_ = true;
 }
@@ -1239,17 +1265,24 @@ void Desktop::motion(double x, double y) noexcept try {
 void Desktop::before_output_frame(void *self, wlr_output *output) noexcept {
     auto &desktop = *static_cast<Desktop *>(self);
     try {
-        if (desktop.drag_ && desktop.drag_->pending &&
+        if (!desktop.drag_) {
+            return;
+        }
+        if (desktop.drag_->pending &&
             desktop.window_output_handle(desktop.drag_->window) == output) {
             const auto latest = *std::exchange(desktop.drag_->pending, std::nullopt);
             desktop.apply_drag_motion(latest.x, latest.y);
+        } else if (std::exchange(desktop.drag_->move_pending, false)) {
+            // The first output to frame projects the move for every output.
+            desktop.project_window(desktop.drag_->window, false,
+                                   !desktop.windows_.focus_cycle_active());
         }
     } catch (...) {
         desktop.failed_ = true;
     }
 }
 
-void Desktop::apply_drag_motion(double x, double y) {
+void Desktop::apply_drag_motion(double x, double y, bool paced_move) {
     const auto [dx, dy] = drag_->delta(x, y);
     const WindowId id = drag_->window;
     if (drag_->resize) {
@@ -1294,7 +1327,15 @@ void Desktop::apply_drag_motion(double x, double y) {
     if (windows_.move_window_by(id, dx, dy)) {
         // Detachment reflows the layout and starting an edge preview changes its layer.
         // Between that placement and drop/cancel, only this subtree follows the pointer.
-        project_window(id, false, continuing);
+        // The model takes every report, so clamping and the drop point are unchanged;
+        // the scene and the published state follow once per output frame.
+        // With no enabled output to frame it, project at once.
+        if (paced_move && continuing && schedule_window_frames(id)) {
+            drag_->move_pending = true;
+        } else {
+            drag_->move_pending = false;
+            project_window(id, false, continuing);
+        }
     }
 }
 

@@ -120,6 +120,7 @@ struct constraint_region_state {
     struct wlr_surface_synced synced;
     struct wl_listener commit, destroy;
     ConstraintRegion pending, current;
+    std::optional<uint32_t> refreshed_commit;
     std::optional<seaside_cursor_point> last_lock;
 };
 static_assert(std::is_standard_layout_v<constraint_region_state>);
@@ -404,7 +405,8 @@ restore_pending_lock(TtyInputState *input, struct wlr_surface *focus, const TtyP
 }
 
 static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
-                                   bool retry_restore = false) {
+                                   bool retry_restore = false,
+                                   const TtyPointerTarget *known_hover = nullptr) {
     struct wlr_seat *seat = input->seat;
     if (!input->constraints || !seat || wl_list_empty(&input->constraints->constraints)) {
         return window;
@@ -418,7 +420,11 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
     }
 
     TtyPointerTarget hover{};
-    input->observer->pointer_target(hover);
+    if (known_hover) {
+        hover = *known_hover;
+    } else {
+        input->observer->pointer_target(hover);
+    }
     struct wlr_pointer_constraint_v1 *candidate = nullptr;
     // The scene hit is current even while the seat suppresses locked motion.
     // Hover scrolling alone cannot activate a background surface's request.
@@ -466,6 +472,11 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
 
 static void handle_constraint_commit(struct wl_listener *listener, void *) noexcept {
     struct constraint_region_state *state = wl_container_of(listener, state, commit);
+    const bool refreshed = state->refreshed_commit == state->constraint->surface->current.seq;
+    state->refreshed_commit.reset();
+    if (refreshed) {
+        return;
+    }
     // A surface's synced states are already committed here. Deactivating a
     // one-shot constraint during the synced-state iteration would unlink it.
     refresh_pointer_focus(state->input);
@@ -861,8 +872,11 @@ static void handle_device_destroy(struct wl_listener *listener, void *data) noex
     remove_device(device);
 }
 
+// Reports through unframed_motion whether a wl_pointer.motion went out
+// without the frame that enter and leave carry themselves.
 static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
-                                      bool retry_restore = false) {
+                                      bool retry_restore = false, bool *unframed_motion = nullptr,
+                                      const TtyPointerTarget *landing = nullptr) {
     struct wlr_seat *seat = input->seat;
     if (!input->attached || !seat || input->snapshot.pointers == 0 ||
         !input->options.pointer_targets || input->consumed_button_count > 0) {
@@ -874,7 +888,14 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
         seat->pointer_state.button_count > 0 && !wlr_seat_pointer_has_grab(seat);
     TtyPointerTarget target = {};
     if (input->constraint) {
-        if (!input->observer->pointer_target(target) ||
+        // Confined motion already hit-tested where it was clamped to land.
+        double x, y;
+        const bool landed = landing && input->observer->pointer_position(x, y) &&
+                            x == landing->lx && y == landing->ly;
+        if (landed) {
+            target = *landing;
+        }
+        if ((!landed && !input->observer->pointer_target(target)) ||
             target.surface != input->constraint->surface ||
             !constraint_contains(input->constraint, target.sx, target.sy)) {
             leave_constraint(input, true);
@@ -887,26 +908,58 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
             target = TtyPointerTarget{};
         }
     }
+    // Both paths above hit-test the current position, with or without an
+    // active constraint. A lookup pinned to an implicit grab's surface isn't a
+    // hit-test. Focus changes and grab callbacks can also change the scene
+    // during notification.
+    const bool reuse_hover = !implicit_grab && !wlr_seat_pointer_has_grab(seat) &&
+                             target.surface == seat->pointer_state.focused_surface;
     if (target.surface) {
         wlr_seat_pointer_notify_enter(seat, target.surface, target.sx, target.sy);
         if (!pointer_locked(input)) {
+            const struct wlr_seat_pointer_state &state = seat->pointer_state;
+            const double old_sx = state.sx, old_sy = state.sy;
             wlr_seat_pointer_notify_motion(seat, time_msec, target.sx, target.sy);
+            // wlroots sends motion only when the fixed-point position changes.
+            if (unframed_motion && state.focused_client &&
+                (!isfinite(old_sx) || !isfinite(old_sy) ||
+                 wl_fixed_from_double(old_sx) != wl_fixed_from_double(state.sx) ||
+                 wl_fixed_from_double(old_sy) != wl_fixed_from_double(state.sy))) {
+                *unframed_motion = true;
+            }
         }
     } else {
         wlr_seat_pointer_notify_clear_focus(seat);
     }
-    return refresh_constraint(input, target.window_id, retry_restore);
+    return refresh_constraint(input, target.window_id, retry_restore,
+                              reuse_hover ? &target : nullptr);
 }
 
 static void refresh_pointer_focus(TtyInputState *input) noexcept {
     if (input->attached && input->seat) {
-        update_pointer_target(input, monotonic_msec(), true);
-        wlr_seat_pointer_notify_frame(input->seat);
+        // A refresh after a commit or projection usually changes nothing.
+        // Enter and leave carry their own frames, so only a motion needs one.
+        bool unframed_motion = false;
+        update_pointer_target(input, monotonic_msec(), true, &unframed_motion);
+        if (unframed_motion) {
+            wlr_seat_pointer_notify_frame(input->seat);
+        }
     }
 }
 
 void TtyInput::refresh_pointer() noexcept {
     refresh_pointer_focus(state_.get());
+}
+
+void TtyInput::refresh_pointer_after_commit(wlr_surface *surface) noexcept {
+    auto *input = state_.get();
+    refresh_pointer_focus(input);
+    // Fullscreen projection and a constraint on the same surface both listen
+    // to this commit. The projection is now current, including synced regions.
+    if (input->constraint && input->constraint->surface == surface) {
+        auto *state = static_cast<constraint_region_state *>(input->constraint->data);
+        state->refreshed_commit = surface->current.seq;
+    }
 }
 
 void TtyInput::set_focus_cycle(bool active, bool committed) noexcept {
@@ -1009,8 +1062,9 @@ static void handle_drag_request(struct wl_listener *listener, void *data) noexce
     }
 }
 
+// On success, a clipped target also returns the hit at its landing position.
 static bool confine_delta(TtyInputState *input, const TtyPointerTarget &origin, double &dx,
-                          double &dy) {
+                          double &dy, TtyPointerTarget &landing) {
     seaside_pointer_content content;
     if (!input->observer->pointer_content(origin.surface, content)) {
         return false;
@@ -1041,6 +1095,9 @@ static bool confine_delta(TtyInputState *input, const TtyPointerTarget &origin, 
             !constraint_contains(input->constraint, hit.sx, hit.sy)) {
             return false;
         }
+        hit.lx = target.x;
+        hit.ly = target.y;
+        landing = hit;
     }
     dx = target.x - start.x;
     dy = target.y - start.y;
@@ -1054,6 +1111,7 @@ static void move_pointer(TtyInputState *input, uint32_t time_msec, bool absolute
     }
     enum seaside_pointer_motion kind =
         absolute ? SEASIDE_POINTER_ABSOLUTE : SEASIDE_POINTER_RELATIVE;
+    TtyPointerTarget landing{};
     if (input->constraint) {
         TtyPointerTarget origin{};
         if (!input->observer->pointer_target(origin) ||
@@ -1065,7 +1123,7 @@ static void move_pointer(TtyInputState *input, uint32_t time_msec, bool absolute
             if (absolute && !input->observer->pointer_absolute_delta(x, y, dx, dy)) {
                 return;
             }
-            if (!confine_delta(input, origin, dx, dy)) {
+            if (!confine_delta(input, origin, dx, dy, landing)) {
                 return;
             }
             kind = SEASIDE_POINTER_CONFINED;
@@ -1074,7 +1132,7 @@ static void move_pointer(TtyInputState *input, uint32_t time_msec, bool absolute
         }
     }
     input->observer->motion(kind, x, y);
-    update_pointer_target(input, time_msec);
+    update_pointer_target(input, time_msec, false, nullptr, landing.surface ? &landing : nullptr);
 }
 
 static void handle_relative_motion(struct wl_listener *listener, void *data) noexcept {

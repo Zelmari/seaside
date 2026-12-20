@@ -1641,6 +1641,116 @@ bool check_idle_resize(const Fixture &fixture, Connection &connection, Client &c
     return true;
 }
 
+// A paced move follows every report in the model and projects once per frame.
+bool run_paced_move(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto output = fixture.output();
+    REQUIRE(output);
+    REQUIRE(desktop.add_output(part3_output_handle(output.get()), "headless", output_bounds));
+    desktop.enable_frame_paced_resize();
+    unsigned projections = 0;
+    desktop.on_projection([&] { ++projections; });
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client));
+    REQUIRE(connection.attach(client, ordinary_width, ordinary_height));
+    REQUIRE(connection.wait(client, [&] { return client.configured.activated; }));
+    const auto id = desktop.windows().focused_window();
+    REQUIRE(id);
+    const auto initial = desktop.windows().view(*id).geometry;
+    const auto shown_at = [&](WindowRect geometry) {
+        seaside_scene_target target{};
+        return fixture.scene.window_at(geometry.x + 1, geometry.y + 1, target) &&
+               target.id == *id && target.sx == 1 && target.sy == 1;
+    };
+    REQUIRE(shown_at(initial));
+    const double x = initial.x + 10, y = initial.y + 10;
+    REQUIRE(begin_drag(fixture, *id, BTN_LEFT, x, y));
+    REQUIRE(pump_frames(connection, client));
+
+    // Starting the move projects at once.
+    auto before = projections;
+    desktop.motion(x + 1, y);
+    REQUIRE(projections == before + 1);
+    REQUIRE(shown_at(desktop.windows().view(*id).geometry));
+    before = projections;
+    for (int step = 2; step <= 6; ++step) {
+        desktop.motion(x + step, y + 0.4 * step);
+    }
+    const auto moved = desktop.windows().view(*id).geometry;
+    REQUIRE(moved.x == initial.x + 6 && moved.y == initial.y + 2);
+    REQUIRE(projections == before && !shown_at(moved));
+    // An idle output projects on the frame the move schedules.
+    REQUIRE(connection.wait(client, [&] { return projections == before + 1; }));
+    REQUIRE(shown_at(moved));
+    REQUIRE(pump_frames(connection, client) && projections == before + 1);
+
+    // A release before the next frame places the window at its exact final position.
+    // Whole-pixel steps keep their fractions, so this lands one pixel above y - 3.2.
+    desktop.motion(x + 30, y - 5.5);
+    desktop.motion(x + 20, y - 3.2);
+    REQUIRE(!shown_at(desktop.windows().view(*id).geometry));
+    desktop.button(0, BTN_LEFT, false, super, x + 20, y - 3.2);
+    const auto dropped = desktop.windows().view(*id).geometry;
+    REQUIRE(dropped.x == initial.x + 20 && dropped.y == initial.y - 4);
+    REQUIRE(shown_at(dropped));
+    before = projections;
+    REQUIRE(pump_frames(connection, client) && projections == before);
+    return true;
+}
+
+// A move paces to whichever output shows the window, not only its home output.
+bool run_paced_move_across_outputs(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto home = fixture.output();
+    auto neighbor = fixture.output();
+    REQUIRE(home && neighbor);
+    REQUIRE(desktop.add_output(part3_output_handle(home.get()), "home", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(neighbor.get()), "neighbor", {160, 0, 160, 90}));
+    desktop.enable_frame_paced_resize();
+    unsigned projections = 0;
+    desktop.on_projection([&] { ++projections; });
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client));
+    REQUIRE(connection.attach(client, ordinary_width, ordinary_height));
+    REQUIRE(connection.wait(client, [&] { return client.configured.activated; }));
+    const auto id = desktop.windows().focused_window();
+    REQUIRE(id);
+    const auto shown_at = [&](WindowRect geometry) {
+        seaside_scene_target target{};
+        return fixture.scene.window_at(geometry.x + 1, geometry.y + 1, target) &&
+               target.id == *id && target.sx == 1 && target.sy == 1;
+    };
+    const auto initial = desktop.windows().view(*id).geometry;
+    REQUIRE(initial.x + initial.width <= 160 && shown_at(initial));
+    const double x = initial.x + 10, y = initial.y + 10;
+    REQUIRE(begin_drag(fixture, *id, BTN_LEFT, x, y));
+    desktop.motion(x + 1, y);
+    // Straddle both outputs, then leave only the one being crossed onto producing frames.
+    const double straddle = 170 - initial.x - initial.width;
+    desktop.motion(x + straddle, y);
+    REQUIRE(pump_frames(connection, client));
+    REQUIRE(part3_output_set_enabled(home.get(), false));
+    auto before = projections;
+    for (int step = 2; step <= 120; step += 2) {
+        desktop.motion(x + straddle + step, y);
+    }
+    auto moved = desktop.windows().view(*id).geometry;
+    REQUIRE(moved.x >= 160 && projections == before && !shown_at(moved));
+    REQUIRE(connection.wait(client, [&] { return projections == before + 1; }));
+    REQUIRE(shown_at(moved));
+
+    // With no output left to frame it, the move projects at once.
+    REQUIRE(part3_output_set_enabled(neighbor.get(), false));
+    before = projections;
+    desktop.motion(x + straddle + 125, y);
+    moved = desktop.windows().view(*id).geometry;
+    REQUIRE(projections == before + 1 && shown_at(moved));
+    desktop.button(0, BTN_LEFT, false, super, x + straddle + 125, y);
+    return true;
+}
+
 bool run_opening_transaction(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     OpeningDeadline deadline;
@@ -2154,6 +2264,12 @@ struct LayerSeat : seaside::TtyInputObserver {
 
     bool pointer_content(wlr_surface *surface, seaside_pointer_content &content) noexcept override {
         return fixture.scene.pointer_content(surface, content);
+    }
+
+    bool pointer_position(double &px, double &py) noexcept override {
+        px = x;
+        py = y;
+        return true;
     }
 
     bool place_pointer(double px, double py) noexcept override {
@@ -6036,10 +6152,14 @@ extern "C" int __wrap_wl_event_source_timer_update(wl_event_source *source, int 
     return __real_wl_event_source_timer_update(source, delay);
 }
 
+// Benchmarks reuse these fixtures from their own entry point.
+#ifndef SEASIDE_PART4_NO_MAIN
 int main(int argc, char **argv) {
     auto config = seaside::default_config();
     if (argc == 1) {
         config.window.tiling = false;
+        auto edge_drag = config;
+        edge_drag.window.allow_edge_drag = true;
         return run_fixture(config, run_part4) && run_fixture(config, run_sparse_view_ids) &&
                        run_fixture(config, run_workspace_topology) &&
                        run_fixture(config, run_cross_output_cycle) &&
@@ -6049,6 +6169,8 @@ int main(int argc, char **argv) {
                        run_fixture(config, run_floating_resize_limits) &&
                        run_fixture(config, run_floating_delayed_commits) &&
                        run_fixture(config, run_floating_resize_edges) &&
+                       run_fixture(config, run_paced_move) &&
+                       run_fixture(edge_drag, run_paced_move_across_outputs) &&
                        run_fixture(config, run_client_gestures) &&
                        run_fixture(config, run_popup_shutdown<false>) &&
                        run_fixture(config, run_popup_shutdown<true>)
@@ -6271,3 +6393,4 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "Unknown desktop fixture scenario: %s\n", argv[1]);
     return EXIT_FAILURE;
 }
+#endif
