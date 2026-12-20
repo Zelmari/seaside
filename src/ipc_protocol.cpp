@@ -85,6 +85,7 @@ constexpr std::array methods{
     Method{"query.config"},
     Method{"query.diagnostics"},
     Method{"query.night_light"},
+    Method{"query.tearing"},
     Method{"query.settings"},
     Method{"action.focus", direction},
     Method{"action.cycle_focus_mru"},
@@ -357,6 +358,11 @@ std::expected<SettingEdit, IpcError> decode_setting_edit(const IpcJson &params) 
             edit.value = value.get<std::string>();
         else if (!value.is_null())
             return invalid("Expected saver, balanced, performance, or null for system policy");
+        break;
+    case Setting::tearing:
+        if (!value.is_string() || !parse_tearing_mode(value.get_ref<const std::string &>()))
+            return invalid("Expected off, client, or always");
+        edit.value = value.get<std::string>();
         break;
     }
     return edit;

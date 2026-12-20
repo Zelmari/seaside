@@ -328,6 +328,17 @@ IpcJson SessionControl::night_light(const ConfigTransaction &config) const {
             {"outputs", std::move(outputs)}};
 }
 
+IpcJson SessionControl::tearing(const ConfigTransaction &config) const {
+    auto outputs = Json::array();
+    for (const auto &[id, output] : outputs_.outputs()) {
+        auto status = tearing_status(scene_.render_status(output.handle));
+        status["output_id"] = output.id;
+        outputs.push_back(std::move(status));
+    }
+    return {{"mode", tearing_mode_name(config.active().render.tearing)},
+            {"outputs", std::move(outputs)}};
+}
+
 IpcJson SessionControl::diagnostics(Trace &trace) const {
     auto outputs = Json::array();
     for (const auto &[id, output] : outputs_.outputs()) {
@@ -400,12 +411,16 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
     if (method == "query.night_light") {
         return night_light(config.transaction());
     }
+    if (method == "query.tearing") {
+        return tearing(config.transaction());
+    }
     if (method == "query.settings") {
         const auto &active = config.transaction().active();
         return Json{
             {"revision", config.revision()},
             {"keybinds", bindings(active.keybinds)["bindings"]},
             {"night_light", night_light(config.transaction())},
+            {"render", {{"tearing", tearing_mode_name(active.render.tearing)}}},
             {"idle", {{"display_off_after_minutes", active.idle.display_off_after_minutes}}},
             {"window", {{"allow_edge_drag", active.window.allow_edge_drag}}}};
     }

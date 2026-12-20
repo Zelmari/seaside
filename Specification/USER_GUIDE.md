@@ -339,8 +339,11 @@ nothing drawn above it. Set `tearing` in `[render]` to choose when:
 
 The older `allow_tearing = true` means `"client"` and `false` means `"off"`.
 If both keys are set, `tearing` wins and the session log notes the conflict.
-In `seasidectl outputs`, the `tearing` entry's `source` shows whether applied
-tearing was asked for (`client`) or `forced`.
+Run `seasidectl tearing off`, `client` or `always` to switch modes while a
+game runs. The change is saved to the configuration and applies from the next
+frame. In `seasidectl tearing status` and `seasidectl outputs`, the `tearing`
+entry's `source` shows whether applied tearing was asked for (`client`) or
+`forced`.
 
 ## Control the session
 
@@ -365,6 +368,8 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl window toggle-always-on-top [ID]` | Toggle always-on-top for the focused window or the specified window ID |
 | `seasidectl night-light status` | Show the requested night light and the display's applied state |
 | `seasidectl night-light on` | Enable night light and save the preference |
+| `seasidectl tearing status` | Show the tearing mode and each display's tearing state |
+| `seasidectl tearing always` | Set the tearing mode to `off`, `client` or `always` and save it |
 | `seasidectl settings` | Read editable values and the settings revision |
 | `seasidectl settings set power.profile balanced` | Save and apply a power profile. Use `system` to follow system policy. |
 | `seasidectl settings set idle.display_off_after_minutes 15` | Set the shared display idle timeout |

@@ -13,7 +13,8 @@ enum class Setting {
     night_light_temperature,
     power_profile,
     idle_minutes,
-    allow_edge_drag
+    allow_edge_drag,
+    tearing
 };
 
 struct SettingEdit {

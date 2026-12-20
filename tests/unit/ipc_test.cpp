@@ -497,6 +497,25 @@ TEST_F(IpcFixture, DeferredReplyKeepsIdUntilFlushAndUsesCompletionWatermark) {
     EXPECT_EQ(receive(fd)["error"]["message"], "export did not finish");
 }
 
+TEST(IpcSettings, TearingModeAcceptsOnlyTheThreeModes) {
+    for (const auto *mode : {"off", "client", "always"}) {
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.tearing"}, {"value", mode}});
+        ASSERT_TRUE(edit) << mode;
+        EXPECT_EQ(edit->setting, Setting::tearing);
+        EXPECT_EQ(std::get<std::string>(edit->value), mode);
+    }
+    for (const IpcJson &value :
+         {IpcJson("on"), IpcJson(true), IpcJson(nullptr), IpcJson("toggle")}) {
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.tearing"}, {"value", value}});
+        ASSERT_FALSE(edit) << value;
+        EXPECT_EQ(edit.error().code, "invalid_args");
+    }
+    EXPECT_FALSE(ipc::validate_request(
+        ipc::parse_record(R"({"v":1,"id":1,"method":"query.tearing","params":{}})")));
+}
+
 TEST_F(IpcFixture, SettingsUpdatesValidateTypesAndWaitForTheCommitEvent) {
     IpcServer::Completion completion;
     auto deferred = make_server("wayland-12",

@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "config_edit.hpp"
 
 #include <array>
 #include <fstream>
@@ -109,6 +110,46 @@ TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {
     }
     for (const auto mode : {TearingMode::off, TearingMode::client, TearingMode::always})
         EXPECT_EQ(seaside::parse_tearing_mode(seaside::tearing_mode_name(mode)), mode);
+}
+
+TEST_F(ConfigTest, TearingSettingReplacesTheOldKeyInPlace) {
+    using seaside::TearingMode;
+    const struct {
+        const char *before;
+        const char *mode;
+        const char *after;
+    } cases[] = {
+        {"", "always", "[render]\ntearing = 'always'\n"},
+        {"[render]\ntearing = \"off\" # mine\n", "always", "[render]\ntearing = 'always' # mine\n"},
+        {"[render]\nallow_tearing = true # mine\nblur.enabled = false\n", "always",
+         "[render]\ntearing = 'always' # mine\nblur.enabled = false\n"},
+        {"[render]\nallow_tearing = true\ntearing = \"client\"\n", "off",
+         "[render]\ntearing = 'off'\n"},
+        {"render.allow_tearing = false\n", "client", "render.tearing = 'client'\n"},
+        {"[render]\ndirect_scanout = true\n", "always",
+         "[render]\ntearing = 'always'\ndirect_scanout = true\n"},
+    };
+    for (const auto &[before, mode, after] : cases) {
+        SCOPED_TRACE(before);
+        const auto active = seaside::parse_config(before);
+        ASSERT_TRUE(active);
+        const auto result = seaside::rewrite_setting(
+            before, *active, {seaside::Setting::tearing, std::string(mode)});
+        ASSERT_TRUE(result) << result.error().message;
+        EXPECT_EQ(*result, after);
+        const auto parsed = seaside::parse_config(*result);
+        ASSERT_TRUE(parsed);
+        EXPECT_EQ(seaside::tearing_mode_name(parsed->render.tearing), mode);
+    }
+    const auto inline_table =
+        seaside::rewrite_setting("render = { allow_tearing = false }\n", seaside::default_config(),
+                                 {seaside::Setting::tearing, std::string("always")});
+    ASSERT_TRUE(inline_table) << inline_table.error().message;
+    EXPECT_EQ(seaside::parse_config(*inline_table)->render.tearing, TearingMode::always);
+    EXPECT_EQ(inline_table->find("allow_tearing"), std::string::npos) << *inline_table;
+    EXPECT_FALSE(seaside::rewrite_setting("", seaside::default_config(),
+                                          {seaside::Setting::tearing, std::string("on")}));
+    EXPECT_EQ(seaside::parse_setting("render.tearing"), seaside::Setting::tearing);
 }
 
 TEST_F(ConfigTest, OnlyTheTearingModeSkipsTheOutputApply) {
