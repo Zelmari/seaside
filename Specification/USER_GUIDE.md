@@ -380,6 +380,36 @@ when the capture geometry changes or the window remaps. If the window closes
 or the geometry changes during capture, the command reports failure and
 leaves the destination file alone.
 
+### Real-time scheduling
+
+Once its displays are up, Seaside asks for real-time CPU priority (round-robin,
+priority 1, below PipeWire) for the thread that handles input and frames, so a
+busy CPU does not delay the cursor. It asks the kernel directly first, which
+works when your account's real-time priority limit (`RLIMIT_RTPRIO`) allows
+it, and otherwise asks rtkit. Threads and programs Seaside starts afterwards
+run at normal priority. If neither request succeeds, Seaside carries on at
+normal priority and puts its limits back as they were.
+
+The startup log has one `loop scheduling` line with the outcome.
+`seasidectl debug render` reports it under `scheduling`: `cpu_policy`,
+`cpu_priority`, `cpu_source` (`direct`, `rtkit`, `pending` while rtkit has
+not answered, `rtkit (late)` if rtkit answered after Seaside stopped waiting,
+or `none`), and `gpu_priority`. The thread may use the CPU for at most 150 ms
+without pausing. If it does, Seaside returns it to normal priority for the rest
+of the session and reports `rt_revoked`, `rt_revocations` and
+`rt_last_revoked_ns` (a `CLOCK_MONOTONIC` time).
+
+When the priority comes from rtkit, rtkit requires a hard real-time CPU-time
+limit (`RLIMIT_RTTIME`) no higher than its own maximum, 200 ms by default.
+Seaside cannot raise that limit again, and every program started from the
+session inherits it. A program that runs its own real-time threads, such as
+JACK or a digital audio workstation, is then stopped by the kernel if one of
+those threads runs for longer than that without pausing. Such programs pause
+far more often in normal use. The direct request changes only the soft limit
+and leaves this hard limit alone. With either source, programs inherit the
+150 ms soft limit; one of their real-time threads that exceeds it receives
+`SIGXCPU`, and a program can raise the soft limit again with `setrlimit`.
+
 ### Background input
 
 Open one persistent connection to the local JSONL socket at
