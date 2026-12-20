@@ -367,6 +367,16 @@ int main() {
           "input did not reach the focused client before the frame's commit");
     check(calls.display_flushes == 0, "dispatch flushed every client");
 
+    // Input with no frame is written once per dispatch, before it returns.
+    calls.client_flushes = 0;
+    sources.motions_per_event = 5;
+    signal_fd(sources.input_fd);
+    dispatch(loop);
+    check(calls.client_flushes == 1, "an input burst was not flushed exactly once");
+    check(readable(ends[1]), "input was not written before the dispatch returned");
+    read_client(client);
+    sources.motions_per_event = 1;
+
     // A rejected commit retries through wlr_output_schedule_frame.
     auto before = scene->snapshot();
     calls.reject_next = output;
