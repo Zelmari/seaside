@@ -2884,10 +2884,12 @@ void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
     scene->before_frame_data = data;
 }
 
-void seaside_scene_schedule_frame(struct wlr_output *output) {
-    if (output) {
-        wlr_output_schedule_frame(output);
+bool seaside_scene_schedule_frame(struct wlr_output *output) {
+    if (!output || !output->enabled) {
+        return false;
     }
+    wlr_output_schedule_frame(output);
+    return true;
 }
 
 struct wl_event_loop *seaside_scene_event_loop(const struct seaside_scene_bridge *scene) {

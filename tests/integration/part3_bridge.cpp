@@ -247,6 +247,15 @@ bool part3_output_set_scale(struct part3_output *output, float scale) {
     return committed;
 }
 
+bool part3_output_set_enabled(struct part3_output *output, bool enabled) {
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, enabled);
+    const bool committed = wlr_output_commit_state(output->output, &state);
+    wlr_output_state_finish(&state);
+    return committed;
+}
+
 bool part3_output_set_transform(struct part3_output *output, int transform) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);

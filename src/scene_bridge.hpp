@@ -157,7 +157,7 @@ void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
                                       seaside_scene_frame_fn callback, void *data);
 void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
                                     seaside_scene_before_frame_fn callback, void *data);
-void seaside_scene_schedule_frame(struct wlr_output *output);
+bool seaside_scene_schedule_frame(struct wlr_output *output);
 struct wl_event_loop *seaside_scene_event_loop(const struct seaside_scene_bridge *scene);
 struct seaside_scene_render_status
 seaside_scene_get_render_status(const struct seaside_scene_bridge *scene,

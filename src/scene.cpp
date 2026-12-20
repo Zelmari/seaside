@@ -291,8 +291,8 @@ void Scene::set_before_frame(seaside_scene_before_frame_fn callback, void *data)
     seaside_scene_set_before_frame(bridge_.get(), callback, data);
 }
 
-void Scene::schedule_frame(wlr_output *output) noexcept {
-    seaside_scene_schedule_frame(output);
+bool Scene::schedule_frame(wlr_output *output) noexcept {
+    return seaside_scene_schedule_frame(output);
 }
 
 wl_event_loop *Scene::event_loop() const noexcept {

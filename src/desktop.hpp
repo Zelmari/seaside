@@ -119,6 +119,7 @@ class Desktop final {
     bool finish_opening(WorkspaceId workspace);
     void apply_drag_motion(double x, double y, bool paced_move = false);
     wlr_output *window_output_handle(WindowId id) const noexcept;
+    bool schedule_window_frames(WindowId id);
     bool update_size_limits(WindowId id);
     bool discard_drag();
     bool begin_client_drag(const seaside_scene_window_event &event);

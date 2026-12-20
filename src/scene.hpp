@@ -41,7 +41,8 @@ class Scene final {
     void set_blur(bool enabled, double strength, int passes) noexcept;
     void set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept;
     void set_before_frame(seaside_scene_before_frame_fn callback, void *data) noexcept;
-    void schedule_frame(wlr_output *output) noexcept;
+    // False when the output is disabled and cannot deliver the frame.
+    bool schedule_frame(wlr_output *output) noexcept;
     wl_event_loop *event_loop() const noexcept;
     seaside_scene_render_status render_status(wlr_output *output) const noexcept;
     static std::expected<SceneImage, SceneError> prepare_wallpaper(Wallpaper wallpaper) noexcept;
