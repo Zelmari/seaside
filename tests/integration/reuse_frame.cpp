@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vector>
 #include <wayland-server-core.h>
 
@@ -138,6 +139,11 @@ extern "C" bool __wrap_wlr_output_commit_state(struct wlr_output *output,
     }
     if (reject_next) {
         reject_next = false;
+        // The retry runs in the same loop iteration. Let a frame interval
+        // pass first: the scanout-format feedback debounce is time-based,
+        // and a rejected scanout attempt that took no time to undo would
+        // keep the next frames building while it settles.
+        usleep(20000);
         return false;
     }
     // The headless backend has no timelines. Record the release point that a
