@@ -2169,18 +2169,34 @@ static void output_present(struct wl_listener *listener, void *data) noexcept {
     view->pending_mode = nullptr;
 }
 
+static bool env_enabled(const char *name) {
+    const char *value = getenv(name);
+    return value && strcmp(value, "1") == 0;
+}
+
+static bool drm_uses_atomic(int fd) {
+    // Repeat the interface choice wlroots made for this device. It enabled
+    // the atomic client cap on this same fd unless told not to or refused,
+    // so asking again changes nothing and gets the same answer.
+    if (env_enabled("WLR_DRM_FORCE_LIBLIFTOFF")) {
+        return true;
+    }
+    return !env_enabled("WLR_DRM_NO_ATOMIC") && drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
+}
+
 static enum seaside_output_support tearing_support(struct wlr_output *output) {
     if (!wlr_output_is_drm(output)) {
         return SEASIDE_OUTPUT_UNSUPPORTED;
     }
-    int fd = wlr_backend_get_drm_fd(output->backend);
-    uint64_t atomic = 0, legacy = 0;
-    bool known_atomic = drmGetCap(fd, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, &atomic) == 0;
-    bool known_legacy = drmGetCap(fd, DRM_CAP_ASYNC_PAGE_FLIP, &legacy) == 0;
-    if (atomic || legacy) {
-        return SEASIDE_OUTPUT_SUPPORTED;
-    }
-    return known_atomic && known_legacy ? SEASIDE_OUTPUT_UNSUPPORTED : SEASIDE_OUTPUT_UNKNOWN;
+    // wlroots refuses every tearing commit unless the cap for the interface
+    // it uses is set: the atomic one on atomic KMS, the legacy one otherwise.
+    const int fd = wlr_backend_get_drm_fd(output->backend);
+    uint64_t cap = 0;
+    const bool known =
+        drmGetCap(fd,
+                  drm_uses_atomic(fd) ? DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP : DRM_CAP_ASYNC_PAGE_FLIP,
+                  &cap) == 0;
+    return known && cap == 1 ? SEASIDE_OUTPUT_SUPPORTED : SEASIDE_OUTPUT_UNSUPPORTED;
 }
 
 static void find_async_hint(struct wlr_surface *surface, int, int, void *data) noexcept {

@@ -152,6 +152,21 @@ bool check_drag_icon() {
     return true;
 }
 
+bool check_capability(bool atomic, bool atomic_cap, bool legacy_cap, bool expected) {
+    TearingFixture::set_drm_caps(atomic, atomic_cap, legacy_cap);
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    const auto status = seaside_scene_get_render_status(fixture->scene(), fixture->output());
+    CHECK((status.tearing == SEASIDE_OUTPUT_SUPPORTED) == expected);
+    CHECK(expected ||
+          (status.tearing == SEASIDE_OUTPUT_UNSUPPORTED && status.tearing_reason &&
+           strcmp(status.tearing_reason, "backend has no asynchronous page flips") == 0));
+    TearingFixture::Frame frame{};
+    CHECK(present(*fixture, &frame) && frame.async == expected);
+    CHECK(part8_async.rejected == 0);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -162,10 +177,14 @@ int main() {
     ok &= check_synchronized_state();
     ok &= check_subsurface_hint();
     ok &= check_drag_icon();
+    // wlroots checks only the cap of the interface it uses.
+    ok &= check_capability(true, false, true, false);
+    ok &= check_capability(false, true, false, false);
+    ok &= check_capability(true, true, false, true);
+    ok &= check_capability(false, false, true, true);
     if (ok) {
-        puts("tearing fallback PASS same-frame=yes backoff=250ms..8s cursor=sync "
-             "state=sync "
-             "subsurface-hint=yes drag-icon=per-output");
+        puts("tearing fallback PASS same-frame=yes backoff=250ms..8s cursor=sync state=sync "
+             "subsurface-hint=yes drag-icon=per-output capability=interface");
     }
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
