@@ -761,6 +761,18 @@ input_flush_bench = executable(
   link_with: [core, tty_foundation], install: false,
 )
 benchmark('input-flush', input_flush_bench, timeout: 30)
+input_before_frame = executable(
+  'seaside-input-before-frame', 'tests/integration/input_before_frame.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, xkbcommon],
+  link_args: ['-Wl,--wrap=wl_client_flush', '-Wl,--wrap=wl_display_flush_clients',
+              '-Wl,--wrap=wl_event_loop_add_idle', '-Wl,--wrap=wl_event_source_remove',
+              '-Wl,--wrap=wlr_output_commit_state'],
+  link_with: [core, tty_foundation], install: false,
+)
+test('part8-input-before-frame', input_before_frame, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,12.2b'},
+)
 
 part8_night_light = executable(
   'seaside-part8-night-light', 'tests/integration/part8_night_light.cpp',

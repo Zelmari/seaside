@@ -5,6 +5,7 @@
 #include "popup_grab.hpp"
 #include "popup_scene.hpp"
 #include "scene_blur.hpp"
+#include "seat_flush.hpp"
 #include "window_capture.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
@@ -128,6 +129,8 @@ struct seaside_scene_bridge {
     void *frame_observer_data;
     seaside_scene_before_frame_fn before_frame;
     void *before_frame_data;
+    struct wlr_seat *input_seat;
+    SceneListener input_seat_destroy;
 };
 
 struct window_projection {
@@ -275,6 +278,7 @@ struct scene_output {
     struct wl_listener destroy;
     struct wl_listener commit;
     struct wl_listener present;
+    struct wl_event_source *repaint;
     int width, height;
     int banner_width, banner_height, banner_logical_height;
     bool banner_fullscreen;
@@ -2563,9 +2567,17 @@ static bool commit_frame(struct scene_output *view) {
     return committed;
 }
 
-static void output_frame(struct wl_listener *listener, void *data) noexcept {
-    (void)data;
-    struct scene_output *output = wl_container_of(listener, output, frame);
+static void output_repaint(void *data) noexcept {
+    auto *output = static_cast<scene_output *>(data);
+    output->repaint = nullptr;
+    const struct wlr_output *handle = output->viewport->output;
+    // An out-of-band commit since the frame event leaves another frame event
+    // pending; a commit now would fail on the busy flip and latch tearing off.
+    if (!handle->enabled || handle->frame_pending) {
+        return;
+    }
+    // Write input queued in this iteration before spending the frame's CPU time.
+    seaside::flush_focused_clients(output->owner->input_seat);
     if (output->owner->before_frame) {
         output->owner->before_frame(output->owner->before_frame_data, output->viewport->output);
     }
@@ -2583,6 +2595,24 @@ static void output_frame(struct wl_listener *listener, void *data) noexcept {
     }
 }
 
+static void output_frame(struct wl_listener *listener, void *data) noexcept {
+    (void)data;
+    struct scene_output *output = wl_container_of(listener, output, frame);
+    if (output->repaint) {
+        return;
+    }
+    // Repaint once the current dispatch has run every ready fd source. A
+    // page flip and the libinput fd can share an epoll batch in either order;
+    // input read in that batch then reaches the frame and its clients first.
+    // wlroots emits idle-scheduled frames from an idle source, and idle
+    // sources added during idle dispatch still run in the same iteration.
+    output->repaint =
+        wl_event_loop_add_idle(output->viewport->output->event_loop, output_repaint, output);
+    if (!output->repaint) {
+        output_repaint(output);
+    }
+}
+
 static void output_destroy(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct scene_output *output = wl_container_of(listener, output, destroy);
@@ -2592,6 +2622,9 @@ static void output_destroy(struct wl_listener *listener, void *data) noexcept {
         seaside_layer_scene_remove_output(scene->layers, output->viewport->output);
     }
     output->owner->snapshot.outputs--;
+    if (output->repaint) {
+        wl_event_source_remove(output->repaint);
+    }
     wl_list_remove(&output->frame.link);
     wl_list_remove(&output->destroy.link);
     wl_list_remove(&output->commit.link);
@@ -2716,6 +2749,7 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
     wl_list_init(&scene->blur_surfaces);
     wl_list_init(&scene->blur_new_surface.listener.link);
     wl_list_init(&scene->blur_compositor_destroy.listener.link);
+    wl_list_init(&scene->input_seat_destroy.listener.link);
     scene->scene = wlr_scene_create();
     if (!scene->scene) {
         return nullptr;
@@ -2884,6 +2918,20 @@ void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
     scene->before_frame_data = data;
 }
 
+static void input_seat_destroy(struct wl_listener *listener, void *data) noexcept {
+    (void)data;
+    seaside_scene_set_input_seat(SceneListener::owner(listener), nullptr);
+}
+
+void seaside_scene_set_input_seat(struct seaside_scene_bridge *scene, struct wlr_seat *seat) {
+    wl_list_remove(&scene->input_seat_destroy.listener.link);
+    wl_list_init(&scene->input_seat_destroy.listener.link);
+    scene->input_seat = seat;
+    if (seat) {
+        scene->input_seat_destroy.connect(seat->events.destroy, *scene, input_seat_destroy);
+    }
+}
+
 void seaside_scene_schedule_frame(struct wlr_output *output) {
     if (output) {
         wlr_output_schedule_frame(output);
@@ -2938,6 +2986,7 @@ void seaside_scene_move_drag_icon(struct seaside_scene_bridge *scene, int x, int
 
 void seaside_scene_destroy(struct seaside_scene_bridge *scene) {
     if (scene) {
+        seaside_scene_set_input_seat(scene, nullptr);
         detach(scene);
         delete scene;
     }
