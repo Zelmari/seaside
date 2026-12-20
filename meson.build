@@ -610,6 +610,15 @@ ipc_tests = executable(
 test('part6-ipc', ipc_tests, suite: ['unit', 'part6', 'part9'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
 )
+bench_loop_hold = executable(
+  'seaside-bench-loop-hold',
+  ['tests/bench/loop_hold.cpp', xdg_shell_client_header, xdg_shell_private_code],
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, nlohmann_json, pixman, libdrm, threads],
+  link_args: ['-Wl,--wrap=wlr_scene_output_build_state'],
+  link_with: [ipc_foundation, core], install: false,
+)
+benchmark('loop-hold', bench_loop_hold, timeout: 30)
 test('part6-cli', python, args: [files('tests/integration/test_seasidectl.py'), seasidectl],
   suite: ['integration', 'part6'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
