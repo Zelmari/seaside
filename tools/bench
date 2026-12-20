@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Run the seaside-bench-* executables of one build, or compare two builds."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import statistics
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parent.parent
+PREFIX = "seaside-bench-"
+SKIPPED_DIRS = frozenset({"subprojects", "meson-private", "meson-logs", "meson-info"})
+METRIC_NAME = re.compile(r"[a-z][a-z0-9_]*")
+FIELDS = ("bench", "metric", "value", "unit", "better")
+VERDICT_RULES = """\
+verdicts (compare mode):
+  count metrics (unit "count") are deterministic: any change in the
+  direction given by "better" is `better`, any change against it is
+  `worse`, and equal medians are `same`.
+  every other unit is a timing: the change is the candidate median minus
+  the baseline median, in percent of the baseline median. A change of more
+  than --noise percent against the "better" direction is `worse`, more
+  than --noise percent along it is `better`, anything else is `same`.
+  a timing whose baseline median is 0 is judged like a count.
+  a metric with different unit or direction in the two builds is
+  `incomparable`; a bench or metric found in one build only is listed as
+  `baseline only` or `candidate only`. None of these three count as worse.
+
+exit status: 0 on success, 1 when --fail-on-worse is given and any metric
+is `worse`, 2 for usage errors or when any bench crashed, timed out,
+printed malformed output or reported inconsistent metrics.
+"""
+
+
+class BenchError(Exception):
+    pass
+
+
+@dataclass
+class Series:
+    """All observations of one metric from one build."""
+    unit: str
+    better: str
+    values: list[float] = field(default_factory=list)
+
+    @property
+    def median(self) -> float:
+        return statistics.median(self.values)
+
+
+@dataclass
+class BenchResult:
+    """Per-metric series of one executable in one build, plus its errors."""
+    metrics: dict[str, Series] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    rounds_ok: list[set[str]] = field(default_factory=list)
+
+
+def discover(build_dir: Path) -> dict[str, Path]:
+    """Return topic -> executable for every seaside-bench-* file in a build."""
+    if not build_dir.is_dir():
+        raise BenchError(f"build directory not found: {build_dir}")
+    found: dict[str, Path] = {}
+    for directory, subdirs, files in os.walk(build_dir):
+        subdirs[:] = sorted(name for name in subdirs
+                            if name not in SKIPPED_DIRS and not name.endswith(".p"))
+        for name in sorted(files):
+            path = Path(directory) / name
+            if not name.startswith(PREFIX) or len(name) == len(PREFIX):
+                continue
+            if not path.is_file() or not os.access(path, os.X_OK):
+                continue
+            topic = name[len(PREFIX):]
+            if topic in found:
+                raise BenchError(f"two executables named {name}: {found[topic]} and {path}")
+            found[topic] = path
+    return found
+
+
+def parse_output(topic: str, text: str) -> dict[str, tuple[float, str, str]]:
+    """Validate one run's stdout and return metric -> (value, unit, better)."""
+    metrics: dict[str, tuple[float, str, str]] = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        where = f"stdout line {number}"
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            raise BenchError(f"{where} is not JSON: {line[:120]!r}") from None
+        if not isinstance(record, dict) or set(record) != set(FIELDS):
+            raise BenchError(f"{where} must be an object with exactly the keys {', '.join(FIELDS)}")
+        value = record["value"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise BenchError(f"{where} has a non-numeric or non-finite value")
+        if record["bench"] != topic:
+            raise BenchError(f"{where} names bench {record['bench']!r}, expected {topic!r}")
+        metric = record["metric"]
+        if not isinstance(metric, str) or not METRIC_NAME.fullmatch(metric):
+            raise BenchError(f"{where} metric {metric!r} is not snake_case")
+        if not isinstance(record["unit"], str) or not record["unit"]:
+            raise BenchError(f"{where} has an empty or non-string unit")
+        if record["better"] not in ("lower", "higher"):
+            raise BenchError(f"{where} better must be \"lower\" or \"higher\"")
+        if record["unit"] == "count" and value != int(value):
+            raise BenchError(f"{where} count metric {metric} is not an integer")
+        if metric in metrics:
+            raise BenchError(f"{where} repeats metric {metric}")
+        metrics[metric] = (float(value), record["unit"], record["better"])
+    if not metrics:
+        raise BenchError("printed no metrics")
+    return metrics
+
+
+def pin_to(cpu: int):
+    def pin():
+        os.sched_setaffinity(0, {cpu})
+    return pin
+
+
+def run_once(path: Path, cpu: int, timeout: float) -> str:
+    """Run one bench pinned to one CPU and return its stdout."""
+    try:
+        process = subprocess.Popen(
+            [str(path)], cwd=path.parent, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            preexec_fn=pin_to(cpu), start_new_session=True,
+        )
+    except OSError as error:
+        raise BenchError(f"could not start: {error}") from None
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise BenchError(f"timed out after {timeout:g} s") from None
+    if process.returncode != 0:
+        if process.returncode < 0:
+            status = f"was killed by {signal.Signals(-process.returncode).name}"
+        else:
+            status = f"exited with status {process.returncode}"
+        tail = " | ".join(stderr.strip().splitlines()[-3:])
+        raise BenchError(status + (f": {tail}" if tail else ""))
+    return stdout
+
+
+def record_round(result: BenchResult, topic: str, path: Path, cpu: int, timeout: float,
+                 round_index: int) -> None:
+    try:
+        metrics = parse_output(topic, run_once(path, cpu, timeout))
+    except BenchError as error:
+        result.errors.append(f"round {round_index + 1}: {error}")
+        return
+    for metric, (value, unit, better) in metrics.items():
+        series = result.metrics.setdefault(metric, Series(unit, better))
+        if (series.unit, series.better) != (unit, better):
+            result.errors.append(f"round {round_index + 1}: {metric} changed unit or direction")
+            continue
+        series.values.append(value)
+    result.rounds_ok.append(set(metrics))
+
+
+def check_consistency(result: BenchResult) -> None:
+    for metric, series in result.metrics.items():
+        missing = sum(metric not in names for names in result.rounds_ok)
+        if missing:
+            result.errors.append(f"{metric} missing from {missing} successful round(s)")
+        if series.unit == "count" and len(set(series.values)) > 1:
+            result.errors.append(f"count metric {metric} varied between rounds")
+
+
+def verdict(unit: str, better: str, baseline: float, candidate: float, noise: float) -> str:
+    sign = 1 if better == "higher" else -1
+    if unit == "count" or baseline == 0:
+        gain = sign * (candidate - baseline)
+        return "same" if gain == 0 else ("better" if gain > 0 else "worse")
+    gain = sign * change_percent(baseline, candidate)
+    if gain < -noise:
+        return "worse"
+    if gain > noise:
+        return "better"
+    return "same"
+
+
+def change_percent(baseline: float, candidate: float) -> float | None:
+    if baseline == 0:
+        return None
+    return (candidate - baseline) / abs(baseline) * 100
+
+
+def number(value: float | None) -> str:
+    if value is None:
+        return ""
+    if value == int(value) and abs(value) < 1e15:
+        return str(int(value))
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def percent(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:+.1f}%"
+
+
+def run_single(args, benches: dict[str, Path]) -> tuple[list[dict], list[str]]:
+    results = {topic: BenchResult() for topic in benches}
+    for round_index in range(args.rounds):
+        for topic, path in benches.items():
+            record_round(results[topic], topic, path, args.cpu, args.timeout, round_index)
+    rows, errors = [], []
+    for topic, result in results.items():
+        check_consistency(result)
+        errors.extend(f"{topic}: {message}" for message in result.errors)
+        for metric, series in sorted(result.metrics.items()):
+            rows.append({
+                "bench": topic, "metric": metric, "unit": series.unit, "better": series.better,
+                "median": series.median, "min": min(series.values), "max": max(series.values),
+                "rounds": len(series.values),
+            })
+    return rows, errors
+
+
+def run_compare(args, baseline: dict[str, Path], candidate: dict[str, Path]
+                ) -> tuple[list[dict], list[str]]:
+    sides = {"baseline": baseline, "candidate": candidate}
+    results = {side: {topic: BenchResult() for topic in benches}
+               for side, benches in sides.items()}
+    topics = sorted(set(baseline) | set(candidate))
+    for round_index in range(args.rounds):
+        # Alternate which build goes first so slow drift affects both equally.
+        order = ("baseline", "candidate") if round_index % 2 == 0 else ("candidate", "baseline")
+        for topic in topics:
+            for side in order:
+                if topic in sides[side]:
+                    record_round(results[side][topic], topic, sides[side][topic],
+                                 args.cpu, args.timeout, round_index)
+    rows, errors = [], []
+    for topic in topics:
+        base = results["baseline"].get(topic)
+        cand = results["candidate"].get(topic)
+        for side, result in (("baseline", base), ("candidate", cand)):
+            if result is not None:
+                check_consistency(result)
+                errors.extend(f"{topic} ({side}): {message}" for message in result.errors)
+        names = sorted(set(base.metrics if base else ()) | set(cand.metrics if cand else ()))
+        for metric in names:
+            b = base.metrics.get(metric) if base else None
+            c = cand.metrics.get(metric) if cand else None
+            known = c or b
+            row = {
+                "bench": topic, "metric": metric, "unit": known.unit, "better": known.better,
+                "baseline": b.median if b else None, "candidate": c.median if c else None,
+                "change_percent": None,
+            }
+            if b is None:
+                row["verdict"] = "candidate only"
+            elif c is None:
+                row["verdict"] = "baseline only"
+            elif (b.unit, b.better) != (c.unit, c.better):
+                row["verdict"] = "incomparable"
+            else:
+                row["change_percent"] = change_percent(b.median, c.median)
+                row["verdict"] = verdict(b.unit, b.better, b.median, c.median, args.noise)
+            rows.append(row)
+    return rows, errors
+
+
+def render(rows: list[dict], columns: list[tuple[str, str]], fmt: str) -> str:
+    def cell(row, key):
+        if key == "change_percent":
+            return "" if row["verdict"] in ("baseline only", "candidate only", "incomparable") \
+                else percent(row[key])
+        if key in ("median", "min", "max", "baseline", "candidate"):
+            return number(row[key])
+        return str(row[key])
+
+    headers = [title for _, title in columns]
+    body = [[cell(row, key) for key, _ in columns] for row in rows]
+    if fmt == "markdown":
+        lines = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+        lines += ["| " + " | ".join(line) + " |" for line in body]
+        return "\n".join(lines)
+    widths = [max(len(text) for text in column) for column in zip(headers, *body)]
+    return "\n".join("  ".join(text.ljust(width) for text, width in zip(line, widths)).rstrip()
+                     for line in [headers, ["-" * width for width in widths], *body])
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog=VERDICT_RULES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "build",
+                        help="build directory to benchmark (default: build)")
+    parser.add_argument("--baseline", type=Path, help="build directory of the reference revision")
+    parser.add_argument("--candidate", type=Path, help="build directory of the revision under test")
+    parser.add_argument("--rounds", type=int, default=5, help="runs per bench and build (default: 5)")
+    parser.add_argument("--cpu", type=int, help="CPU to pin every run to (default: last allowed CPU)")
+    parser.add_argument("--noise", type=float, default=5.0,
+                        help="timing change in percent treated as noise (default: 5)")
+    parser.add_argument("--timeout", type=float, default=60.0,
+                        help="seconds before one bench run is killed (default: 60)")
+    parser.add_argument("--format", choices=("table", "markdown", "json"), default="table")
+    parser.add_argument("--fail-on-worse", action="store_true",
+                        help="exit 1 when any metric is worse")
+    args = parser.parse_args(argv)
+    if (args.baseline is None) != (args.candidate is None):
+        parser.error("--baseline and --candidate must be given together")
+    if args.rounds < 1:
+        parser.error("--rounds must be at least 1")
+    if args.noise < 0 or args.timeout <= 0:
+        parser.error("--noise must not be negative and --timeout must be positive")
+    allowed = os.sched_getaffinity(0)
+    if args.cpu is None:
+        args.cpu = max(allowed)
+    elif args.cpu not in allowed:
+        parser.error(f"--cpu {args.cpu} is not in the allowed CPUs {sorted(allowed)}")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    compare = args.baseline is not None
+    try:
+        if compare:
+            baseline, candidate = discover(args.baseline), discover(args.candidate)
+            if not baseline and not candidate:
+                raise BenchError(f"no {PREFIX}* executables in {args.baseline} or {args.candidate}")
+        else:
+            benches = discover(args.build_dir)
+            if not benches:
+                raise BenchError(f"no {PREFIX}* executables in {args.build_dir}")
+    except BenchError as error:
+        print(f"bench: {error}", file=sys.stderr)
+        return 2
+
+    if compare:
+        rows, errors = run_compare(args, baseline, candidate)
+        columns = [("bench", "bench"), ("metric", "metric"), ("unit", "unit"),
+                   ("baseline", "baseline"), ("candidate", "candidate"),
+                   ("change_percent", "change"), ("verdict", "verdict")]
+        note = (f"Median of {args.rounds} alternating rounds per build, pinned to CPU {args.cpu};"
+                f" timing changes within {args.noise:g}% are `same`.")
+    else:
+        rows, errors = run_single(args, benches)
+        columns = [("bench", "bench"), ("metric", "metric"), ("unit", "unit"),
+                   ("median", "median"), ("min", "min"), ("max", "max"), ("better", "better")]
+        note = f"Median, min and max of {args.rounds} rounds, pinned to CPU {args.cpu}."
+
+    if args.format == "json":
+        print(json.dumps({"mode": "compare" if compare else "single", "rounds": args.rounds,
+                          "cpu": args.cpu, "noise_percent": args.noise,
+                          "rows": rows, "errors": errors}, indent=2))
+    else:
+        print(render(rows, columns, args.format))
+        print()
+        print(note)
+    for message in errors:
+        print(f"bench: error: {message}", file=sys.stderr)
+
+    if errors:
+        return 2
+    if args.fail_on_worse and any(row.get("verdict") == "worse" for row in rows):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
