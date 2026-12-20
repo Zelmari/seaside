@@ -47,6 +47,8 @@ struct RigDrm final : DrmOutputControl {
     void reconcile_cursor() override {}
 
     std::uint64_t standalone_applies = 0;
+    // Fail every output commit, as a transaction that cannot be applied.
+    bool fail_apply = false;
     int x = 0, y = 0;
 };
 

@@ -224,6 +224,7 @@ void OutputConfig::observe(wlr_output *handle, std::string_view connector,
         output->max_pixels = description.max_pixels;
         output->adaptive_sync_requested = false;
         output->adaptive_sync_rejected = false;
+        output->adaptive_sync_standalone = false;
         output->adaptive_sync_supported = description.adaptive_sync_supported;
         output->handle = handle;
     }
@@ -380,11 +381,6 @@ std::expected<void, Diagnostic> OutputConfig::apply(const Config &config, bool p
         return placement;
     }
 
-    for (auto &change : changes) {
-        // This transaction decides adaptive sync. Drop deferred changes.
-        desktop_.scene().cancel_adaptive_sync(change.output->handle);
-        change.output->adaptive_sync_release = change.output->adaptive_sync_fallback = false;
-    }
     std::size_t applied = 0;
     for (auto &change : changes) {
         bool committed = drm_.apply_settings(*change.output->handle, change.next);
@@ -419,6 +415,12 @@ std::expected<void, Diagnostic> OutputConfig::apply(const Config &config, bool p
     for (const auto &change : changes) {
         auto &output = *change.output;
         const auto &status = output.status;
+        // This transaction decided adaptive sync. Drop deferred changes only
+        // now: a failed transaction restores the old state, still pending.
+        desktop_.scene().cancel_adaptive_sync(output.handle);
+        output.adaptive_sync_release = output.adaptive_sync_fallback = false;
+        // A new configuration may accept the change on a buffer commit.
+        output.adaptive_sync_standalone = false;
         output.adaptive_sync_rejected = change.adaptive_sync_rejected;
         output.adaptive_sync_requested = change.adaptive_sync_requested;
         drm_.set_direct_scanout(*output.handle, config.render.direct_scanout);
@@ -481,6 +483,22 @@ void OutputConfig::set_adaptive_sync(AdaptiveSync mode) {
     }
 }
 
+std::expected<bool, Diagnostic> OutputConfig::apply_change(const Config &active,
+                                                           const Config &candidate) {
+    if (adaptive_sync_only_change(active, candidate)) {
+        // Rides the next buffer commit of each output; nothing blocks here.
+        set_adaptive_sync(candidate.render.adaptive_sync);
+        return false;
+    }
+    if (candidate.monitors == active.monitors && candidate.render == active.render) {
+        return false;
+    }
+    if (auto applied = apply(candidate); !applied) {
+        return std::unexpected(std::move(applied.error()));
+    }
+    return true;
+}
+
 bool OutputConfig::adaptive_sync_pending(const Output &output) const noexcept {
     return output.enabled && (output.adaptive_sync_release || output.adaptive_sync_fallback ||
                               desktop_.scene().adaptive_sync_pending(output.handle));
@@ -501,7 +519,8 @@ void OutputConfig::request_adaptive_sync(Output &output, bool enabled) {
         return;
     }
     // A sleeping output keeps the setting for its wake without a commit.
-    if (!output.status.sleeping && scene.request_adaptive_sync(output.handle, enabled)) {
+    if (!output.status.sleeping && !output.adaptive_sync_standalone &&
+        scene.request_adaptive_sync(output.handle, enabled)) {
         return;
     }
     commit_adaptive_sync(output);
@@ -563,6 +582,9 @@ void OutputConfig::adaptive_sync_done(void *data, wlr_output *handle, bool appli
     auto &self = *static_cast<OutputConfig *>(data);
     if (auto *output = self.connected_output(handle); output && !applied) {
         output->adaptive_sync_fallback = true;
+        // Both buffer commits were rejected. Skip them on later changes
+        // rather than drop two frames on every transition.
+        output->adaptive_sync_standalone = true;
     }
     // The frame handler is still committing; finish outside it.
     self.defer(self.settle_, 0);

@@ -124,6 +124,8 @@ bool RigDrm::check_settings(wlr_output &, const DrmOutputSettings &settings) con
 }
 
 bool RigDrm::apply_settings(wlr_output &output, const DrmOutputSettings &settings) {
+    if (fail_apply)
+        return false;
     x = settings.x;
     y = settings.y;
     if ((output.adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED) ==

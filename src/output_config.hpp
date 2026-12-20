@@ -25,6 +25,9 @@ class OutputConfig {
         bool adaptive_sync_release = false;
         // The composed retry failed; commit the change on its own.
         bool adaptive_sync_fallback = false;
+        // The display rejected a change on a buffer commit and its composed
+        // retry. Use the standalone commit until the configuration changes.
+        bool adaptive_sync_standalone = false;
         std::optional<bool> adaptive_sync_supported;
         DrmOutputStatus status{};
     };
@@ -45,6 +48,9 @@ class OutputConfig {
     void sync_fullscreen(const Config &config);
     // Apply a new render.adaptive_sync mode without the output apply path.
     void set_adaptive_sync(AdaptiveSync mode);
+    // A live configuration change. True when the output apply path ran and
+    // output geometry may have changed; an adaptive-sync-only change does not.
+    std::expected<bool, Diagnostic> apply_change(const Config &active, const Config &candidate);
     bool adaptive_sync_pending(const Output &output) const noexcept;
     // Runs outside the frame handler after a deferred change lands or fails.
     void on_adaptive_sync_changed(std::function<void()> notify) { changed_ = std::move(notify); }
