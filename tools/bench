@@ -18,26 +18,34 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = "seaside-bench-"
+DIRECTIONS = ("lower", "higher", "none")
+PIPE_GRACE = 3.0  # seconds to drain output after a timed-out bench is killed
 SKIPPED_DIRS = frozenset({"subprojects", "meson-private", "meson-logs", "meson-info"})
 METRIC_NAME = re.compile(r"[a-z][a-z0-9_]*")
 FIELDS = ("bench", "metric", "value", "unit", "better")
 VERDICT_RULES = """\
 verdicts (compare mode):
   count metrics (unit "count") are deterministic: any change in the
-  direction given by "better" is `better`, any change against it is
-  `worse`, and equal medians are `same`.
+  direction given by "better" is better, any change against it is worse,
+  and equal medians are same. A count with a zero baseline is compared
+  the same way.
   every other unit is a timing: the change is the candidate median minus
   the baseline median, in percent of the baseline median. A change of more
-  than --noise percent against the "better" direction is `worse`, more
-  than --noise percent along it is `better`, anything else is `same`.
-  a timing whose baseline median is 0 is judged like a count.
+  than --noise percent against the "better" direction is worse, more than
+  --noise percent along it is better, anything else is same. A timing whose
+  baseline median is 0 is incomparable unless the candidate is also 0.
+  a count that varied between rounds in either build is warned about,
+  listed under the table and judged like a timing.
+  a metric with "better": "none" is informational: it is shown with the
+  verdict info, may differ between rounds and builds, and never counts as
+  better or worse.
   a metric with different unit or direction in the two builds is
-  `incomparable`; a bench or metric found in one build only is listed as
-  `baseline only` or `candidate only`. None of these three count as worse.
+  incomparable; a bench or metric found in one build only is listed as
+  baseline only or candidate only. None of these count as worse.
 
 exit status: 0 on success, 1 when --fail-on-worse is given and any metric
-is `worse`, 2 for usage errors or when any bench crashed, timed out,
-printed malformed output or reported inconsistent metrics.
+is worse, 2 for usage errors or when any bench crashed, timed out, printed
+malformed output or omitted a metric in some rounds.
 """
 
 
@@ -53,6 +61,11 @@ class Series:
     values: list[float] = field(default_factory=list)
 
     @property
+    def varied(self) -> bool:
+        """A count that changed between rounds, which is judged like a timing."""
+        return self.unit == "count" and self.better != "none" and len(set(self.values)) > 1
+
+    @property
     def median(self) -> float:
         return statistics.median(self.values)
 
@@ -62,6 +75,7 @@ class BenchResult:
     """Per-metric series of one executable in one build, plus its errors."""
     metrics: dict[str, Series] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     rounds_ok: list[set[str]] = field(default_factory=list)
 
 
@@ -107,8 +121,8 @@ def parse_output(topic: str, text: str) -> dict[str, tuple[float, str, str]]:
             raise BenchError(f"{where} metric {metric!r} is not snake_case")
         if not isinstance(record["unit"], str) or not record["unit"]:
             raise BenchError(f"{where} has an empty or non-string unit")
-        if record["better"] not in ("lower", "higher"):
-            raise BenchError(f"{where} better must be \"lower\" or \"higher\"")
+        if record["better"] not in DIRECTIONS:
+            raise BenchError(f"{where} better must be \"lower\", \"higher\" or \"none\"")
         if record["unit"] == "count" and value != int(value):
             raise BenchError(f"{where} count metric {metric} is not an integer")
         if metric in metrics:
@@ -138,9 +152,20 @@ def run_once(path: Path, cpu: int, timeout: float) -> str:
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        raise BenchError(f"timed out after {timeout:g} s") from None
+        exited = process.poll() is not None
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.communicate(timeout=PIPE_GRACE)
+        except subprocess.TimeoutExpired:
+            # A descendant left the process group and still holds the pipes.
+            process.stdout.close()
+            process.stderr.close()
+            process.wait()
+        detail = " (it exited, but a child process kept its output open)" if exited else ""
+        raise BenchError(f"timed out after {timeout:g} s{detail}") from None
     if process.returncode != 0:
         if process.returncode < 0:
             status = f"was killed by {signal.Signals(-process.returncode).name}"
@@ -168,19 +193,27 @@ def record_round(result: BenchResult, topic: str, path: Path, cpu: int, timeout:
 
 
 def check_consistency(result: BenchResult) -> None:
-    for metric, series in result.metrics.items():
+    for metric, series in sorted(result.metrics.items()):
         missing = sum(metric not in names for names in result.rounds_ok)
         if missing:
             result.errors.append(f"{metric} missing from {missing} successful round(s)")
-        if series.unit == "count" and len(set(series.values)) > 1:
-            result.errors.append(f"count metric {metric} varied between rounds")
+        if series.varied:
+            result.warnings.append(f"count metric {metric} varied between rounds"
+                                   f" ({number(min(series.values))} to {number(max(series.values))});"
+                                   " judged like a timing")
 
 
-def verdict(unit: str, better: str, baseline: float, candidate: float, noise: float) -> str:
+def verdict(unit: str, better: str, baseline: float, candidate: float, noise: float,
+            varied: bool = False) -> str:
+    """Judge one metric; varied marks a count that changed between rounds."""
+    if better == "none":
+        return "info"
     sign = 1 if better == "higher" else -1
-    if unit == "count" or baseline == 0:
+    if unit == "count" and not varied:
         gain = sign * (candidate - baseline)
         return "same" if gain == 0 else ("better" if gain > 0 else "worse")
+    if baseline == 0:
+        return "same" if candidate == 0 else "incomparable"
     gain = sign * change_percent(baseline, candidate)
     if gain < -noise:
         return "worse"
@@ -207,26 +240,31 @@ def percent(value: float | None) -> str:
     return "n/a" if value is None else f"{value:+.1f}%"
 
 
-def run_single(args, benches: dict[str, Path]) -> tuple[list[dict], list[str]]:
+def rounds_text(rounds: int) -> str:
+    return "1 round" if rounds == 1 else f"{rounds} rounds"
+
+
+def run_single(args, benches: dict[str, Path]) -> tuple[list[dict], list[str], list[str]]:
     results = {topic: BenchResult() for topic in benches}
     for round_index in range(args.rounds):
         for topic, path in benches.items():
             record_round(results[topic], topic, path, args.cpu, args.timeout, round_index)
-    rows, errors = [], []
+    rows, errors, warnings = [], [], []
     for topic, result in results.items():
         check_consistency(result)
         errors.extend(f"{topic}: {message}" for message in result.errors)
+        warnings.extend(f"{topic}: {message}" for message in result.warnings)
         for metric, series in sorted(result.metrics.items()):
             rows.append({
                 "bench": topic, "metric": metric, "unit": series.unit, "better": series.better,
                 "median": series.median, "min": min(series.values), "max": max(series.values),
                 "rounds": len(series.values),
             })
-    return rows, errors
+    return rows, errors, warnings
 
 
 def run_compare(args, baseline: dict[str, Path], candidate: dict[str, Path]
-                ) -> tuple[list[dict], list[str]]:
+                ) -> tuple[list[dict], list[str], list[str]]:
     sides = {"baseline": baseline, "candidate": candidate}
     results = {side: {topic: BenchResult() for topic in benches}
                for side, benches in sides.items()}
@@ -239,7 +277,7 @@ def run_compare(args, baseline: dict[str, Path], candidate: dict[str, Path]
                 if topic in sides[side]:
                     record_round(results[side][topic], topic, sides[side][topic],
                                  args.cpu, args.timeout, round_index)
-    rows, errors = [], []
+    rows, errors, warnings = [], [], []
     for topic in topics:
         base = results["baseline"].get(topic)
         cand = results["candidate"].get(topic)
@@ -247,6 +285,7 @@ def run_compare(args, baseline: dict[str, Path], candidate: dict[str, Path]
             if result is not None:
                 check_consistency(result)
                 errors.extend(f"{topic} ({side}): {message}" for message in result.errors)
+                warnings.extend(f"{topic} ({side}): {message}" for message in result.warnings)
         names = sorted(set(base.metrics if base else ()) | set(cand.metrics if cand else ()))
         for metric in names:
             b = base.metrics.get(metric) if base else None
@@ -265,9 +304,10 @@ def run_compare(args, baseline: dict[str, Path], candidate: dict[str, Path]
                 row["verdict"] = "incomparable"
             else:
                 row["change_percent"] = change_percent(b.median, c.median)
-                row["verdict"] = verdict(b.unit, b.better, b.median, c.median, args.noise)
+                row["verdict"] = verdict(b.unit, b.better, b.median, c.median, args.noise,
+                                         varied=b.varied or c.varied)
             rows.append(row)
-    return rows, errors
+    return rows, errors, warnings
 
 
 def render(rows: list[dict], columns: list[tuple[str, str]], fmt: str) -> str:
@@ -277,6 +317,8 @@ def render(rows: list[dict], columns: list[tuple[str, str]], fmt: str) -> str:
                 else percent(row[key])
         if key in ("median", "min", "max", "baseline", "candidate"):
             return number(row[key])
+        if key == "better" and row[key] == "none":
+            return "info"
         return str(row[key])
 
     headers = [title for _, title in columns]
@@ -295,8 +337,8 @@ def parse_args(argv):
         description=__doc__, epilog=VERDICT_RULES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--build-dir", type=Path, default=ROOT / "build",
-                        help="build directory to benchmark (default: build)")
+    parser.add_argument("--build-dir", type=Path,
+                        help="build directory to benchmark (default: build in the checkout)")
     parser.add_argument("--baseline", type=Path, help="build directory of the reference revision")
     parser.add_argument("--candidate", type=Path, help="build directory of the revision under test")
     parser.add_argument("--rounds", type=int, default=5, help="runs per bench and build (default: 5)")
@@ -315,6 +357,12 @@ def parse_args(argv):
         parser.error("--rounds must be at least 1")
     if args.noise < 0 or args.timeout <= 0:
         parser.error("--noise must not be negative and --timeout must be positive")
+    # Benches run with their own directory as working directory, so resolve
+    # relative paths against the caller's directory now. The default build
+    # directory is relative to the checkout, like tools/run-tests.
+    args.build_dir = (args.build_dir or ROOT / "build").resolve()
+    if args.baseline is not None:
+        args.baseline, args.candidate = args.baseline.resolve(), args.candidate.resolve()
     allowed = os.sched_getaffinity(0)
     if args.cpu is None:
         args.cpu = max(allowed)
@@ -340,26 +388,30 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if compare:
-        rows, errors = run_compare(args, baseline, candidate)
+        rows, errors, warnings = run_compare(args, baseline, candidate)
         columns = [("bench", "bench"), ("metric", "metric"), ("unit", "unit"),
                    ("baseline", "baseline"), ("candidate", "candidate"),
                    ("change_percent", "change"), ("verdict", "verdict")]
-        note = (f"Median of {args.rounds} alternating rounds per build, pinned to CPU {args.cpu};"
-                f" timing changes within {args.noise:g}% are `same`.")
+        notes = [f"Median of {rounds_text(args.rounds)} in alternating order per build,"
+                 f" pinned to CPU {args.cpu}; timing changes within {args.noise:g}% are `same`."]
     else:
-        rows, errors = run_single(args, benches)
+        rows, errors, warnings = run_single(args, benches)
         columns = [("bench", "bench"), ("metric", "metric"), ("unit", "unit"),
                    ("median", "median"), ("min", "min"), ("max", "max"), ("better", "better")]
-        note = f"Median, min and max of {args.rounds} rounds, pinned to CPU {args.cpu}."
+        notes = [f"Median, min and max of {rounds_text(args.rounds)}, pinned to CPU {args.cpu}."]
+    notes += [f"Warning: {message}." for message in warnings]
 
     if args.format == "json":
         print(json.dumps({"mode": "compare" if compare else "single", "rounds": args.rounds,
                           "cpu": args.cpu, "noise_percent": args.noise,
-                          "rows": rows, "errors": errors}, indent=2))
+                          "rows": rows, "warnings": warnings, "errors": errors}, indent=2))
     else:
         print(render(rows, columns, args.format))
-        print()
-        print(note)
+        for note in notes:
+            print()
+            print(note if args.format == "markdown" else note.replace("`", ""))
+    for message in warnings:
+        print(f"bench: warning: {message}", file=sys.stderr)
     for message in errors:
         print(f"bench: error: {message}", file=sys.stderr)
 

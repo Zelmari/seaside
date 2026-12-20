@@ -14,6 +14,7 @@ import time
 import unittest
 
 
+sys.dont_write_bytecode = True  # loading tools/bench must not leave tools/__pycache__
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/bench"
 loader = importlib.machinery.SourceFileLoader("seaside_bench_tool", str(TOOL))
@@ -58,9 +59,9 @@ class BenchToolTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def tool(self, *args, timeout=60):
+    def tool(self, *args, timeout=60, cwd=None):
         return subprocess.run([sys.executable, str(TOOL), *map(str, args)],
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
     def compare(self, *args):
         return self.tool("--baseline", self.base, "--candidate", self.cand,
@@ -89,7 +90,19 @@ class BenchToolTests(unittest.TestCase):
         self.assertEqual(bench.verdict("us", "higher", 100, 96, 5), "same")
         self.assertEqual(bench.verdict("ns", "lower", 100, 101, 0), "worse")
         self.assertEqual(bench.verdict("ns", "lower", 0, 0, 5), "same")
-        self.assertEqual(bench.verdict("ns", "lower", 0, 2, 5), "worse")
+        self.assertEqual(bench.verdict("ns", "lower", 0, 2, 5), "incomparable")
+        self.assertEqual(bench.verdict("ns", "higher", 0, 2, 5), "incomparable")
+
+    def test_verdict_none_direction_is_info(self):
+        for unit in ("count", "us"):
+            for baseline, candidate in ((1, 1), (1, 99), (0, 5)):
+                self.assertEqual(bench.verdict(unit, "none", baseline, candidate, 5), "info")
+
+    def test_verdict_varied_count_uses_noise_rule(self):
+        self.assertEqual(bench.verdict("count", "lower", 100, 101, 5), "worse")
+        self.assertEqual(bench.verdict("count", "lower", 100, 101, 5, varied=True), "same")
+        self.assertEqual(bench.verdict("count", "lower", 100, 110, 5, varied=True), "worse")
+        self.assertEqual(bench.verdict("count", "higher", 100, 110, 5, varied=True), "better")
 
     def test_change_percent_and_formatting(self):
         self.assertAlmostEqual(bench.change_percent(200, 150), -25.0)
@@ -103,6 +116,8 @@ class BenchToolTests(unittest.TestCase):
     def test_parse_output_rejects_contract_violations(self):
         good = '{"bench":"x","metric":"a_b","value":1.5,"unit":"us","better":"lower"}'
         self.assertEqual(bench.parse_output("x", good), {"a_b": (1.5, "us", "lower")})
+        self.assertEqual(bench.parse_output("x", good.replace("lower", "none")),
+                         {"a_b": (1.5, "us", "none")})
         cases = {
             "not json": "hello",
             "blank line": good + "\n\n",
@@ -226,7 +241,6 @@ class BenchToolTests(unittest.TestCase):
         self.make(self.base, "status", "sys.stderr.write('boom\\n')\nsys.exit(3)")
         self.make(self.base, "garbage", "print('loading...')\nemit('a', 1)")
         self.make(self.base, "flaky", "emit('a', 1)\nif ROUND == 0: emit('b', 1)")
-        self.make(self.base, "random", "emit('a', ROUND, unit='count')")
         self.make(self.base, "good", "emit('a', 5)")
         result = self.tool("--build-dir", self.base, "--rounds", 2, "--format", "json")
         self.assertEqual(result.returncode, 2)
@@ -236,7 +250,6 @@ class BenchToolTests(unittest.TestCase):
         self.assertIn("status: round 2: exited with status 3: boom", errors)
         self.assertIn("garbage: round 1: stdout line 1 is not JSON", errors)
         self.assertIn("flaky: b missing from 1 successful round(s)", errors)
-        self.assertIn("random: count metric a varied between rounds", errors)
         self.assertIn("bench: error: crash", result.stderr)
         self.assertEqual(self.rows(result)[("good", "a")]["median"], 5)
 
@@ -250,6 +263,102 @@ class BenchToolTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("slow: round 1: timed out after 0.5 s", json.loads(result.stdout)["errors"])
         self.assertIn(("good", "a"), self.rows(result))
+
+    def test_timeout_is_bounded_when_an_escaped_child_holds_stdout(self):
+        pid_file = self.root / "escaped.pid"
+        self.make(self.base, "escape", f"""\
+            import subprocess
+            child = subprocess.Popen(["setsid", "sleep", "30"])
+            Path({str(pid_file)!r}).write_text(str(child.pid))
+            emit('a', 1)
+            """)
+
+        def kill_escaped():
+            try:
+                os.kill(int(pid_file.read_text()), 9)
+            except (OSError, ValueError):
+                pass
+        self.addCleanup(kill_escaped)
+        started = time.monotonic()
+        result = self.tool("--build-dir", self.base, "--rounds", 1, "--timeout", 1,
+                           "--format", "json")
+        self.assertLess(time.monotonic() - started, 1 + bench.PIPE_GRACE + 4)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("escape: round 1: timed out after 1 s (it exited, but a child process"
+                      " kept its output open)", json.loads(result.stdout)["errors"])
+
+    def test_relative_build_directories_resolve_against_the_caller(self):
+        self.make(self.base, "alpha", "emit('a', 1)")
+        self.make(self.cand, "alpha", "emit('a', 1)")
+        single = self.tool("--build-dir", "base", "--rounds", 1, cwd=self.root)
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertRegex(single.stdout, r"(?m)^alpha\s+a\s+us\s+1\s+1\s+1\s+lower$")
+        compare = self.tool("--baseline", "base", "--candidate", "./cand", "--rounds", 1,
+                            "--format", "json", cwd=self.root)
+        self.assertEqual(compare.returncode, 0, compare.stderr)
+        self.assertEqual(self.rows(compare)[("alpha", "a")]["verdict"], "same")
+
+    def test_none_metrics_are_info_and_never_fail(self):
+        self.make(self.base, "rt", """\
+            emit('policy', 0, unit='count', better='none')
+            emit('priority', ROUND, unit='count', better='none')
+            emit('latency', 100)
+            """)
+        self.make(self.cand, "rt", """\
+            emit('policy', 1, unit='count', better='none')
+            emit('priority', 99 - ROUND, unit='count', better='none')
+            emit('latency', 100)
+            """)
+        result = self.compare("--rounds", 3, "--fail-on-worse")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["warnings"], [])
+        rows = self.rows(result)
+        self.assertEqual(rows[("rt", "policy")]["verdict"], "info")
+        self.assertEqual(rows[("rt", "priority")]["verdict"], "info")
+        self.assertEqual(rows[("rt", "latency")]["verdict"], "same")
+        single = self.tool("--build-dir", self.base, "--rounds", 2)
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertRegex(single.stdout, r"(?m)^rt\s+policy\s+count\s+0\s+0\s+0\s+info$")
+
+    def test_varying_count_warns_and_is_judged_like_a_timing(self):
+        self.make(self.base, "load", """\
+            emit('wakeups', [100, 103, 100][ROUND % 3], unit='count')
+            emit('steady', 100, unit='count')
+            emit('drift', 10, unit='count')
+            """)
+        self.make(self.cand, "load", """\
+            emit('wakeups', [101, 100, 101][ROUND % 3], unit='count')
+            emit('steady', 101, unit='count')
+            emit('drift', [12, 13, 12][ROUND % 3], unit='count')
+            """)
+        result = self.compare("--rounds", 3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        verdicts = {metric: row["verdict"] for (_, metric), row in self.rows(result).items()}
+        self.assertEqual(verdicts, {"wakeups": "same", "steady": "worse", "drift": "worse"})
+        self.assertEqual(report["warnings"], [
+            "load (baseline): count metric wakeups varied between rounds (100 to 103);"
+            " judged like a timing",
+            "load (candidate): count metric drift varied between rounds (12 to 13);"
+            " judged like a timing",
+            "load (candidate): count metric wakeups varied between rounds (100 to 101);"
+            " judged like a timing",
+        ])
+        self.assertIn("bench: warning: load (baseline): count metric wakeups", result.stderr)
+        markdown = self.tool("--baseline", self.base, "--candidate", self.cand, "--rounds", 3,
+                             "--format", "markdown", "--fail-on-worse")
+        self.assertEqual(markdown.returncode, 1, markdown.stderr)
+        self.assertIn("Warning: load (baseline): count metric wakeups varied between rounds"
+                      " (100 to 103); judged like a timing.", markdown.stdout)
+
+    def test_zero_baseline_timing_is_incomparable(self):
+        self.make(self.base, "zero", "emit('stall', 0)\nemit('idle', 0)\nemit('drops', 0, unit='count')")
+        self.make(self.cand, "zero", "emit('stall', 4)\nemit('idle', 0)\nemit('drops', 1, unit='count')")
+        result = self.compare("--rounds", 1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verdicts = {metric: row["verdict"] for (_, metric), row in self.rows(result).items()}
+        self.assertEqual(verdicts, {"stall": "incomparable", "idle": "same", "drops": "worse"})
 
     def test_markdown_and_table_output(self):
         self.make(self.base, "alpha", "emit('latency', 100)\nemit('events', 3, unit='count')")
@@ -265,6 +374,12 @@ class BenchToolTests(unittest.TestCase):
         table = self.tool("--build-dir", self.base, "--rounds", 1)
         self.assertEqual(table.returncode, 0, table.stderr)
         self.assertRegex(table.stdout, r"(?m)^alpha\s+latency\s+us\s+100\s+100\s+100\s+lower$")
+        self.assertIn("Median, min and max of 1 round, pinned", table.stdout)
+        self.assertIn("Median of 1 round in alternating order", markdown.stdout)
+        self.assertIn("are `same`.", markdown.stdout)
+        compare_table = self.tool("--baseline", self.base, "--candidate", self.cand, "--rounds", 1)
+        self.assertIn("are same.", compare_table.stdout)
+        self.assertNotIn("`", compare_table.stdout)
 
     def test_usage_errors(self):
         self.assertEqual(self.tool("--baseline", self.base).returncode, 2)
