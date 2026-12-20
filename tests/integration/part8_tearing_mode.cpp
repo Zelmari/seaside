@@ -119,6 +119,22 @@ bool check_content_type() {
     return true;
 }
 
+// The exclusion looks at the whole surface tree: a player may show its video
+// on a subsurface of an unmarked root, as Wine and some toolkits do.
+bool check_content_subsurface() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    fixture->set_tearing_mode(SEASIDE_TEARING_ALWAYS);
+    CHECK(hint(*fixture, false));
+    unsigned async = 0, attempts = 0;
+    CHECK(count(*fixture, &async, &attempts) && async == FRAMES);
+    TearingFixture::Frame frame{};
+    CHECK(fixture->add_content_subsurface(WP_CONTENT_TYPE_V1_TYPE_VIDEO) &&
+          present(*fixture, &frame));
+    CHECK(count(*fixture, &async, &attempts) && async == 0 && attempts == 0);
+    return true;
+}
+
 bool check_switch() {
     auto fixture = TearingFixture::create();
     CHECK(fixture);
@@ -152,6 +168,7 @@ int main() {
     ok &= check_off();
     ok &= check_always();
     ok &= check_content_type();
+    ok &= check_content_subsurface();
     ok &= check_switch();
     if (ok) {
         puts("tearing mode PASS client=hint off=never always=forced video,photo=sync "

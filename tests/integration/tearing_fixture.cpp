@@ -160,7 +160,7 @@ struct TearingFixture::State {
     struct xdg_toplevel *toplevel = nullptr;
     struct wp_tearing_control_v1 *hint = nullptr;
     struct wp_content_type_manager_v1 *content_types = nullptr;
-    struct wp_content_type_v1 *content_type = nullptr;
+    struct wp_content_type_v1 *content_type = nullptr, *child_content_type = nullptr;
     enum seaside_tearing_mode mode = SEASIDE_TEARING_CLIENT;
     struct wl_buffer *buffers[2] = {};
     unsigned next_buffer = 0;
@@ -313,6 +313,9 @@ TearingFixture::State::~State() noexcept {
     }
     if (content_type) {
         wp_content_type_v1_destroy(content_type);
+    }
+    if (child_content_type) {
+        wp_content_type_v1_destroy(child_content_type);
     }
     if (toplevel) {
         xdg_toplevel_destroy(toplevel);
@@ -672,6 +675,25 @@ bool TearingFixture::add_async_subsurface() noexcept {
     wl_surface_commit(state.child);
     wp_tearing_control_v1_set_presentation_hint(state.hint,
                                                 WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC);
+    return true;
+}
+
+bool TearingFixture::add_content_subsurface(uint32_t type) noexcept {
+    State &state = *state_;
+    CHECK(state.subcompositor && !state.child);
+    state.child = wl_compositor_create_surface(state.compositor);
+    CHECK(state.child);
+    state.subsurface =
+        wl_subcompositor_get_subsurface(state.subcompositor, state.child, state.surface);
+    state.child_content_type =
+        wp_content_type_manager_v1_get_surface_content_type(state.content_types, state.child);
+    CHECK(state.subsurface && state.child_content_type);
+    wp_content_type_v1_set_content_type(state.child_content_type, type);
+    // Cover part of the window only, so the root's frames stay visible.
+    wl_subsurface_set_position(state.subsurface, width / 2, height / 2);
+    wl_surface_attach(state.child, state.buffers[1], 0, 0);
+    wl_surface_damage_buffer(state.child, 0, 0, width, height);
+    wl_surface_commit(state.child);
     return true;
 }
 

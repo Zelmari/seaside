@@ -61,6 +61,9 @@ class TearingFixture {
     // Show the window's content on a subsurface whose own hint is async,
     // with the root surface's hint set to vsync.
     bool add_async_subsurface() noexcept;
+    // Show a subsurface with this content type and no tearing hint over the
+    // lower right of the window, leaving the root's content type unset.
+    bool add_content_subsurface(uint32_t type) noexcept;
     // Add a second, ordinary headless output to the right of the first.
     struct wlr_output *add_output() noexcept;
     // Show a drag icon at layout position x, y, or remove it.
