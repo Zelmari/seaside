@@ -758,6 +758,7 @@ struct pointer_scene : seaside::TtyInputObserver {
     struct wlr_surface *surfaces[2];
     double x, y;
     unsigned move_calls, clicks, consumed_releases, cancelled, target_queries;
+    bool clip_content;
     enum seaside_pointer_motion motion_kind;
     unsigned drag_icons;
     bool locked;
@@ -780,6 +781,11 @@ struct pointer_scene : seaside::TtyInputObserver {
     }
 
     bool pointer_target(seaside::TtyPointerTarget &target) noexcept override {
+        return pointer_target_at(x, y, target);
+    }
+
+    bool pointer_target_at(double px, double py,
+                           seaside::TtyPointerTarget &target) noexcept override {
         ++target_queries;
         size_t slot;
         if (target.surface) {
@@ -788,16 +794,37 @@ struct pointer_scene : seaside::TtyInputObserver {
                 return false;
             }
         } else {
-            if (x < 0 || x >= 200 || y < 0 || y >= 100) {
+            if (px < 0 || px >= 200 || py < 0 || py >= 100) {
                 return false;
             }
-            slot = x < 100 ? 0 : 1;
+            slot = px < 100 ? 0 : 1;
         }
         target.surface = surfaces[slot];
         target.window_id = slot + 1;
-        target.sx = x - (slot == 0 ? 0.0 : 100.0);
-        target.sy = y;
+        target.sx = px - (slot == 0 ? 0.0 : 100.0);
+        target.sy = py;
+        target.lx = px;
+        target.ly = py;
         return target.surface != nullptr;
+    }
+
+    bool pointer_position(double &px, double &py) noexcept override {
+        px = x;
+        py = y;
+        return true;
+    }
+
+    // Like the real scene, report each surface's visible bounds when asked.
+    bool pointer_content(struct wlr_surface *surface,
+                         seaside_pointer_content &content) noexcept override {
+        const int slot = surface == surfaces[0] ? 0 : 1;
+        content = {
+            {clip_content ? slot * 100 : 0, 0, clip_content ? 100 : 0, clip_content ? 100 : 0},
+            1,
+            1,
+            false,
+            false};
+        return true;
     }
 
     bool pointer_button(uint64_t window, uint32_t button, bool pressed,
@@ -1283,6 +1310,8 @@ static void exercise_wayland_pointer(void) {
 
     const unsigned before_relative = right.events.relative_motions;
     const unsigned before_frames = right.events.pointer_frames;
+    scene.clip_content = true;
+    const unsigned before_confined = scene.target_queries;
     for (int i = 0; i < 128; ++i) {
         relative(&pointer, i % 2 ? -1 : 1, i % 2 ? -2 : 2);
     }
@@ -1291,6 +1320,11 @@ static void exercise_wayland_pointer(void) {
               right.events.pointer_frames == before_frames + 128 &&
               right.events.relative_dx == -1 && right.events.unaccelerated_dx == -2,
           "coalesced or altered input reports during a confined motion burst");
+    // The origin and the clamped landing point; the landing hit is reused.
+    check(scene.target_queries == before_confined + 2 * 128 &&
+              scene.motion_kind == SEASIDE_POINTER_CONFINED,
+          "clipped confined motion repeated a hit-test");
+    scene.clip_content = false;
     relative(&pointer, 80, 80);
     check(scene.x > 125 && scene.x < 130 && scene.motion_kind == SEASIDE_POINTER_CONFINED,
           "relative motion escaped pointer confinement");

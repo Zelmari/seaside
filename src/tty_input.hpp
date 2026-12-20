@@ -52,6 +52,9 @@ class TtyInputObserver {
     // Hit-test for a null surface. Otherwise locate the exact surface even outside its bounds.
     virtual bool pointer_target(TtyPointerTarget &) noexcept { return false; }
     virtual bool pointer_target_at(double, double, TtyPointerTarget &) noexcept { return false; }
+    // The current layout position, so a confined motion can reuse its landing
+    // hit. Without it the input path hit-tests the position again.
+    virtual bool pointer_position(double &, double &) noexcept { return false; }
     virtual bool place_pointer(double, double) noexcept { return false; }
     // A zero-size box is an unclipped 1:1 target for a synthetic input observer.
     virtual bool pointer_content(wlr_surface *, seaside_pointer_content &content) noexcept {

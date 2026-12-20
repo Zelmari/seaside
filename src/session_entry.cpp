@@ -631,6 +631,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         return true;
     }
 
+    bool pointer_position(double &x, double &y) noexcept override {
+        return !stopping_ && drm_.cursor_position(x, y);
+    }
+
     bool pointer_content(wlr_surface *surface, seaside_pointer_content &content) noexcept override {
         return scene_.pointer_content(surface, content);
     }

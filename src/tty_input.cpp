@@ -850,7 +850,8 @@ static void handle_device_destroy(struct wl_listener *listener, void *data) noex
 // Reports through unframed_motion whether a wl_pointer.motion went out
 // without the frame that enter and leave carry themselves.
 static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
-                                      bool retry_restore = false, bool *unframed_motion = nullptr) {
+                                      bool retry_restore = false, bool *unframed_motion = nullptr,
+                                      const TtyPointerTarget *landing = nullptr) {
     struct wlr_seat *seat = input->seat;
     if (!input->attached || !seat || input->snapshot.pointers == 0 ||
         !input->options.pointer_targets || input->consumed_button_count > 0) {
@@ -862,7 +863,14 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
         seat->pointer_state.button_count > 0 && !wlr_seat_pointer_has_grab(seat);
     TtyPointerTarget target = {};
     if (input->constraint) {
-        if (!input->observer->pointer_target(target) ||
+        // Confined motion already hit-tested where it was clamped to land.
+        double x, y;
+        const bool landed = landing && input->observer->pointer_position(x, y) &&
+                            x == landing->lx && y == landing->ly;
+        if (landed) {
+            target = *landing;
+        }
+        if ((!landed && !input->observer->pointer_target(target)) ||
             target.surface != input->constraint->surface ||
             !constraint_contains(input->constraint, target.sx, target.sy)) {
             leave_constraint(input, true);
@@ -1029,8 +1037,9 @@ static void handle_drag_request(struct wl_listener *listener, void *data) noexce
     }
 }
 
+// On success, a clipped target also returns the hit at its landing position.
 static bool confine_delta(TtyInputState *input, const TtyPointerTarget &origin, double &dx,
-                          double &dy) {
+                          double &dy, TtyPointerTarget &landing) {
     seaside_pointer_content content;
     if (!input->observer->pointer_content(origin.surface, content)) {
         return false;
@@ -1061,6 +1070,9 @@ static bool confine_delta(TtyInputState *input, const TtyPointerTarget &origin, 
             !constraint_contains(input->constraint, hit.sx, hit.sy)) {
             return false;
         }
+        hit.lx = target.x;
+        hit.ly = target.y;
+        landing = hit;
     }
     dx = target.x - start.x;
     dy = target.y - start.y;
@@ -1074,6 +1086,7 @@ static void move_pointer(TtyInputState *input, uint32_t time_msec, bool absolute
     }
     enum seaside_pointer_motion kind =
         absolute ? SEASIDE_POINTER_ABSOLUTE : SEASIDE_POINTER_RELATIVE;
+    TtyPointerTarget landing{};
     if (input->constraint) {
         TtyPointerTarget origin{};
         if (!input->observer->pointer_target(origin) ||
@@ -1085,7 +1098,7 @@ static void move_pointer(TtyInputState *input, uint32_t time_msec, bool absolute
             if (absolute && !input->observer->pointer_absolute_delta(x, y, dx, dy)) {
                 return;
             }
-            if (!confine_delta(input, origin, dx, dy)) {
+            if (!confine_delta(input, origin, dx, dy, landing)) {
                 return;
             }
             kind = SEASIDE_POINTER_CONFINED;
@@ -1094,7 +1107,7 @@ static void move_pointer(TtyInputState *input, uint32_t time_msec, bool absolute
         }
     }
     input->observer->motion(kind, x, y);
-    update_pointer_target(input, time_msec);
+    update_pointer_target(input, time_msec, false, nullptr, landing.surface ? &landing : nullptr);
 }
 
 static void handle_relative_motion(struct wl_listener *listener, void *data) noexcept {

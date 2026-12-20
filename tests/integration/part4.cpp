@@ -2156,6 +2156,12 @@ struct LayerSeat : seaside::TtyInputObserver {
         return fixture.scene.pointer_content(surface, content);
     }
 
+    bool pointer_position(double &px, double &py) noexcept override {
+        px = x;
+        py = y;
+        return true;
+    }
+
     bool place_pointer(double px, double py) noexcept override {
         x = px;
         y = py;
