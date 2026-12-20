@@ -890,8 +890,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
         // A tearing mode change alone needs no output commit; the render
         // policy applies it to the next frame.
-        if (candidate.monitors != active.monitors ||
-            seaside::render_needs_output_apply(active.render, candidate.render)) {
+        if (seaside::config_needs_output_apply(active, candidate)) {
             applying_config_ = true;
             try {
                 const auto applied = outputs_.apply(candidate);
