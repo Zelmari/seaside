@@ -34,6 +34,7 @@ constexpr std::array actions{
     ActionName{"toggle_window_fullscreen", ActionKind::toggle_window_fullscreen},
     ActionName{"close_window", ActionKind::close_window},
     ActionName{"night_light", ActionKind::night_light},
+    ActionName{"adaptive_sync", ActionKind::adaptive_sync},
     ActionName{"media_play_pause", ActionKind::media_play_pause},
     ActionName{"media_previous", ActionKind::media_previous},
     ActionName{"media_next", ActionKind::media_next},
@@ -226,6 +227,17 @@ std::expected<Action, Diagnostic> parse_action(std::string_view value, const Cho
                              : tokens[1] == "off" ? NightLightAction::off
                                                   : NightLightAction::toggle;
         return result;
+    case ActionKind::adaptive_sync: {
+        if (tokens.size() != 2)
+            break;
+        const auto mode = parse_adaptive_sync_action(tokens[1]);
+        if (!mode) {
+            return std::unexpected(
+                error("keybinds", "Expected adaptive_sync off, fullscreen, always or toggle"));
+        }
+        result.adaptive_sync = *mode;
+        return result;
+    }
     default:
         if (tokens.size() == 1)
             return result;
@@ -276,7 +288,35 @@ std::string format_action(const Action &action) {
                   : action.night_light == NightLightAction::off ? " off"
                                                                 : " toggle";
     }
+    if (action.kind == ActionKind::adaptive_sync) {
+        result += ' ';
+        result += adaptive_sync_action_name(action.adaptive_sync);
+    }
     return result;
+}
+
+std::optional<AdaptiveSyncAction> parse_adaptive_sync_action(std::string_view value) noexcept {
+    constexpr std::array names{AdaptiveSyncAction::off, AdaptiveSyncAction::fullscreen,
+                               AdaptiveSyncAction::always, AdaptiveSyncAction::toggle};
+    for (const auto action : names) {
+        if (adaptive_sync_action_name(action) == value)
+            return action;
+    }
+    return std::nullopt;
+}
+
+std::string_view adaptive_sync_action_name(AdaptiveSyncAction action) noexcept {
+    switch (action) {
+    case AdaptiveSyncAction::off:
+        return "off";
+    case AdaptiveSyncAction::fullscreen:
+        return "fullscreen";
+    case AdaptiveSyncAction::always:
+        return "always";
+    case AdaptiveSyncAction::toggle:
+        break;
+    }
+    return "toggle";
 }
 
 namespace {

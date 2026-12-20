@@ -85,6 +85,7 @@ constexpr std::array methods{
     Method{"query.config"},
     Method{"query.diagnostics"},
     Method{"query.night_light"},
+    Method{"query.adaptive_sync"},
     Method{"query.settings"},
     Method{"action.focus", direction},
     Method{"action.cycle_focus_mru"},
@@ -342,6 +343,14 @@ std::expected<SettingEdit, IpcError> decode_setting_edit(const IpcJson &params) 
         else
             return invalid("Expected a boolean or, for night light, toggle");
         break;
+    case Setting::adaptive_sync: {
+        const auto action =
+            value.is_string() ? parse_adaptive_sync_action(value.get<std::string>()) : std::nullopt;
+        if (!action)
+            return invalid("Expected off, fullscreen, always or toggle");
+        edit.value = AdaptiveSyncEdit{.action = *action};
+        break;
+    }
     case Setting::night_light_temperature:
         if (!integer_in_range(value, 1000, 10000))
             return invalid("Expected temperature_kelvin in 1000..10000");

@@ -65,6 +65,9 @@ struct seaside_scene_frame_observation {
 typedef void (*seaside_scene_frame_fn)(void *data, struct wlr_output *output,
                                        const struct seaside_scene_frame_observation *observation);
 typedef void (*seaside_scene_before_frame_fn)(void *data, struct wlr_output *output);
+/* Reports an adaptive-sync request that rode a buffer commit, or that a
+ * composed retry also failed. Runs inside the output frame handler. */
+typedef void (*seaside_scene_adaptive_sync_fn)(void *data, struct wlr_output *output, bool applied);
 
 enum seaside_scene_window_event_kind {
     SEASIDE_WINDOW_CREATED,
@@ -170,6 +173,17 @@ typedef void (*seaside_scene_input_flush_fn)(void *data);
  * seat's clients. The scene forgets both when the seat is destroyed. */
 void seaside_scene_set_input_flush(struct seaside_scene_bridge *scene, struct wlr_seat *seat,
                                    seaside_scene_input_flush_fn flush, void *data);
+void seaside_scene_set_adaptive_sync_handler(struct seaside_scene_bridge *scene,
+                                             seaside_scene_adaptive_sync_fn callback, void *data);
+/* Apply adaptive sync on the output's next buffer commit, which stays a
+ * non-blocking page flip. That commit is never an asynchronous flip. False
+ * means the scene does not present this output. */
+bool seaside_scene_request_adaptive_sync(struct seaside_scene_bridge *scene,
+                                         struct wlr_output *output, bool enabled);
+void seaside_scene_cancel_adaptive_sync(struct seaside_scene_bridge *scene,
+                                        struct wlr_output *output);
+bool seaside_scene_adaptive_sync_pending(const struct seaside_scene_bridge *scene,
+                                         struct wlr_output *output);
 struct wl_event_loop *seaside_scene_event_loop(const struct seaside_scene_bridge *scene);
 struct seaside_scene_render_status
 seaside_scene_get_render_status(const struct seaside_scene_bridge *scene,

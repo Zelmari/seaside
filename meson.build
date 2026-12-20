@@ -848,6 +848,33 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '5.2,5.3,6.1,8.1,8.2,10.6,12.2b'},
 )
 
+# Adaptive-sync transitions on a modelled capable display. The rig wraps the
+# output commit because the headless backend rejects adaptive sync.
+adaptive_sync_rig = ['tests/bench/adaptive_sync_rig.cpp', 'tests/integration/part3_bridge.cpp',
+                     'src/output_config.cpp', xdg_shell_client_header, xdg_shell_private_code,
+                     display_protocols['tearing-control-v1']]
+adaptive_sync_wraps = ['-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm']
+adaptive_sync_bench = executable(
+  'seaside-bench-adaptive-sync', ['tests/bench/adaptive_sync_bench.cpp'] + adaptive_sync_rig,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: adaptive_sync_wraps,
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation], install: false,
+)
+benchmark('adaptive-sync', adaptive_sync_bench, timeout: 30)
+adaptive_sync_tests = executable(
+  'seaside-adaptive-sync-tests',
+  ['tests/integration/adaptive_sync_test.cpp', 'src/session_control.cpp'] + adaptive_sync_rig,
+  include_directories: include_directories('src', 'tests/bench', 'tests/integration', 'tests/unit'),
+  dependencies: [gtest, wlroots, wayland_server, wayland_client, pixman, libdrm, nlohmann_json],
+  link_args: adaptive_sync_wraps,
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, ipc_foundation,
+              trace_foundation], install: false,
+)
+test('part8-adaptive-sync', adaptive_sync_tests, suite: ['integration', 'part8'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,8.2,12.2b'},
+)
+
 part4_fixture = executable(
   'seaside-part4-fixture',
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',

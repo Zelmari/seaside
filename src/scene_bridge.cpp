@@ -132,6 +132,8 @@ struct seaside_scene_bridge {
     SceneListener input_seat_destroy;
     seaside_scene_input_flush_fn input_flush;
     void *input_flush_data;
+    seaside_scene_adaptive_sync_fn adaptive_sync_done;
+    void *adaptive_sync_data;
 };
 
 struct window_projection {
@@ -305,6 +307,9 @@ struct scene_output {
     blocked_blur blocked;
     LutRequest lut_request;
     int front_render_locks;
+    // An adaptive-sync change waiting for the next buffer commit.
+    LutRequest sync_request;
+    bool sync_enabled;
 };
 static_assert(std::is_standard_layout_v<scene_output>);
 
@@ -2102,6 +2107,10 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
          WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)) {
         view->tearing_window = 0;
     }
+    if ((event->state->committed & WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED) &&
+        event->state->adaptive_sync_enabled == view->sync_enabled) {
+        view->sync_request = LutRequest::clean;
+    }
     if (event->state->committed & (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE |
                                    WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_TRANSFORM)) {
         clear_output_blur(view);
@@ -2168,7 +2177,9 @@ static enum seaside_output_support tearing_support(struct wlr_output *output) {
 
 static uint64_t tearing_candidate(const struct scene_output *output) {
     const struct seaside_scene_bridge *scene = output->owner;
+    // The kernel rejects a changed VRR_ENABLED in an asynchronous flip.
     if (!scene->allow_tearing || output->lut_request != LutRequest::clean ||
+        output->sync_request != LutRequest::clean ||
         output->render_status.tearing == SEASIDE_OUTPUT_UNSUPPORTED ||
         output->banner->node.enabled || !wl_list_empty(&scene->drag_icons->children) ||
         seaside_layer_scene_has_overlay(scene->layers, output->viewport->output) ||
@@ -2246,6 +2257,28 @@ static bool prepare_night_light(struct scene_output *view, struct wlr_output_sta
     wlr_output_state_set_color_transform(state, transform);
     wlr_color_transform_unref(transform);
     return true;
+}
+
+static bool prepare_adaptive_sync(struct scene_output *view, struct wlr_output_state *state) {
+    if (view->sync_request == LutRequest::clean) {
+        return false;
+    }
+    const struct wlr_output *output = view->viewport->output;
+    if ((output->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED) == view->sync_enabled) {
+        view->sync_request = LutRequest::clean;
+        return false;
+    }
+    // Riding a buffer commit keeps the KMS commit non-blocking. A commit
+    // without a buffer would block the event loop for a refresh or two.
+    wlr_output_state_set_adaptive_sync_enabled(state, view->sync_enabled);
+    return true;
+}
+
+static void adaptive_sync_done(struct scene_output *view, bool applied) {
+    const struct seaside_scene_bridge *scene = view->owner;
+    if (scene->adaptive_sync_done) {
+        scene->adaptive_sync_done(scene->adaptive_sync_data, view->viewport->output, applied);
+    }
 }
 
 static bool prepare_blur(struct scene_output *output) {
@@ -2509,7 +2542,8 @@ static bool commit_front(struct scene_output *view) {
 static bool commit_frame(struct scene_output *view) {
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
-    if (!wlr_scene_output_needs_frame(scene_output) && view->lut_request == LutRequest::clean) {
+    if (!wlr_scene_output_needs_frame(scene_output) && view->lut_request == LutRequest::clean &&
+        view->sync_request == LutRequest::clean) {
         return true;
     }
 
@@ -2541,6 +2575,7 @@ static bool commit_frame(struct scene_output *view) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     const bool retry_lut = view->lut_request == LutRequest::retry;
+    const bool retry_sync = view->sync_request == LutRequest::retry;
     if (render_locked) {
         wlr_output_lock_attach_render(output, true);
     }
@@ -2556,7 +2591,7 @@ static bool commit_frame(struct scene_output *view) {
         wl_signal_add(&item.buffer->events.output_sample, &item.sample);
     }
     wlr_scene_output_state_options options{};
-    options.force_composition = view->retry_composed || retry_lut;
+    options.force_composition = view->retry_composed || retry_lut || retry_sync;
     bool built = wlr_scene_output_build_state(scene_output, &state, &options);
 #if WLR_HAS_GLES2_RENDERER
     if (!built && std::ranges::any_of(samples, &frame_consumer::gles_read)) {
@@ -2620,6 +2655,7 @@ static bool commit_frame(struct scene_output *view) {
             candidate && *tearing_rejected ? "backend rejected asynchronous presentation" : nullptr;
     }
     const bool lut = built && prepare_night_light(view, &state);
+    const bool sync = built && state.buffer && prepare_adaptive_sync(view, &state);
     state.tearing_page_flip = async;
     const bool committed = built && wlr_output_commit_state(output, &state);
     if (view->owner->frame_observer) {
@@ -2652,6 +2688,9 @@ static bool commit_frame(struct scene_output *view) {
             view->render_status.night_light_reason = nullptr;
             view->render_status.night_light_applied = view->owner->night_light;
         }
+        if (sync) {
+            view->sync_request = LutRequest::clean;
+        }
         if (state.buffer) {
             view->pending_commit = output->commit_seq;
             view->pending_mode = scanout ? "scanout" : "composed";
@@ -2669,16 +2708,23 @@ static bool commit_frame(struct scene_output *view) {
         // Reconsider it on a new candidate, render path or output configuration.
         *tearing_rejected = true;
         wlr_output_schedule_frame(output);
-    } else if (lut) {
+    } else if (lut || sync) {
         // A combined commit cannot distinguish a bad scanout buffer from a
-        // rejected LUT. Try the same LUT once on a synchronized composed frame.
+        // rejected LUT or adaptive-sync change. Try the same state once on a
+        // synchronized composed frame.
         view->retry_composed |= scanout;
-        if (!retry_lut) {
+        if (lut && !retry_lut) {
             view->lut_request = LutRequest::retry;
-        } else {
+        } else if (lut) {
             view->render_status.night_light_reason = "backend rejected hardware gamma LUT";
             fprintf(stderr, "seaside: %s: %s\n", output->name,
                     view->render_status.night_light_reason);
+        }
+        if (sync && !retry_sync) {
+            view->sync_request = LutRequest::retry;
+        } else if (sync) {
+            // The owner falls back to a standalone commit outside the frame.
+            view->sync_request = LutRequest::clean;
         }
         wlr_output_schedule_frame(output);
     } else if (scanout) {
@@ -2689,6 +2735,9 @@ static bool commit_frame(struct scene_output *view) {
         wlr_output_schedule_frame(output);
     }
     wlr_output_state_finish(&state);
+    if (sync && (committed || retry_sync)) {
+        adaptive_sync_done(view, committed);
+    }
     return committed;
 }
 
@@ -3043,6 +3092,44 @@ void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
                                       seaside_scene_frame_fn callback, void *data) {
     scene->frame_observer = callback;
     scene->frame_observer_data = data;
+}
+
+void seaside_scene_set_adaptive_sync_handler(struct seaside_scene_bridge *scene,
+                                             seaside_scene_adaptive_sync_fn callback, void *data) {
+    scene->adaptive_sync_done = callback;
+    scene->adaptive_sync_data = data;
+}
+
+bool seaside_scene_request_adaptive_sync(struct seaside_scene_bridge *scene,
+                                         struct wlr_output *output, bool enabled) {
+    struct scene_output *view = output ? find_output(scene, output) : nullptr;
+    if (!view || !output->enabled) {
+        return false;
+    }
+    view->sync_enabled = enabled;
+    if ((output->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED) == enabled) {
+        view->sync_request = LutRequest::clean;
+        return true;
+    }
+    if (view->sync_request == LutRequest::clean) {
+        view->sync_request = LutRequest::pending;
+    }
+    wlr_output_schedule_frame(output);
+    return true;
+}
+
+void seaside_scene_cancel_adaptive_sync(struct seaside_scene_bridge *scene,
+                                        struct wlr_output *output) {
+    struct scene_output *view = output ? find_output(scene, output) : nullptr;
+    if (view) {
+        view->sync_request = LutRequest::clean;
+    }
+}
+
+bool seaside_scene_adaptive_sync_pending(const struct seaside_scene_bridge *scene,
+                                         struct wlr_output *output) {
+    const struct scene_output *view = output ? find_output(scene, output) : nullptr;
+    return view && view->sync_request != LutRequest::clean;
 }
 
 void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,

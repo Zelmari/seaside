@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <tuple>
+#include <utility>
+#include <wayland-server-core.h>
 
 namespace seaside {
 namespace {
@@ -126,6 +129,30 @@ std::expected<void, Diagnostic> place_coordinates(std::vector<Change> &changes) 
 }
 } // namespace
 
+bool adaptive_sync_only_change(const Config &active, const Config &candidate) noexcept {
+    if (active.render.adaptive_sync == candidate.render.adaptive_sync ||
+        active.monitors != candidate.monitors) {
+        return false;
+    }
+    auto render = candidate.render;
+    render.adaptive_sync = active.render.adaptive_sync;
+    return render == active.render;
+}
+
+OutputConfig::OutputConfig(DrmOutputControl &drm, Desktop &desktop) : drm_(drm), desktop_(desktop) {
+    desktop_.scene().set_adaptive_sync_handler(adaptive_sync_done, this);
+}
+
+OutputConfig::~OutputConfig() {
+    desktop_.scene().set_adaptive_sync_handler(nullptr, nullptr);
+    if (release_) {
+        wl_event_source_remove(release_);
+    }
+    if (settle_) {
+        wl_event_source_remove(settle_);
+    }
+}
+
 void OutputConfig::observe(wlr_output *handle, std::string_view connector,
                            std::string_view identity, bool connected, const char *disabled_reason) {
     auto *output = connected_output(handle);
@@ -197,6 +224,7 @@ void OutputConfig::observe(wlr_output *handle, std::string_view connector,
         output->max_pixels = description.max_pixels;
         output->adaptive_sync_requested = false;
         output->adaptive_sync_rejected = false;
+        output->adaptive_sync_standalone = false;
         output->adaptive_sync_supported = description.adaptive_sync_supported;
         output->handle = handle;
     }
@@ -382,10 +410,17 @@ std::expected<void, Diagnostic> OutputConfig::apply(const Config &config, bool p
     drm_.reconcile_cursor();
     primary_ = changes.empty() ? nullptr : changes.front().output;
     configured_primary_ = config.monitors.primary.has_value();
+    adaptive_sync_ = config.render.adaptive_sync;
     refresh();
     for (const auto &change : changes) {
         auto &output = *change.output;
         const auto &status = output.status;
+        // This transaction decided adaptive sync. Drop deferred changes only
+        // now: a failed transaction restores the old state, still pending.
+        desktop_.scene().cancel_adaptive_sync(output.handle);
+        output.adaptive_sync_release = output.adaptive_sync_fallback = false;
+        // A new configuration may accept the change on a buffer commit.
+        output.adaptive_sync_standalone = false;
         output.adaptive_sync_rejected = change.adaptive_sync_rejected;
         output.adaptive_sync_requested = change.adaptive_sync_requested;
         drm_.set_direct_scanout(*output.handle, config.render.direct_scanout);
@@ -408,33 +443,166 @@ void OutputConfig::set_primary() {
 }
 
 void OutputConfig::sync_fullscreen(const Config &config) {
-    if (config.render.adaptive_sync != AdaptiveSync::fullscreen) {
+    adaptive_sync_ = config.render.adaptive_sync;
+    if (adaptive_sync_ != AdaptiveSync::fullscreen) {
         return;
     }
+    bool release = false;
     for (auto &[id, output] : outputs_) {
         if (!output.enabled) {
             continue;
         }
         const bool desired = desktop_.windows().has_fullscreen(id);
+        if (desired) {
+            output.adaptive_sync_release = false;
+        }
         if (desired == output.adaptive_sync_requested) {
             continue;
         }
-        output.adaptive_sync_requested = desired;
-        output.adaptive_sync_rejected = false;
-        if (!output.adaptive_sync_supported.value_or(false)) {
+        if (!desired) {
+            // Focus often leaves a game briefly: a notification, a launcher
+            // or an alt-tab. Keep adaptive sync until the change has held.
+            release |= !std::exchange(output.adaptive_sync_release, true);
             continue;
         }
-        if (!drm_.output_status(*output.handle, output.status) ||
-            output.status.settings.adaptive_sync == desired) {
+        request_adaptive_sync(output, desired);
+    }
+    if (release) {
+        defer(release_, adaptive_sync_release_ms);
+    }
+}
+
+void OutputConfig::set_adaptive_sync(AdaptiveSync mode) {
+    adaptive_sync_ = mode;
+    for (auto &[id, output] : outputs_) {
+        if (output.enabled) {
+            request_adaptive_sync(output, mode == AdaptiveSync::always ||
+                                              (mode == AdaptiveSync::fullscreen &&
+                                               desktop_.windows().has_fullscreen(id)));
+        }
+    }
+}
+
+std::expected<bool, Diagnostic> OutputConfig::apply_change(const Config &active,
+                                                           const Config &candidate) {
+    if (adaptive_sync_only_change(active, candidate)) {
+        // Rides the next buffer commit of each output; nothing blocks here.
+        set_adaptive_sync(candidate.render.adaptive_sync);
+        return false;
+    }
+    if (candidate.monitors == active.monitors && candidate.render == active.render) {
+        return false;
+    }
+    if (auto applied = apply(candidate); !applied) {
+        return std::unexpected(std::move(applied.error()));
+    }
+    return true;
+}
+
+bool OutputConfig::adaptive_sync_pending(const Output &output) const noexcept {
+    return output.enabled && (output.adaptive_sync_release || output.adaptive_sync_fallback ||
+                              desktop_.scene().adaptive_sync_pending(output.handle));
+}
+
+void OutputConfig::request_adaptive_sync(Output &output, bool enabled) {
+    output.adaptive_sync_requested = enabled;
+    output.adaptive_sync_rejected = false;
+    output.adaptive_sync_release = output.adaptive_sync_fallback = false;
+    auto &scene = desktop_.scene();
+    if (!output.adaptive_sync_supported.value_or(false) ||
+        !drm_.output_status(*output.handle, output.status)) {
+        scene.cancel_adaptive_sync(output.handle);
+        return;
+    }
+    if (output.status.settings.adaptive_sync == enabled) {
+        scene.cancel_adaptive_sync(output.handle);
+        return;
+    }
+    // A sleeping output keeps the setting for its wake without a commit.
+    if (!output.status.sleeping && !output.adaptive_sync_standalone &&
+        scene.request_adaptive_sync(output.handle, enabled)) {
+        return;
+    }
+    commit_adaptive_sync(output);
+}
+
+// A commit without a buffer blocks on KMS. Only the fallback uses it.
+bool OutputConfig::commit_adaptive_sync(Output &output) {
+    desktop_.scene().cancel_adaptive_sync(output.handle);
+    if (!drm_.output_status(*output.handle, output.status)) {
+        return false;
+    }
+    auto settings = output.status.settings;
+    if (settings.adaptive_sync == output.adaptive_sync_requested) {
+        return true;
+    }
+    settings.adaptive_sync = output.adaptive_sync_requested;
+    if (drm_.check_settings(*output.handle, settings) &&
+        drm_.apply_settings(*output.handle, settings)) {
+        drm_.output_status(*output.handle, output.status);
+        return true;
+    }
+    output.adaptive_sync_rejected = true;
+    return false;
+}
+
+void OutputConfig::defer(wl_event_source *&source, int delay_ms) {
+    auto *loop = desktop_.scene().event_loop();
+    if (delay_ms) {
+        if (!source && loop) {
+            source = wl_event_loop_add_timer(loop, release_adaptive_sync, this);
+        }
+        if (source && wl_event_source_timer_update(source, delay_ms) == 0) {
+            return;
+        }
+        release_adaptive_sync(this);
+    } else if (!source) {
+        source = loop ? wl_event_loop_add_idle(loop, settle_adaptive_sync, this) : nullptr;
+        if (!source) {
+            settle_adaptive_sync(this);
+        }
+    }
+}
+
+int OutputConfig::release_adaptive_sync(void *data) noexcept {
+    auto &self = *static_cast<OutputConfig *>(data);
+    for (auto &[id, output] : self.outputs_) {
+        if (!std::exchange(output.adaptive_sync_release, false) || !output.enabled) {
             continue;
         }
-        auto settings = output.status.settings;
-        settings.adaptive_sync = desired;
-        if (drm_.check_settings(*output.handle, settings) &&
-            drm_.apply_settings(*output.handle, settings)) {
-            drm_.output_status(*output.handle, output.status);
-        } else {
-            output.adaptive_sync_rejected = true;
+        if (self.adaptive_sync_ == AdaptiveSync::fullscreen &&
+            !self.desktop_.windows().has_fullscreen(id)) {
+            self.request_adaptive_sync(output, false);
+        }
+    }
+    return 0;
+}
+
+void OutputConfig::adaptive_sync_done(void *data, wlr_output *handle, bool applied) noexcept {
+    auto &self = *static_cast<OutputConfig *>(data);
+    if (auto *output = self.connected_output(handle); output && !applied) {
+        output->adaptive_sync_fallback = true;
+        // Both buffer commits were rejected. Skip them on later changes
+        // rather than drop two frames on every transition.
+        output->adaptive_sync_standalone = true;
+    }
+    // The frame handler is still committing; finish outside it.
+    self.defer(self.settle_, 0);
+}
+
+void OutputConfig::settle_adaptive_sync(void *data) noexcept {
+    auto &self = *static_cast<OutputConfig *>(data);
+    self.settle_ = nullptr;
+    for (auto &[id, output] : self.outputs_) {
+        if (std::exchange(output.adaptive_sync_fallback, false) && output.enabled) {
+            self.commit_adaptive_sync(output);
+        }
+    }
+    if (self.changed_) {
+        try {
+            self.changed_();
+        } catch (...) {
+            std::fputs("seaside: adaptive sync observer failed\n", stderr);
         }
     }
 }

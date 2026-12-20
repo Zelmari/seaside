@@ -347,6 +347,8 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl window toggle-always-on-top [ID]` | Toggle always-on-top for the focused window or the specified window ID |
 | `seasidectl night-light status` | Show the requested night light and the display's applied state |
 | `seasidectl night-light on` | Enable night light and save the preference |
+| `seasidectl adaptive-sync status` | Show the adaptive-sync mode and, per display, whether it is requested, applied or still pending |
+| `seasidectl adaptive-sync toggle` | Switch adaptive sync between `off` and the last mode other than `off` used in this session, including the one it started with, or `fullscreen` if there was none, and save it. `off`, `fullscreen` and `always` set a mode directly. The change applies on the display's next frame. |
 | `seasidectl settings` | Read editable values and the settings revision |
 | `seasidectl settings set power.profile balanced` | Save and apply a power profile. Use `system` to follow system policy. |
 | `seasidectl settings set idle.display_off_after_minutes 15` | Set the shared display idle timeout |

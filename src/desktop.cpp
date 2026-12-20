@@ -905,8 +905,8 @@ ResizeResult Desktop::resize(WindowId id, Direction direction, int distance) {
 }
 
 bool Desktop::action(const Action &action, std::uint8_t modifiers) noexcept {
-    if (action.kind == ActionKind::night_light || action.kind == ActionKind::exit ||
-        action.kind == ActionKind::exec) {
+    if (action.kind == ActionKind::night_light || action.kind == ActionKind::adaptive_sync ||
+        action.kind == ActionKind::exit || action.kind == ActionKind::exec) {
         return false;
     }
     (void)dispatch(action, modifiers);
@@ -987,6 +987,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         changed = windows_.toggle_always_on_top(id);
         break;
     case ActionKind::night_light:
+    case ActionKind::adaptive_sync:
     case ActionKind::media_play_pause:
     case ActionKind::media_previous:
     case ActionKind::media_next:
