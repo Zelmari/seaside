@@ -1,6 +1,7 @@
 #include "scene_bridge.hpp"
 
 #include "automation_seat_visibility.hpp"
+#include "cursor_generation.hpp"
 #include "layer_scene.hpp"
 #include "popup_grab.hpp"
 #include "popup_scene.hpp"
@@ -270,6 +271,7 @@ struct blocked_blur {
 // in every atomic commit, and the kernel rejects an asynchronous flip whose
 // cursor plane properties changed.
 struct cursor_plane {
+    uint64_t generation;
     const struct wlr_texture *texture;
     int x, y;
     int32_t hotspot_x, hotspot_y;
@@ -289,7 +291,9 @@ struct flip_layout {
 
 // Asynchronous presentation for the current tearing candidate. A rejected
 // flip falls back to a synchronized commit of the same buffer in the same
-// frame. Consecutive clean rejections back off.
+// frame. Consecutive clean rejections back off. The back-off belongs to the
+// output: a change of candidate clears only tried and failures, and only a
+// success or an output reconfiguration clears the back-off itself.
 struct tearing_attempts {
     bool tried;
     struct flip_layout layout; // of the last attempt
@@ -2099,15 +2103,18 @@ static void clear_output_blur(struct scene_output *output) {
     }
 }
 
-static cursor_plane cursor_plane_of(const struct wlr_output *output) {
+static cursor_plane cursor_plane_of(struct wlr_output *output) {
     const struct wlr_output_cursor *cursor = output->hardware_cursor;
+    // The generation counts every image set through Seaside, so an image
+    // replaced and restored between two commits is seen even when its new
+    // texture reuses the old address. The texture catches images set
+    // directly through wlroots.
+    const uint64_t generation = seaside_output_cursor_generation(output);
     if (!cursor || !cursor->enabled || !cursor->visible || !cursor->texture) {
-        return {};
+        return {generation, nullptr, 0, 0, 0, 0};
     }
-    // Each new image gets a new texture, allocated before the old one is
-    // destroyed. Two image changes between commits could reuse an address;
-    // that flip is then rejected and falls back within the frame.
-    return {cursor->texture, (int)cursor->x, (int)cursor->y, cursor->hotspot_x, cursor->hotspot_y};
+    return {generation,     cursor->texture,   (int)cursor->x,
+            (int)cursor->y, cursor->hotspot_x, cursor->hotspot_y};
 }
 
 static void output_commit(struct wl_listener *listener, void *data) noexcept {
@@ -2118,7 +2125,9 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
     if (event->state->committed &
         (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED |
          WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)) {
+        // A new configuration may accept what the old one rejected.
         view->tearing_window = 0;
+        view->tearing = {};
     }
     if (event->state->committed & (WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE |
                                    WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_TRANSFORM)) {
@@ -2519,7 +2528,12 @@ static void reject_async(struct scene_output *view, const flip_layout &layout, u
     tearing.tried = true;
     tearing.layout = layout;
     view->render_status.tearing_reason = tearing_rejected;
-    if (transient || ++tearing.failures < tearing_failure_limit) {
+    // Once a back-off is in force, every rejection until the next success
+    // re-arms it, even for a new candidate. Candidates come and go with
+    // overlays, drag icons and render locks; without this each return would
+    // cost several rejected commits on a driver that never accepts one.
+    const bool backed_off = tearing.backoff_ns != 0;
+    if (!backed_off && (transient || ++tearing.failures < tearing_failure_limit)) {
         return;
     }
     tearing.backoff_ns =
@@ -2645,8 +2659,11 @@ static bool commit_frame(struct scene_output *view) {
         const uint64_t candidate = blur ? 0 : tearing_candidate(view);
         if (candidate != view->tearing_window) {
             view->tearing_window = candidate;
-            view->tearing = {};
-            view->render_status.tearing_reason = nullptr;
+            view->tearing.tried = false;
+            view->tearing.failures = 0;
+            if (now >= view->tearing.retry_after_ns) {
+                view->render_status.tearing_reason = nullptr;
+            }
         }
         const bool backing_off = candidate && now < view->tearing.retry_after_ns;
         if (backing_off) {
@@ -2673,9 +2690,13 @@ static bool commit_frame(struct scene_output *view) {
             // effects. Present the same buffer synchronized in this frame
             // rather than render it again on the next one.
             observe_commit(view, &state, scanout, false, true);
-            reject_async(view, layout, now);
             state.tearing_page_flip = async = false;
             committed = wlr_output_commit_state(output, &state);
+            // When the synchronized commit fails too, the state itself was
+            // bad. Do not count that against asynchronous presentation.
+            if (committed) {
+                reject_async(view, layout, now);
+            }
         }
     }
     observe_commit(view, &state, scanout, committed, async);
@@ -3082,6 +3103,10 @@ seaside_scene_get_render_status(const struct seaside_scene_bridge *scene,
     }
     if (status.tearing == SEASIDE_OUTPUT_UNSUPPORTED) {
         status.tearing_reason = "backend has no asynchronous page flips";
+    } else if (status.tearing_reason == tearing_backing_off &&
+               monotonic_ns() >= view->tearing.retry_after_ns) {
+        // The back-off has run out; the next frame will try again.
+        status.tearing_reason = tearing_rejected;
     }
     return status;
 }

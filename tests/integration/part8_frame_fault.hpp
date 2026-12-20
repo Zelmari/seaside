@@ -11,6 +11,9 @@ struct part8_async_model {
     struct wlr_output *output;
     // Reject the next `reject_next` asynchronous commits whatever their state.
     unsigned reject_next;
+    // Reject the next `reject_sync_next` synchronized commits, as for a
+    // buffer the plane cannot show at all.
+    unsigned reject_sync_next;
     // Reject every asynchronous commit: an unsupported kernel or driver.
     bool reject_all;
     // The kernel rejects an asynchronous flip whose cursor plane properties

@@ -167,6 +167,67 @@ bool check_capability(bool atomic, bool atomic_cap, bool legacy_cap, bool expect
     return true;
 }
 
+bool check_candidate_flaps() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    bool tried = false;
+    part8_async.reject_all = true;
+    CHECK(fixture->reset_candidate());
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(attempt(*fixture, &tried, &frame) && tried);
+    }
+    // Ten candidate changes over three seconds, as overlays or render locks
+    // come and go. The back-off of 250, 500 and 1000 ms survives each change,
+    // so only the frames after it runs out try again.
+    const unsigned rejected = part8_async.rejected;
+    for (unsigned flap = 0; flap < 10; ++flap) {
+        TearingFixture::advance_clock(300 * MS);
+        CHECK(fixture->reset_candidate() && present(*fixture, &frame) && !frame.late);
+    }
+    fprintf(stderr, "candidate flaps: %u rejections\n", part8_async.rejected - rejected);
+    CHECK(part8_async.rejected - rejected <= 3);
+    return true;
+}
+
+bool check_cursor_restored() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    bool tried = false;
+    for (unsigned round = 0; round < 20; ++round) {
+        CHECK(attempt(*fixture, &tried, &frame) && tried && frame.async);
+        // Replaced and restored between two frames: the plane still changed,
+        // and the new texture may sit at the old address.
+        CHECK(fixture->hide_cursor(true) && fixture->hide_cursor(false));
+        CHECK(attempt(*fixture, &tried, &frame) && !tried);
+    }
+    CHECK(part8_async.rejected == 0);
+    return true;
+}
+
+bool check_failed_fallback_not_charged() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    bool tried = false;
+    // Compose every frame, so the failed commit's retry keeps the same
+    // render path and buffer layout and cannot count as transient.
+    seaside_scene_set_render_policy(fixture->scene(), false, true, false, 4500);
+    wlr_output_lock_attach_render(fixture->output(), true);
+    CHECK(present(*fixture, &frame) && frame.async);
+    // Both commits of the first attempt fail; that is not the flip's fault.
+    // The retry and the next frame are clean rejections.
+    part8_async.reject_next = 3;
+    part8_async.reject_sync_next = 1;
+    CHECK(present(*fixture, &frame) && frame.builds == 2);
+    CHECK(present(*fixture, &frame) && !frame.async);
+    // Two clean failures so far: async is still tried and now succeeds.
+    CHECK(attempt(*fixture, &tried, &frame) && tried && frame.async);
+    wlr_output_lock_attach_render(fixture->output(), false);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -175,6 +236,9 @@ int main() {
     ok &= check_backoff();
     ok &= check_cursor_frames();
     ok &= check_synchronized_state();
+    ok &= check_candidate_flaps();
+    ok &= check_cursor_restored();
+    ok &= check_failed_fallback_not_charged();
     ok &= check_subsurface_hint();
     ok &= check_drag_icon();
     // wlroots checks only the cap of the interface it uses.

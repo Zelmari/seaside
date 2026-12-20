@@ -1,5 +1,6 @@
 #include "tearing_fixture.hpp"
 
+#include "cursor_generation.hpp"
 #include "scene_bridge.hpp"
 #include "server.hpp"
 #include "tearing-control-v1-client-protocol.h"
@@ -442,7 +443,7 @@ bool TearingFixture::State::create_cursor() noexcept {
     CHECK(cursor_image && cursor_hidden);
     cursor = wlr_output_cursor_create(output);
     CHECK(cursor && wlr_output_cursor_move(cursor, cursor_x, 20) &&
-          wlr_output_cursor_set_buffer(cursor, cursor_image, 1, 1));
+          seaside_output_cursor_set_buffer(cursor, cursor_image, 1, 1));
     CHECK(output->hardware_cursor == cursor);
     return true;
 }
@@ -590,7 +591,7 @@ bool TearingFixture::move_cursor() noexcept {
 }
 
 bool TearingFixture::hide_cursor(bool hidden) noexcept {
-    CHECK(wlr_output_cursor_set_buffer(
+    CHECK(seaside_output_cursor_set_buffer(
         state_->cursor, hidden ? state_->cursor_hidden : state_->cursor_image, 1, 1));
     part8_async.cursor_dirty = true;
     return true;

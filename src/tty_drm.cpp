@@ -1,5 +1,6 @@
 
 #include "tty_drm.hpp"
+#include "cursor_generation.hpp"
 #include "cursor_layout.hpp"
 #include "wlr_compat.hpp"
 
@@ -1055,10 +1056,11 @@ static bool stage_cursor_buffer(struct tty_output *view, struct wlr_buffer *buff
     if (!view->owner->fixture_mode && scale != 1.0) {
         struct cursor_buffer *scaled = scale_cursor_buffer(buffer, scale);
         if (scaled) {
-            const bool displayed = wlr_output_cursor_set_buffer(view->cursor, &scaled->base,
-                                                                (int32_t)ceil(hotspot_x * scale),
-                                                                (int32_t)ceil(hotspot_y * scale)) &&
-                                   has_hardware_cursor(view);
+            const bool displayed =
+                seaside_output_cursor_set_buffer(view->cursor, &scaled->base,
+                                                 (int32_t)ceil(hotspot_x * scale),
+                                                 (int32_t)ceil(hotspot_y * scale)) &&
+                has_hardware_cursor(view);
             wlr_buffer_drop(&scaled->base);
             if (displayed) {
                 return true;
@@ -1066,7 +1068,7 @@ static bool stage_cursor_buffer(struct tty_output *view, struct wlr_buffer *buff
         }
     }
     return buffer->width >= scale && buffer->height >= scale &&
-           wlr_output_cursor_set_buffer(view->cursor, buffer, hotspot_x, hotspot_y) &&
+           seaside_output_cursor_set_buffer(view->cursor, buffer, hotspot_x, hotspot_y) &&
            has_hardware_cursor(view);
 }
 

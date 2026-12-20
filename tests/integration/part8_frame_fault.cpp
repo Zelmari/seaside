@@ -28,6 +28,9 @@ static bool commit_async_model(struct wlr_output *output, const struct wlr_outpu
             return false;
         }
         accepted.tearing_page_flip = false;
+    } else if (model.reject_sync_next) {
+        model.reject_sync_next--;
+        return false;
     }
     if (!__real_wlr_output_commit_state(output, &accepted)) {
         return false;
