@@ -103,7 +103,7 @@ int main() {
         emit(name, "async_presents", result.async_presents, "count", "higher");
         emit(name, "rerendered_frames", result.rerendered, "count", "lower");
         emit(name, "late_frame_done", result.late, "count", "lower");
-        emit(name, "commits_per_frame", (double)result.attempts / result.presented, "count",
+        emit(name, "commits_per_frame", (double)result.attempts / result.presented, "ratio",
              "lower");
     }
     return EXIT_SUCCESS;
