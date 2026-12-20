@@ -124,9 +124,11 @@ object per metric:
 {"bench":"<topic>","metric":"<snake_case>","value":12.5,"unit":"us","better":"lower"}
 ```
 
-`bench` matches the executable's topic and `better` is `lower` or `higher`.
-Metrics with the unit `count` are deterministic integers. A timing is a
-median that the benchmark computes itself. Diagnostics go to standard error.
+`bench` matches the executable's topic. `better` is `lower` or `higher`, or
+`none` for an informational value such as the scheduling priority obtained.
+Metrics with the unit `count` are integers and should be deterministic. A
+timing is a median that the benchmark computes itself. Diagnostics go to
+standard error.
 
 ```sh
 tools/bench --build-dir build
@@ -137,7 +139,10 @@ The first command runs each benchmark five times on one CPU and prints the
 median, minimum and maximum of every metric. The second runs both builds in
 alternating order each round and gives each metric a verdict. Any change in a
 count against its direction is `worse`. A timing is `worse` or `better` only
-when its median changes by more than `--noise` percent (default 5). Use
+when its median changes by more than `--noise` percent (default 5). A count
+that varied between rounds is listed in a warning and judged like a timing.
+A timing with a zero baseline and a nonzero candidate is `incomparable`, and
+a `none` metric is shown as `info` and never fails a comparison. Use
 `--format markdown` for pull request descriptions and `--fail-on-worse` to
 exit with status 1 on any regression. A crash, timeout or malformed line is
 reported and gives exit status 2. `tools/bench --help` lists every option.
