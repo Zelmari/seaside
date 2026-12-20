@@ -793,6 +793,17 @@ test('part8-scanout-release', scanout_release, suite: ['integration', 'part8'], 
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
 )
 
+feedback_debounce = executable(
+  'seaside-feedback-debounce', 'tests/integration/feedback_debounce.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, libdrm],
+  link_args: ['-Wl,--wrap=wlr_scene_output_build_state'],
+  link_with: core, install: false,
+)
+test('part8-feedback-debounce', feedback_debounce, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
+
 appearance_tests = executable(
   'seaside-appearance-tests',
   ['tests/unit/render_assets_test.cpp', 'tests/integration/part6_appearance.cpp',
