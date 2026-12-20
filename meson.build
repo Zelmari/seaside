@@ -498,7 +498,7 @@ session_foundation = static_library(
   'seaside-session-foundation',
   ['src/media_playback.cpp', 'src/session_activation.cpp', 'src/session_bus.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
-   'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
+   'src/startup_gate.cpp', 'src/satellite.cpp', 'src/loop_scheduling.cpp', bridge_paths],
   include_directories: include_directories('src'),
   dependencies: [systemd, pipewire, wayland_server, threads, xau, nlohmann_json],
   install: false,
@@ -1011,6 +1011,15 @@ server_loop_tests = executable(
 )
 test('part3-server-loop', server_loop_tests, suite: ['unit', 'part3'], timeout: 30,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '2.1,3,12.2b'},
+)
+loop_scheduling_tests = executable(
+  'seaside-loop-scheduling-tests', 'tests/unit/loop_scheduling_test.cpp',
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [systemd, threads, gtest],
+  link_with: session_foundation, install: false,
+)
+test('part3-loop-scheduling', loop_scheduling_tests, suite: ['unit', 'part3'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3,12.2b'},
 )
 # Event-loop wake-up delay, idle and with every CPU busy; run with
 # `meson test --benchmark loop-wakeup`. JSON lines on stdout.
