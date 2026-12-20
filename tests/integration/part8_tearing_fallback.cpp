@@ -131,6 +131,27 @@ bool check_synchronized_state() {
     return true;
 }
 
+bool check_subsurface_hint() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    TearingFixture::Frame frame{};
+    // The root's hint is now vsync; the subsurface asks for async.
+    CHECK(fixture->add_async_subsurface() && present(*fixture, &frame) && frame.async);
+    return true;
+}
+
+bool check_drag_icon() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture && fixture->add_output());
+    TearingFixture::Frame frame{};
+    // A drag icon on the other output leaves this one tearing.
+    CHECK(fixture->show_drag_icon(68, 4) && present(*fixture, &frame) && frame.async);
+    // One over this output still synchronizes it.
+    CHECK(fixture->show_drag_icon(4, 4) && present(*fixture, &frame) && !frame.async);
+    CHECK(fixture->hide_drag_icon() && present(*fixture, &frame) && frame.async);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -139,8 +160,12 @@ int main() {
     ok &= check_backoff();
     ok &= check_cursor_frames();
     ok &= check_synchronized_state();
+    ok &= check_subsurface_hint();
+    ok &= check_drag_icon();
     if (ok) {
-        puts("tearing fallback PASS same-frame=yes backoff=250ms..8s cursor=sync state=sync");
+        puts("tearing fallback PASS same-frame=yes backoff=250ms..8s cursor=sync "
+             "state=sync "
+             "subsurface-hint=yes drag-icon=per-output");
     }
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

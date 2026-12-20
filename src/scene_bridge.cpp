@@ -2183,11 +2183,39 @@ static enum seaside_output_support tearing_support(struct wlr_output *output) {
     return known_atomic && known_legacy ? SEASIDE_OUTPUT_UNSUPPORTED : SEASIDE_OUTPUT_UNKNOWN;
 }
 
+static void find_async_hint(struct wlr_surface *surface, int, int, void *data) noexcept {
+    auto *found = static_cast<std::pair<struct wlr_tearing_control_manager_v1 *, bool> *>(data);
+    found->second |= surface->mapped &&
+                     wlr_tearing_control_manager_v1_surface_hint_from_surface(
+                         found->first, surface) == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC;
+}
+
+static bool view_requests_async(const struct seaside_scene_bridge *scene,
+                                const struct scene_view *view) {
+    // Wine's Wayland driver presents Vulkan on a subsurface, so look at the
+    // whole surface tree for the hint, not just the root.
+    std::pair<struct wlr_tearing_control_manager_v1 *, bool> found{scene->tearing, false};
+    wlr_surface_for_each_surface(view->toplevel->base->surface, find_async_hint, &found);
+    return found.second;
+}
+
+static void find_drag_icon(struct wlr_scene_buffer *buffer, int, int, void *data) noexcept {
+    auto *found = static_cast<std::pair<const struct wlr_scene_output *, bool> *>(data);
+    found->second |= (buffer->WLR_PRIVATE.active_outputs >> found->first->WLR_PRIVATE.index) & 1;
+}
+
+static bool drag_icon_on(const struct seaside_scene_bridge *scene,
+                         const struct wlr_scene_output *output) {
+    std::pair<const struct wlr_scene_output *, bool> found{output, false};
+    wlr_scene_node_for_each_buffer(&scene->drag_icons->node, find_drag_icon, &found);
+    return found.second;
+}
+
 static uint64_t tearing_candidate(const struct scene_output *output) {
     const struct seaside_scene_bridge *scene = output->owner;
     if (!scene->allow_tearing || output->lut_request != LutRequest::clean ||
         output->render_status.tearing == SEASIDE_OUTPUT_UNSUPPORTED ||
-        output->banner->node.enabled || !wl_list_empty(&scene->drag_icons->children) ||
+        output->banner->node.enabled || drag_icon_on(scene, output->viewport) ||
         seaside_layer_scene_has_overlay(scene->layers, output->viewport->output) ||
         output->viewport->output->attach_render_locks > (scene->direct_scanout ? 0 : 1)) {
         return 0;
@@ -2201,10 +2229,7 @@ static uint64_t tearing_candidate(const struct scene_output *output) {
             top = view;
         }
     }
-    if (top && top->placement.fullscreen &&
-        wlr_tearing_control_manager_v1_surface_hint_from_surface(scene->tearing,
-                                                                 top->toplevel->base->surface) ==
-            WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC) {
+    if (top && top->placement.fullscreen && view_requests_async(scene, top)) {
         return top->id;
     }
     return 0;
