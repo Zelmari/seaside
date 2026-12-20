@@ -1016,7 +1016,7 @@ test('part3-server-loop', server_loop_tests, suite: ['unit', 'part3'], timeout: 
 loop_scheduling_tests = executable(
   'seaside-loop-scheduling-tests', 'tests/unit/loop_scheduling_test.cpp',
   include_directories: include_directories('src', 'tests/unit'),
-  dependencies: [systemd, threads, gtest],
+  dependencies: [systemd, wayland_server, threads, gtest],
   link_with: session_foundation, install: false,
 )
 test('part3-loop-scheduling', loop_scheduling_tests, suite: ['unit', 'part3'], timeout: 30,

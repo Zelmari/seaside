@@ -1657,11 +1657,16 @@ run_session(seaside::LoadedConfig config, seaside::Wallpaper wallpaper, seaside:
     }
     // The renderer and first outputs are up, so their start-up work does not
     // count against the real-time CPU-time limit. Threads that exist already
-    // keep their policy; later threads and children start at SCHED_OTHER.
-    const auto scheduling = seaside::configure_loop_scheduling();
+    // keep their policy; later threads and children start at SCHED_OTHER. An
+    // rtkit request completes on the loop and never holds startup.
     const char *gpu_priority = seaside_wlr_renderer_priority((*server)->renderer());
-    std::fprintf(stderr, "seaside: %s; gpu priority %s\n", seaside::describe(scheduling).c_str(),
-                 gpu_priority ? gpu_priority : "unknown");
+    const auto scheduling =
+        seaside::start_loop_scheduling(wl_display_get_event_loop((*server)->display()),
+                                       [gpu_priority](const seaside::LoopScheduling &outcome) {
+                                           std::fprintf(stderr, "seaside: %s; gpu priority %s\n",
+                                                        seaside::describe(outcome).c_str(),
+                                                        gpu_priority ? gpu_priority : "unknown");
+                                       });
     const bool dispatched = (*server)->run().has_value();
     auto result = session.shut_down();
     if (!dispatched) {
