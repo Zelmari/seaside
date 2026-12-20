@@ -1061,6 +1061,14 @@ test(
   suite: 'runner',
   timeout: 90,
 )
+test(
+  'bench-runner',
+  python,
+  args: files('tests/runner/test_bench.py'),
+  env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '12.2b'},
+  suite: 'runner',
+  timeout: 60,
+)
 test('drm-capability-observation', drm_probe, suite: 'hardware', timeout: 10, is_parallel: false)
 test(
   'drm-probe-contract',

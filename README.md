@@ -82,6 +82,17 @@ On Fedora's KMS console, start Seaside with `kmscon-launch-gui seaside`.
 In VirtualBox with 3D acceleration disabled, launch with
 `WLR_RENDERER=pixman seaside`. [Startup help](Specification/USER_GUIDE.md#start-and-exit)
 
+## Benchmarks
+
+The `seaside-bench-*` programs measure CPU cost and event counts of
+compositor paths in a headless session. They do not measure display latency,
+which needs real hardware. After a build, run `tools/bench --build-dir build`,
+or compare two builds with
+`tools/bench --baseline build-main --candidate build`.
+[Benchmark contract](Specification/CONTRIBUTING.md#benchmarks)
+
+<!-- bench-results -->
+
 ## Find what you need
 
 - [Troubleshoot startup, output, or capture](Specification/USER_GUIDE.md#troubleshoot)
