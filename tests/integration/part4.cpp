@@ -1,3 +1,4 @@
+#include "alpha-modifier-v1-client-protocol.h"
 #include "automation.hpp"
 #include "desktop.hpp"
 #include "ext-image-capture-source-v1-client-protocol.h"
@@ -37,6 +38,7 @@
 #include <fstream>
 #include <functional>
 #include <linux/input-event-codes.h>
+#include <map>
 #include <memory>
 #include <png.h>
 #include <poll.h>
@@ -223,6 +225,7 @@ struct Client {
     wl_compositor *compositor = nullptr;
     wl_subcompositor *subcompositor = nullptr;
     wp_viewporter *viewporter = nullptr;
+    wp_alpha_modifier_v1 *alpha_modifier = nullptr;
     wp_linux_drm_syncobj_manager_v1 *sync_manager = nullptr;
     wl_shm *shm = nullptr;
     xdg_wm_base *shell = nullptr;
@@ -257,6 +260,8 @@ struct Client {
     std::uint32_t depressed_modifiers = 0;
     unsigned seat_globals = 0;
     unsigned seat_index = 1;
+    std::vector<std::string> interfaces;
+    std::map<std::string, std::uint32_t, std::less<>> versions;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
     Configure pending;
@@ -459,7 +464,12 @@ const xdg_wm_base_listener shell_listener{.ping = ping};
 void global(void *data, wl_registry *registry, std::uint32_t name, const char *interface,
             std::uint32_t version) {
     auto &client = *static_cast<Client *>(data);
-    if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
+    client.interfaces.emplace_back(interface);
+    client.versions[interface] = version;
+    if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
+        client.alpha_modifier = static_cast<wp_alpha_modifier_v1 *>(
+            wl_registry_bind(registry, name, &wp_alpha_modifier_v1_interface, 1));
+    } else if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
         client.compositor = static_cast<wl_compositor *>(
             wl_registry_bind(registry, name, &wl_compositor_interface,
                              std::min(version, client.compositor_version)));
@@ -2292,8 +2302,9 @@ struct LayerSeat : seaside::TtyInputObserver {
         fixture.scene.set_input_popup(popup, surface, cursor);
     }
 
-    bool start() {
-        auto created = seaside::TtyInput::create(fixture.backend, *this, {.pointer_targets = true});
+    bool start(bool client_cursor = false) {
+        auto created = seaside::TtyInput::create(
+            fixture.backend, *this, {.pointer_targets = true, .client_cursor = client_cursor});
         if (!created || !(*created)->enable_keyboard(fixture.display)) {
             return false;
         }
@@ -4555,6 +4566,46 @@ bool run_ordinary_focus_placement(const Fixture &fixture) {
     return true;
 }
 
+// A plane cannot apply a surface's alpha multiplier, so a translucent
+// fullscreen surface is composed over the black background, not scanned out.
+bool run_fullscreen_alpha(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    auto left = fixture.output();
+    REQUIRE(left);
+    auto *left_output = part3_output_handle(left.get());
+    REQUIRE(desktop.add_output(left_output, "left", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client game;
+    REQUIRE(connection.connect(game) && game.alpha_modifier && connection.open(game));
+    REQUIRE(connection.attach(game, 70, 50, true, red));
+    const auto game_id = desktop.keyboard_window();
+    REQUIRE(game_id);
+    REQUIRE(
+        desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0, game_id).value_or(false));
+    REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
+    REQUIRE(connection.attach_configured(game, red));
+    part3_output_allow_scanout(left.get());
+    const auto presented_as = [&](std::string_view mode) {
+        return connection.wait(
+            game, [&] { return scene.render_status(left_output).presentation_mode == mode; });
+    };
+    REQUIRE(presented_as("scanout"));
+    auto *alpha = wp_alpha_modifier_v1_get_surface(game.alpha_modifier, game.surface);
+    REQUIRE(alpha);
+    wp_alpha_modifier_surface_v1_set_multiplier(alpha, UINT32_MAX / 2);
+    REQUIRE(connection.attach_configured(game, red));
+    REQUIRE(presented_as("composed"));
+    wp_alpha_modifier_surface_v1_set_multiplier(alpha, UINT32_MAX);
+    REQUIRE(connection.attach_configured(game, red));
+    REQUIRE(presented_as("scanout"));
+    wp_alpha_modifier_surface_v1_destroy(alpha);
+    desktop.remove_output(left_output);
+    return true;
+}
+
 bool run_window_stacking(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -5117,6 +5168,44 @@ std::optional<seaside::Resolution> read_solid_png(const std::filesystem::path &f
         }
     }
     return seaside::Resolution{static_cast<int>(image.width), static_cast<int>(image.height)};
+}
+
+// Every global on the isolated-workspace allow-list is one Seaside creates.
+bool run_workspace_globals(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture);
+    REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start(true));
+    Connection connection(fixture.display);
+    Client app;
+    REQUIRE(connection.connect_background(app, 2, [](auto) {}));
+    // The software renderer has no DRM device for DMA-BUF and explicit sync.
+    const bool drm = wlr_renderer_get_drm_fd(fixture.renderer) >= 0;
+    for (const auto name : seaside::ordinary_app_globals()) {
+        if (!drm && (name == "zwp_linux_dmabuf_v1" || name == "wp_linux_drm_syncobj_manager_v1")) {
+            continue;
+        }
+        if (std::ranges::find(app.interfaces, name) == app.interfaces.end()) {
+            std::fprintf(stderr, "Workspace client is not offered %.*s\n",
+                         static_cast<int>(name.size()), name.data());
+            return false;
+        }
+    }
+    // Ordinary clients see the same protocol additions.
+    Client ordinary;
+    REQUIRE(connection.connect(ordinary));
+    for (const std::string_view name : {"wp_single_pixel_buffer_manager_v1",
+                                        "wp_tearing_control_manager_v1", "wp_alpha_modifier_v1"}) {
+        REQUIRE(std::ranges::find(ordinary.interfaces, name) != ordinary.interfaces.end());
+    }
+    // Versions whose additions Seaside honours.
+    REQUIRE(ordinary.versions.at("xdg_wm_base") == 7);
+    REQUIRE(ordinary.versions.at("wp_cursor_shape_manager_v1") == 2);
+    fixture.desktop.remove_output(part3_output_handle(output.get()));
+    return true;
 }
 
 bool run_background_acceptance(const Fixture &fixture) {
@@ -6214,6 +6303,7 @@ int main(int argc, char **argv) {
         tiled.window.border_width = 0;
         config.window.tiling = false;
         return run_fixture(config, run_workspace_launch) &&
+                       run_fixture(config, run_workspace_globals) &&
                        run_fixture(tiled, run_hidden_tile_configures)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
@@ -6324,6 +6414,7 @@ int main(int argc, char **argv) {
         auto scrolling = config;
         scrolling.window.layout = seaside::Layout::scrolling;
         return run_fixture(config, run_ordinary_focus_placement) &&
+                       run_fixture(config, run_fullscreen_alpha) &&
                        run_fixture(config, run_window_stacking) &&
                        run_fixture(scrolling, run_window_stacking)
                    ? EXIT_SUCCESS

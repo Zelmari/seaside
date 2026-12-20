@@ -39,6 +39,7 @@ extern "C" {
 #include <wlr/backend/drm.h>
 #include <wlr/backend/headless.h>
 #include <wlr/config.h>
+#include <wlr/version.h>
 #if WLR_HAS_GLES2_RENDERER
 #include <GLES2/gl2.h>
 #include <wlr/render/egl.h>
@@ -310,6 +311,30 @@ struct tearing_attempts {
     uint64_t backoff_ns, retry_after_ns;
 };
 
+/* Time-based state for wlroots' scanout-format feedback debounce; see
+ * settle_feedback. Seaside reads and writes the scene output's private
+ * dmabuf_feedback_debounce counter, whose settled value is
+ * DMABUF_FEEDBACK_DEBOUNCE_FRAMES in types/scene/wlr_scene.c. Both are
+ * internals of the vendored release: recheck them when it changes. */
+static_assert(WLR_VERSION_NUM == ((0 << 16) | (20 << 8) | 2),
+              "Recheck DMABUF_FEEDBACK_DEBOUNCE_FRAMES and wlr_scene_output's private "
+              "dmabuf_feedback_debounce counter for this wlroots release");
+constexpr uint8_t feedback_settled_frames = 30;
+static_assert(sizeof(wlr_scene_output::WLR_PRIVATE.dmabuf_feedback_debounce) == 1,
+              "wlroots changed the scene's feedback debounce counter");
+// Into scanout: after 30 frames or 100 ms, whichever comes first, so a game
+// settles at least as fast as before. Out of it: after 500 ms, at least 30
+// frames, so a brief overlay at a high refresh rate does not flip a format.
+constexpr uint64_t feedback_enter_ns = 100'000'000;
+constexpr uint64_t feedback_leave_ns = 500'000'000;
+constexpr uint64_t feedback_frame_cap_ns = feedback_leave_ns / feedback_settled_frames;
+struct feedback_debounce {
+    uint64_t last_ns;
+    uint64_t progress_ns;
+    unsigned progress_frames;
+    bool scanout;
+};
+
 struct scene_output {
     struct seaside_scene_bridge *owner;
     struct wlr_scene_output *viewport;
@@ -349,6 +374,7 @@ struct scene_output {
     // An adaptive-sync change waiting for the next buffer commit.
     LutRequest sync_request;
     bool sync_enabled;
+    struct feedback_debounce feedback;
 };
 static_assert(std::is_standard_layout_v<scene_output>);
 
@@ -821,14 +847,14 @@ static void update_projected_feedback(struct projected_surface *p, struct wlr_sc
         return;
     }
     // wlroots 0.20's scene learns candidate status even when the current
-    // client format fails scanout. Use its settled recommendation so that
-    // such a client can switch formats and transient overlays don't flap it.
-    constexpr int settled_scanout_frames = 30;
+    // client format fails scanout. Use its settled recommendation, which
+    // settle_feedback paces by time, so that such a client can switch formats
+    // and transient overlays don't flap it.
     const auto frames = output->WLR_PRIVATE.dmabuf_feedback_debounce;
-    if (frames < settled_scanout_frames && (frames > 0 || direct_scanout)) {
+    if (frames < feedback_settled_frames && (frames > 0 || direct_scanout)) {
         return;
     }
-    auto *scanout = frames >= settled_scanout_frames ? output->output : nullptr;
+    auto *scanout = frames >= feedback_settled_frames ? output->output : nullptr;
     if (!p->sent_feedback || p->feedback_output != scanout) {
         p->sent_feedback = send_buffer_feedback(p, output->output->renderer, scanout);
         p->feedback_output = scanout;
@@ -2754,6 +2780,50 @@ static bool commit_front(struct scene_output *view, bool blur) {
     return true;
 }
 
+/* wlroots debounces scanout-format feedback by counting frames, 30 of them
+ * (DMABUF_FEEDBACK_DEBOUNCE_FRAMES in types/scene/wlr_scene.c). That is 500 ms
+ * at 60 Hz but 83 ms at 360 Hz, so at high refresh rates a brief overlay flips
+ * a fullscreen client's buffer format and back. Keep the counter's meaning,
+ * 0 for settled composition, 30 for settled scanout and anything between for
+ * no change, but decide the change here. Frames that disagree with the
+ * settled state advance a change, by one frame and by their duration capped
+ * at one 60 Hz frame; frames that agree take it back. Entering scanout takes
+ * 30 frames or 100 ms; leaving it takes 500 ms. */
+static void settle_feedback(struct scene_output *view, uint8_t before) {
+    auto &counter = view->viewport->WLR_PRIVATE.dmabuf_feedback_debounce;
+    // The scene moved the counter up for a scanout candidate and down
+    // otherwise, saturating at 0 and 30.
+    const bool candidate =
+        counter > before || (counter == before && before == feedback_settled_frames);
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return;
+    }
+    const uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+    auto &debounce = view->feedback;
+    const uint64_t elapsed = std::min(now_ns - debounce.last_ns, feedback_frame_cap_ns);
+    debounce.last_ns = now_ns;
+    if (candidate != debounce.scanout) {
+        debounce.progress_ns += elapsed;
+        ++debounce.progress_frames;
+        const bool settled = candidate ? debounce.progress_frames >= feedback_settled_frames ||
+                                             debounce.progress_ns >= feedback_enter_ns
+                                       : debounce.progress_ns >= feedback_leave_ns;
+        if (settled) {
+            debounce.scanout = candidate;
+            debounce.progress_ns = 0;
+            debounce.progress_frames = 0;
+        }
+    } else {
+        debounce.progress_ns -= std::min(debounce.progress_ns, elapsed);
+        debounce.progress_frames -= std::min(debounce.progress_frames, 1u);
+    }
+    const bool changing = debounce.progress_ns || debounce.progress_frames;
+    counter = changing           ? feedback_settled_frames / 2
+              : debounce.scanout ? feedback_settled_frames
+                                 : 0;
+}
+
 static bool commit_frame(struct scene_output *view) {
     struct wlr_scene_output *scene_output = view->viewport;
     struct wlr_output *output = scene_output->output;
@@ -2826,6 +2896,9 @@ static bool commit_frame(struct scene_output *view) {
     const bool scanout =
         built && state.buffer &&
         (!output->swapchain || !wlr_swapchain_has_buffer(output->swapchain, state.buffer));
+    if (built) {
+        settle_feedback(view, debounce);
+    }
     if (built && debounce && !scene_output->WLR_PRIVATE.dmabuf_feedback_debounce &&
         view->owner->scene->linux_dmabuf_v1) {
         wlr_scene_output_for_each_buffer(scene_output, refresh_composition_feedback, scene_output);
@@ -3159,7 +3232,7 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
         wlr_scene_node_destroy(&scene->scene->tree.node);
         return nullptr;
     }
-    scene->shell = wlr_xdg_shell_create(display, 6);
+    scene->shell = wlr_xdg_shell_create(display, 7);
     if (!scene->shell) {
         wlr_scene_node_destroy(&scene->scene->tree.node);
         return nullptr;

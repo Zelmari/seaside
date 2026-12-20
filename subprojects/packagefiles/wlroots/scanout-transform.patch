@@ -213,7 +213,7 @@
  	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
  	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
  		return SCANOUT_INELIGIBLE;
-@@ -2112,6 +2101,17 @@
+@@ -2112,6 +2101,19 @@
  			buffer->color_range == WLR_COLOR_RANGE_FULL;
  
  	if (!(is_color_repr_none || is_color_repr_identity_full)) {
@@ -227,11 +227,13 @@
 +			buffer->primary_output == scene_output && scene_output->scene->scanout_transform_surface) {
 +		*transform_candidate = scene_output->scene->scanout_transform_surface(buffer);
 +	}
-+	if (force_composition || buffer->transform != data->transform) {
++	// The plane would show the buffer without its alpha multiplier.
++	if (force_composition || buffer->opacity != 1 ||
++			buffer->transform != data->transform) {
  		return SCANOUT_INELIGIBLE;
  	}
  
-@@ -2443,9 +2443,11 @@
+@@ -2443,9 +2445,11 @@
  	// - There are no color transforms that need to be applied
  	// - Damage highlight debugging is not enabled
  	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
@@ -244,7 +246,7 @@
  	}
  
  	if (scanout_result == SCANOUT_INELIGIBLE) {
-@@ -2458,6 +2460,9 @@
+@@ -2458,6 +2462,9 @@
  		// scanout dmabuf feedback
  		scene_output->dmabuf_feedback_debounce++;
  	}

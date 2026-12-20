@@ -113,7 +113,8 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
                     'staging/content-type/content-type-v1',
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
-                    'unstable/xdg-decoration/xdg-decoration-unstable-v1']
+                    'unstable/xdg-decoration/xdg-decoration-unstable-v1',
+                    'staging/alpha-modifier/alpha-modifier-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
   header = custom_target(
@@ -323,6 +324,17 @@ capture_test = executable(
   link_with: [capture_foundation, core], install: false,
 )
 test('part11-blur-sync-recovery', capture_test, args: ['blur-recovery'], suite: ['integration', 'part11'], timeout: 10)
+window_capture_pacing = executable(
+  'seaside-window-capture-pacing',
+  ['tests/integration/window_capture_pacing.cpp', xdg_shell_client_header, xdg_shell_private_code],
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
+  link_with: core, install: false,
+)
+test('part3-window-capture-pacing', window_capture_pacing, suite: ['integration', 'part3'],
+  timeout: 20, env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3.1,7'},
+)
 test('part3-output-capture', capture_test, suite: ['integration', 'part3'], timeout: 25,
   env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3.1,7,12.2b'},
 )
@@ -611,6 +623,15 @@ ipc_tests = executable(
 test('part6-ipc', ipc_tests, suite: ['unit', 'part6', 'part9'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
 )
+bench_loop_hold = executable(
+  'seaside-bench-loop-hold',
+  ['tests/bench/loop_hold.cpp', xdg_shell_client_header, xdg_shell_private_code],
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, nlohmann_json, pixman, libdrm, threads],
+  link_args: ['-Wl,--wrap=wlr_scene_output_build_state'],
+  link_with: [ipc_foundation, core], install: false,
+)
+benchmark('loop-hold', bench_loop_hold, timeout: 30)
 test('part6-cli', python, args: [files('tests/integration/test_seasidectl.py'), seasidectl],
   suite: ['integration', 'part6'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
@@ -874,6 +895,17 @@ reuse_frame_test = executable(
 )
 test('part8-reuse-undamaged-frame', reuse_frame_test, suite: ['integration', 'part8'], timeout: 20)
 
+feedback_debounce = executable(
+  'seaside-feedback-debounce', 'tests/integration/feedback_debounce.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, libdrm],
+  link_args: ['-Wl,--wrap=wlr_scene_output_build_state'],
+  link_with: core, install: false,
+)
+test('part8-feedback-debounce', feedback_debounce, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
+
 appearance_tests = executable(
   'seaside-appearance-tests',
   ['tests/unit/render_assets_test.cpp', 'tests/integration/part6_appearance.cpp',
@@ -934,6 +966,7 @@ part4_fixture = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   display_protocols['alpha-modifier-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -965,6 +998,7 @@ pointer_path_bench = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   display_protocols['alpha-modifier-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   cpp_args: ['-Wno-unused-function'],

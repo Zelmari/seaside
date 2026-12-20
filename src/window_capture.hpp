@@ -7,6 +7,7 @@
 
 struct wl_display;
 struct wlr_allocator;
+struct wlr_ext_image_capture_source_v1;
 struct wlr_ext_image_copy_capture_manager_v1;
 struct wlr_render_texture_options;
 struct wlr_renderer;
@@ -36,6 +37,9 @@ bool seaside_window_capture_get_info(const struct seaside_window_source *source,
                                      struct seaside_window_capture_info *info);
 void seaside_window_capture_presented(struct seaside_window_source *source, bool presented);
 void seaside_window_capture_cursor_changed(struct seaside_window_capture *capture);
+/* The source a capture session would drive. Benchmarks use it directly. */
+struct wlr_ext_image_capture_source_v1 *
+seaside_window_capture_source(struct seaside_window_source *source);
 bool seaside_window_capture_client_ready(const struct seaside_window_capture *capture, pid_t pid,
                                          uid_t uid);
 

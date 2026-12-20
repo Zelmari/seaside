@@ -1687,6 +1687,15 @@ bool TtyDrm::set_cursor_shape(const char *shape) noexcept {
         }
         struct wlr_xcursor *cursor =
             drm->cursor_theme ? wlr_xcursor_theme_get_cursor(drm->cursor_theme, shape) : nullptr;
+        // cursor-shape v2's all_resize is not a CSS name; few themes carry it.
+        // Themes that lack it usually have the four-way move arrow.
+        if (!cursor && drm->cursor_theme && strcmp(shape, "all-resize") == 0) {
+            for (const char *alias : {"move", "fleur"}) {
+                if ((cursor = wlr_xcursor_theme_get_cursor(drm->cursor_theme, alias))) {
+                    break;
+                }
+            }
+        }
         if (cursor && cursor->image_count > 0) {
             struct wlr_xcursor_image *image = cursor->images[0];
             if (image->width <= MAX_CURSOR_IMAGE && image->height <= MAX_CURSOR_IMAGE &&

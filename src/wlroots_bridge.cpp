@@ -20,12 +20,14 @@ extern "C" {
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pixman.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_presentation_time.h>
+#include <wlr/types/wlr_single_pixel_buffer_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/util/transform.h>
@@ -372,7 +374,9 @@ struct wlr_compositor *seaside_wlr_compositor_create(struct wl_display *display,
                                                      struct wlr_renderer *renderer) {
     /* These globals are display-owned, including on partial creation failure. */
     struct wlr_compositor *compositor = wlr_compositor_create(display, 6, renderer);
-    if (!compositor || !wlr_subcompositor_create(display) || !wlr_viewporter_create(display)) {
+    if (!compositor || !wlr_subcompositor_create(display) || !wlr_viewporter_create(display) ||
+        !wlr_single_pixel_buffer_manager_v1_create(display) ||
+        !wlr_alpha_modifier_v1_create(display)) {
         return nullptr;
     }
     auto *tracking = new (std::nothrow) compositor_sync_tracking{};

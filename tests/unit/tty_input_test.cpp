@@ -496,8 +496,9 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         client->shm = static_cast<wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
         wl_shm_add_listener(client->shm, &shm_listener, client);
     } else if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+        check(version >= 2, "the cursor-shape manager does not offer version 2");
         client->cursor_shapes = static_cast<wp_cursor_shape_manager_v1 *>(
-            wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1));
+            wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 2));
     } else if (strcmp(interface, zwp_pointer_constraints_v1_interface.name) == 0) {
         client->constraints = static_cast<zwp_pointer_constraints_v1 *>(
             wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1));
@@ -1105,6 +1106,13 @@ static void exercise_wayland_cursor(void) {
     check(scene.cursor_requests == focus_change + 1 && scene.last_cursor_shape &&
               strcmp(scene.last_cursor_shape, "ew-resize") == 0,
           "new pointer focus did not set the resize cursor");
+    // Version 2 adds shapes that are not CSS cursor names.
+    wp_cursor_shape_device_v1_set_shape(right_device, right_seat->pointer_serial,
+                                        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE);
+    round_trip(server, right.display);
+    check(scene.cursor_requests == focus_change + 2 && scene.last_cursor_shape &&
+              strcmp(scene.last_cursor_shape, "all-resize") == 0,
+          "a version 2 cursor shape was not forwarded");
     wl_pointer_set_cursor(right_seat->pointer, right_seat->pointer_serial, nullptr, 4, 2);
     round_trip(server, right.display);
     check(!scene.last_cursor_shape && !scene.last_cursor_surface && scene.hotspot_x == 4 &&
@@ -1398,6 +1406,117 @@ static void exercise_wayland_pointer(void) {
     scene.input.reset();
     wlr_backend_finish(&backend);
     wlr_keyboard_finish(&keyboard);
+    wl_display_destroy(server);
+}
+
+// A locked pointer's cursor position hint places the cursor on unlock, as
+// Xwayland's XWarpPointer emulation and SDL's warp fallback expect.
+struct hint_scene : pointer_scene {
+    unsigned placements;
+
+    bool pointer_target(seaside::TtyPointerTarget &target) noexcept override {
+        if (!pointer_scene::pointer_target(target)) {
+            return false;
+        }
+        target.lx = x;
+        target.ly = y;
+        return true;
+    }
+
+    bool place_pointer(double px, double py) noexcept override {
+        x = px;
+        y = py;
+        ++placements;
+        return true;
+    }
+};
+
+static struct zwp_locked_pointer_v1 *lock_right(struct wl_display *server,
+                                                struct pointer_client *right, hint_scene *scene) {
+    struct zwp_locked_pointer_v1 *lock = zwp_pointer_constraints_v1_lock_pointer(
+        right->events.constraints, right->surface, right->events.pointer, nullptr,
+        ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    zwp_locked_pointer_v1_add_listener(lock, &lock_listener, &right->events);
+    round_trip(server, right->display);
+    check(scene->locked, "pointer lock did not activate");
+    return lock;
+}
+
+static void exercise_lock_cursor_hint(void) {
+    struct wl_display *server = wl_display_create();
+    struct wlr_backend backend = {};
+    struct wlr_keyboard keyboard = {};
+    struct wlr_pointer pointer = {};
+    hint_scene scene{};
+    scene.x = 120;
+    scene.y = 10;
+    create_pointer_seat(server, &backend, &keyboard, &pointer, &scene);
+    struct pointer_client left = {}, right = {};
+    scene.surfaces[0] = connect_pointer_client(server, &left);
+    scene.surfaces[1] = connect_pointer_client(server, &right);
+    scene.input->set_focus(scene.surfaces[1]);
+    scene.input->refresh_pointer();
+    round_trip(server, right.display);
+
+    // The client destroys its lock after hinting where its cursor now is.
+    struct zwp_locked_pointer_v1 *lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_int(30),
+                                                   wl_fixed_from_int(40));
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    check(scene.placements == 0 && scene.x == 120 && scene.y == 10,
+          "a cursor position hint moved the cursor while the pointer was locked");
+    zwp_locked_pointer_v1_destroy(lock);
+    round_trip(server, right.display);
+    check(!scene.locked && scene.placements == 1 && scene.x == 130 && scene.y == 40,
+          "unlocking did not place the cursor at the client's position hint");
+    struct wlr_seat *seat = scene.input->seat();
+    check(seat->pointer_state.sx == 30 && seat->pointer_state.sy == 40,
+          "the seat kept the pre-unlock surface position");
+
+    // Losing focus deactivates the lock; the hint still applies.
+    lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_int(5),
+                                                   wl_fixed_from_int(6));
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    scene.input->set_focus(scene.surfaces[0]);
+    round_trip(server, right.display);
+    check(!scene.locked && scene.placements == 2 && scene.x == 105 && scene.y == 6,
+          "deactivating a lock did not honour its position hint");
+    zwp_locked_pointer_v1_destroy(lock);
+
+    // Without a hint the cursor stays where the lock held it.
+    scene.input->set_focus(scene.surfaces[1]);
+    round_trip(server, right.display);
+    lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_destroy(lock);
+    round_trip(server, right.display);
+    check(!scene.locked && scene.placements == 2 && scene.x == 105 && scene.y == 6,
+          "unlocking without a hint moved the cursor");
+
+    // A hint over another surface (surface x -50 is layout x 50) hands the
+    // pointer to it after the unlock.
+    lock = lock_right(server, &right, &scene);
+    zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_int(-50),
+                                                   wl_fixed_from_int(20));
+    wl_surface_commit(right.surface);
+    round_trip(server, right.display);
+    const unsigned left_enters = left.events.pointer_enters;
+    zwp_locked_pointer_v1_destroy(lock);
+    round_trip(server, right.display);
+    round_trip(server, left.display);
+    check(!scene.locked && scene.x == 50 && scene.y == 20 &&
+              left.events.pointer_enters == left_enters + 1,
+          "hover was not refreshed after the cursor moved to the hint");
+
+    disconnect_pointer_client(server, &left);
+    disconnect_pointer_client(server, &right);
+    wl_display_destroy_clients(server);
+    scene.input.reset();
+    wlr_pointer_finish(&pointer);
+    wlr_keyboard_finish(&keyboard);
+    wlr_backend_finish(&backend);
     wl_display_destroy(server);
 }
 
@@ -1865,6 +1984,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 1 || (argc == 2 && strcmp(argv[1], "pointer") == 0)) {
         exercise_wayland_pointer();
+        exercise_lock_cursor_hint();
     }
     if (argc == 1 || (argc == 2 && strcmp(argv[1], "cursor") == 0)) {
         exercise_wayland_cursor();

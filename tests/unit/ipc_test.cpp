@@ -2,8 +2,10 @@
 #include "ipc_protocol.hpp"
 #include "test_directory.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <map>
@@ -381,6 +383,40 @@ TEST_F(IpcFixture, CoalescedBurstYieldsToOtherLoopWorkAndDrainsInOrder) {
     EXPECT_GE(probe.seen_by_idle, 1);
     EXPECT_LE(probe.seen_by_idle, 4);
     EXPECT_EQ(probe.handled, 24);
+}
+
+TEST_F(IpcFixture, ExpensiveRequestsYieldTheLoopWithinAShortSlice) {
+    // Each request costs 150 us. A turn may start one more request after
+    // 200 us of work, so no turn serves more than two of them.
+    int handled = 0;
+    server->on_automation(
+        [&](int, std::string_view, const IpcJson &) -> IpcResult {
+            const auto start = std::chrono::steady_clock::now();
+            while (std::chrono::steady_clock::now() - start < std::chrono::microseconds(150)) {
+            }
+            ++handled;
+            return IpcJson::object();
+        },
+        {});
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    std::string burst;
+    for (int id = 1; id <= 12; ++id) {
+        burst += request(id, "automation.status");
+    }
+    send_all(fd, burst);
+    int most = 0;
+    for (int turns = 0; handled < 12 && turns < 200; ++turns) {
+        const int before = handled;
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 5), 0);
+        most = std::max(most, handled - before);
+    }
+    EXPECT_EQ(handled, 12);
+    EXPECT_GE(most, 1);
+    EXPECT_LE(most, 2);
+    for (int id = 1; id <= 12; ++id) {
+        EXPECT_EQ(receive(fd)["id"], id);
+    }
 }
 
 TEST_F(IpcFixture, BufferedPeersYieldBetweenContinuations) {
