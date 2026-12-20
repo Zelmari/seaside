@@ -29,7 +29,10 @@ constexpr std::size_t queue_records_limit = 256;
 constexpr std::size_t queue_bytes_limit = 1024 * 1024;
 constexpr std::size_t read_chunk = 16 * 1024;
 constexpr std::size_t records_per_turn = 4;
-constexpr auto request_slice = std::chrono::milliseconds(1);
+// One peer's turn sits in front of frame handling. At 360 Hz a 1 ms slice
+// was over a third of a refresh; 200 us keeps a burst of expensive requests
+// to a small share of one, while cheap requests still fill a whole turn.
+constexpr auto request_slice = std::chrono::microseconds(200);
 constexpr std::size_t write_budget = 64 * 1024;
 constexpr int exit_deadline_ms = 250;
 
