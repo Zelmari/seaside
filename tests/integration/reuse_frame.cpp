@@ -393,6 +393,18 @@ int main() {
     }
     viewport->scene->WLR_PRIVATE.debug_damage_option = WLR_SCENE_DEBUG_DAMAGE_NONE;
     expect_reuse(f, last_commit(), ORANGE);
+    // A pending adaptive-sync change rides the next buffer commit, so a
+    // cursor-only frame builds instead of reusing. Headless rejects adaptive
+    // sync: the frame and its composed retry fail, the scene hands the change
+    // back to its owner, and a third build commits without it.
+    reset();
+    CHECK(seaside_scene_request_adaptive_sync(f.scene, f.output, true));
+    CHECK(seaside_scene_adaptive_sync_pending(f.scene, f.output));
+    cursor_frame(f);
+    CHECK(!counts.reused && counts.builds == 3 && counts.failed == 2 && counts.commits == 1);
+    CHECK(!seaside_scene_adaptive_sync_pending(f.scene, f.output));
+    CHECK(center_pixel(last_commit()) == ORANGE);
+    expect_reuse(f, last_commit(), ORANGE);
     // A capture or the direct-scanout setting takes and releases a render lock.
     expect_rebuild(f, ORANGE, [&] { wlr_output_lock_attach_render(f.output, true); });
     expect_rebuild(f, ORANGE, [&] { wlr_output_lock_attach_render(f.output, false); });

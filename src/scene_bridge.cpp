@@ -2479,6 +2479,8 @@ static bool front_reusable(struct scene_output *view, bool blur, int render_lock
            !internal.prev_supplied_color_transform && internal.dmabuf_feedback_debounce == 0 &&
            scene_output->scene->WLR_PRIVATE.debug_damage_option == WLR_SCENE_DEBUG_DAMAGE_NONE &&
            view->lut_request == LutRequest::clean && !view->retry_composed && !view->retry_frame &&
+           // A pending adaptive-sync change rides the next built commit.
+           view->sync_request == LutRequest::clean &&
            // Locks and blur decide between scanout and composition. A visible
            // software cursor also blocks scanout, but it appears, moves and
            // disappears only with damage, and so does a software-cursor lock
