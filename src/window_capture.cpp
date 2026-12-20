@@ -927,6 +927,11 @@ void seaside_window_capture_cursor_changed(struct seaside_window_capture *captur
     }
 }
 
+struct wlr_ext_image_capture_source_v1 *
+seaside_window_capture_source(struct seaside_window_source *target) {
+    return target ? &target->source : nullptr;
+}
+
 struct ready_bindings {
     const struct seaside_window_capture *capture;
     bool list, source;
