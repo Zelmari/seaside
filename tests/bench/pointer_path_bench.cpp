@@ -283,7 +283,7 @@ bool bench_window_move(const Fixture &fixture) {
     }
     const auto events = static_cast<double>(cpu.size());
     report("window_move_projections_per_event",
-           static_cast<double>(projections - projections_before) / events, "count");
+           static_cast<double>(projections - projections_before) / events, "ratio");
     // Total CPU per report: every motion call plus the projections deferred to frames.
     std::uint64_t total = span.deferred_ns;
     for (const auto sample : cpu) {
