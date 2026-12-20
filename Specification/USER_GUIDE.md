@@ -324,6 +324,24 @@ splits space around a window as new windows open. Scrolling places windows in
 horizontal columns. Set `layout = "scrolling"` in `[window]` to switch the
 layout. [Monitor settings](SEASIDE_CONFIG_EXAMPLE.toml)
 
+### Tearing in fullscreen games
+
+Tearing shows each new frame as soon as it is ready instead of waiting for
+the display's next refresh. Seaside only tears a fullscreen window with
+nothing drawn above it. Set `tearing` in `[render]` to choose when:
+
+- `"client"`, the default, tears when the app asks. Vulkan games ask when
+  their own vsync is off. OpenGL games through Xwayland never ask.
+- `"always"` also tears apps that do not ask. An app that marks its content
+  as video or photo stays synchronized. A game paced by the display then runs
+  uncapped, so set a frame limit in the game if you want one.
+- `"off"` keeps every frame synchronized.
+
+The older `allow_tearing = true` means `"client"` and `false` means `"off"`.
+If both keys are set, `tearing` wins and the session log notes the conflict.
+In `seasidectl outputs`, the `tearing` entry's `source` shows whether applied
+tearing was asked for (`client`) or `forced`.
+
 ## Control the session
 
 Run `seasidectl` in `foot` or another terminal launched inside the running

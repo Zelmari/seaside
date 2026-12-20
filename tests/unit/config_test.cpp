@@ -46,7 +46,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.idle.display_off_after_minutes, 15);
     EXPECT_TRUE(value.render.direct_scanout);
     EXPECT_EQ(value.render.adaptive_sync, seaside::AdaptiveSync::off);
-    EXPECT_TRUE(value.render.allow_tearing);
+    EXPECT_EQ(value.render.tearing, seaside::TearingMode::client);
     EXPECT_EQ(value.render.fullscreen_aspect, seaside::FullscreenAspect::preserve);
     EXPECT_FALSE(value.night_light.enabled);
     EXPECT_EQ(value.night_light.temperature_kelvin, 4500);
@@ -65,6 +65,63 @@ TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefa
     auto empty = seaside::parse_config("");
     ASSERT_TRUE(empty);
     EXPECT_EQ(*empty, seaside::default_config());
+}
+
+TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {
+    using seaside::TearingMode;
+    const struct {
+        const char *text;
+        TearingMode mode;
+        bool warns;
+    } cases[] = {
+        {"[render]\ntearing='off'", TearingMode::off, false},
+        {"[render]\ntearing='client'", TearingMode::client, false},
+        {"[render]\ntearing='always'", TearingMode::always, false},
+        {"[render]\nallow_tearing=true", TearingMode::client, false},
+        {"[render]\nallow_tearing=false", TearingMode::off, false},
+        {"[render]\nallow_tearing=true\ntearing='client'", TearingMode::client, false},
+        {"[render]\ntearing='off'\nallow_tearing=false", TearingMode::off, false},
+        {"[render]\nallow_tearing=true\ntearing='always'", TearingMode::always, true},
+        {"[render]\nallow_tearing=false\ntearing='client'", TearingMode::client, true},
+        {"[render]\ntearing='off'\nallow_tearing=true", TearingMode::off, true},
+        {"render.allow_tearing=false\nrender.tearing='always'", TearingMode::always, true},
+    };
+    for (const auto &[text, mode, warns] : cases) {
+        SCOPED_TRACE(text);
+        testing::internal::CaptureStderr();
+        const auto parsed = seaside::parse_config(text, "tearing.toml");
+        const auto log = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(parsed) << parsed.error().message;
+        EXPECT_EQ(parsed->render.tearing, mode);
+        EXPECT_EQ(log.find("tearing.toml") != std::string::npos &&
+                      log.find("overrides allow_tearing") != std::string::npos,
+                  warns)
+            << log;
+        EXPECT_EQ(log.empty(), !warns) << log;
+    }
+    for (const auto *text :
+         {"[render]\ntearing='on'", "[render]\ntearing=true", "[render]\ntearing='Always'",
+          "[render]\ntearing=''", "[render]\ntearing='always'\nallow_tearing='yes'"}) {
+        SCOPED_TRACE(text);
+        const auto parsed = seaside::parse_config(text);
+        ASSERT_FALSE(parsed);
+        EXPECT_TRUE(parsed.error().field.starts_with("render.")) << parsed.error().field;
+    }
+    for (const auto mode : {TearingMode::off, TearingMode::client, TearingMode::always})
+        EXPECT_EQ(seaside::parse_tearing_mode(seaside::tearing_mode_name(mode)), mode);
+}
+
+TEST_F(ConfigTest, OnlyTheTearingModeSkipsTheOutputApply) {
+    const auto active = seaside::default_config().render;
+    auto candidate = active;
+    EXPECT_FALSE(seaside::render_needs_output_apply(active, candidate));
+    candidate.tearing = seaside::TearingMode::always;
+    EXPECT_FALSE(seaside::render_needs_output_apply(active, candidate));
+    candidate.adaptive_sync = seaside::AdaptiveSync::always;
+    EXPECT_TRUE(seaside::render_needs_output_apply(active, candidate));
+    candidate = active;
+    candidate.direct_scanout = false;
+    EXPECT_TRUE(seaside::render_needs_output_apply(active, candidate));
 }
 
 TEST_F(ConfigTest, ApprovedFieldsAcceptValidValues) {
@@ -206,7 +263,7 @@ temperature_kelvin=6000
     EXPECT_EQ(c.idle.display_off_after_minutes, 42);
     EXPECT_FALSE(c.render.direct_scanout);
     EXPECT_EQ(c.render.adaptive_sync, seaside::AdaptiveSync::always);
-    EXPECT_FALSE(c.render.allow_tearing);
+    EXPECT_EQ(c.render.tearing, seaside::TearingMode::off);
     EXPECT_EQ(c.render.fullscreen_aspect, seaside::FullscreenAspect::stretch);
     EXPECT_TRUE(c.render.blur.enabled);
     EXPECT_EQ(c.render.blur.strength, 0.75);

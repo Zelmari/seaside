@@ -61,6 +61,18 @@ using seaside::ServiceFailure;
 using seaside::ServiceReport;
 using seaside::StartupService;
 
+seaside_tearing_mode scene_tearing_mode(seaside::TearingMode mode) noexcept {
+    switch (mode) {
+    case seaside::TearingMode::off:
+        return SEASIDE_TEARING_OFF;
+    case seaside::TearingMode::always:
+        return SEASIDE_TEARING_ALWAYS;
+    case seaside::TearingMode::client:
+        break;
+    }
+    return SEASIDE_TEARING_CLIENT;
+}
+
 constexpr auto appearance_timeout = 5s;
 constexpr auto probe_timeout = 10s;
 
@@ -875,7 +887,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
             wallpaper = std::move(*pending);
         }
-        if (candidate.monitors != active.monitors || candidate.render != active.render) {
+        // A tearing mode change alone needs no output commit; the render
+        // policy applies it to the next frame.
+        if (candidate.monitors != active.monitors ||
+            seaside::render_needs_output_apply(active.render, candidate.render)) {
             applying_config_ = true;
             try {
                 const auto applied = outputs_.apply(candidate);
@@ -916,8 +931,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         const auto &transaction = config_->transaction();
         const auto &config = transaction.active();
         scene_.set_render_policy(config.render.direct_scanout,
-                                 config.render.allow_tearing ? SEASIDE_TEARING_CLIENT
-                                                             : SEASIDE_TEARING_OFF,
+                                 scene_tearing_mode(config.render.tearing),
                                  config.night_light.enabled, config.night_light.temperature_kelvin);
         scene_.set_blur(config.render.blur.enabled, config.render.blur.strength,
                         config.render.blur.passes);

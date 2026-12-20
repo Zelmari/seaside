@@ -25,6 +25,16 @@ Json capability(seaside_output_support supported, bool applied, const char *reas
     return capability(known, applied, reason);
 }
 
+// Applied tearing is either asked for by the window or forced by
+// tearing = "always".
+Json tearing_status(const seaside_scene_render_status &render) {
+    auto result = capability(render.tearing, render.tearing_applied, render.tearing_reason);
+    result["source"] = !render.tearing_applied ? Json(nullptr)
+                       : render.tearing_forced ? Json("forced")
+                                               : Json("client");
+    return result;
+}
+
 std::string bounded_utf8(const char *value, std::size_t limit) {
     if (!value) {
         return {};
@@ -293,7 +303,7 @@ IpcJson SessionControl::output_rows() const {
                         output.adaptive_sync_supported == false ? "output lacks adaptive sync"
                         : output.adaptive_sync_rejected         ? "backend rejected adaptive sync"
                                                                 : nullptr)},
-            {"tearing", capability(render.tearing, render.tearing_applied, render.tearing_reason)},
+            {"tearing", tearing_status(render)},
             {"night_light",
              capability(render.night_light, render.night_light_applied, render.night_light_reason)},
         };

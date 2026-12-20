@@ -119,9 +119,12 @@ display_off_after_minutes = 15
 direct_scanout = true
 # "off" (default), "fullscreen", "always".
 adaptive_sync = "off"
-# true (default) allows client-requested tearing in fullscreen only.
-# false keeps presentation synchronized.
-allow_tearing = true
+# Tearing in fullscreen only, when nothing is drawn above the window.
+# "client" (default) tears when the app asks: Vulkan with its vsync off.
+# "always" also tears apps that never ask, such as OpenGL games, unless they
+# mark their content as video or photo. "off" keeps presentation synchronized.
+# Replaces allow_tearing: true = "client", false = "off"; tearing wins.
+tearing = "client"
 # "preserve" (default) for aspect ratio / bars, or "stretch" to fill.
 fullscreen_aspect = "preserve"
 
