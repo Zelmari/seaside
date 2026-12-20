@@ -42,6 +42,10 @@ class Scene final {
     void set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept;
     void set_before_frame(seaside_scene_before_frame_fn callback, void *data) noexcept;
     void schedule_frame(wlr_output *output) noexcept;
+    void set_adaptive_sync_handler(seaside_scene_adaptive_sync_fn callback, void *data) noexcept;
+    bool request_adaptive_sync(wlr_output *output, bool enabled) noexcept;
+    void cancel_adaptive_sync(wlr_output *output) noexcept;
+    bool adaptive_sync_pending(wlr_output *output) const noexcept;
     wl_event_loop *event_loop() const noexcept;
     seaside_scene_render_status render_status(wlr_output *output) const noexcept;
     static std::expected<SceneImage, SceneError> prepare_wallpaper(Wallpaper wallpaper) noexcept;

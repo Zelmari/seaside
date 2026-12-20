@@ -483,6 +483,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         log_browser_status();
         if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 2}); queue)
             browser_queue_ = std::move(*queue);
+        outputs_.on_adaptive_sync_changed([this] { publish(); });
         desktop_.on_projection([this] {
             if (automation_) {
                 automation_->projection_changed();

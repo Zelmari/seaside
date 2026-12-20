@@ -53,6 +53,7 @@ class Desktop final {
     void cancel_drag() noexcept;
 
     const WindowManager &windows() const noexcept { return windows_; }
+    Scene &scene() const noexcept { return scene_; }
     bool failed() const noexcept { return failed_; }
 
   private:

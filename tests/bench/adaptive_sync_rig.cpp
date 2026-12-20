@@ -1,6 +1,7 @@
 #include "adaptive_sync_rig.hpp"
 
 #include "part3_bridge.hpp"
+#include "tearing-control-v1-client-protocol.h"
 #include "wlr_compat.hpp"
 #include "xdg-shell-client-protocol.h"
 
@@ -22,11 +23,17 @@ namespace {
 seaside::bench::CommitCounters counters;
 bool reject_sync = false;
 bool reject_sync_on_buffer = false;
+bool drm_output = false;
 
 } // namespace
 
 extern "C" bool __real_wlr_output_commit_state(struct wlr_output *output,
                                                const struct wlr_output_state *state);
+extern "C" bool __real_wlr_output_is_drm(struct wlr_output *output);
+
+extern "C" bool __wrap_wlr_output_is_drm(struct wlr_output *output) {
+    return drm_output || __real_wlr_output_is_drm(output);
+}
 
 // Model a display with adaptive sync around the headless backend, which
 // rejects the field. The change still rides the commit it arrived on.
@@ -35,6 +42,7 @@ extern "C" bool __wrap_wlr_output_commit_state(struct wlr_output *output,
     ++counters.commits;
     const bool buffer = (state->committed & WLR_OUTPUT_STATE_BUFFER) != 0;
     counters.bufferless += buffer ? 0 : 1;
+    counters.tearing += state->tearing_page_flip ? 1 : 0;
     if (!(state->committed & WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED)) {
         return __real_wlr_output_commit_state(output, state);
     }
@@ -75,6 +83,10 @@ void reject_adaptive_sync(bool reject) noexcept {
 
 void reject_adaptive_sync_on_buffer(bool reject) noexcept {
     reject_sync_on_buffer = reject;
+}
+
+void model_drm_output(bool drm) noexcept {
+    drm_output = drm;
 }
 
 DrmOutputDescription RigDrm::describe_output(wlr_output &output) const {
@@ -132,6 +144,10 @@ bool RigDrm::apply_settings(wlr_output &output, const DrmOutputSettings &setting
 
 struct RigClient {
     ~RigClient() {
+        if (tearing)
+            wp_tearing_control_v1_destroy(tearing);
+        if (tearing_manager)
+            wp_tearing_control_manager_v1_destroy(tearing_manager);
         if (toplevel)
             xdg_toplevel_destroy(toplevel);
         if (xdg)
@@ -166,7 +182,8 @@ struct RigClient {
             wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888);
         wl_shm_pool_destroy(pool);
         close(fd);
-        xdg_surface_ack_configure(xdg, serial);
+        if (serial != acked)
+            xdg_surface_ack_configure(xdg, serial);
         wl_surface_attach(surface, buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, width, height);
         wl_surface_commit(surface);
@@ -180,6 +197,8 @@ struct RigClient {
     wl_compositor *compositor = nullptr;
     wl_shm *shm = nullptr;
     xdg_wm_base *shell = nullptr;
+    wp_tearing_control_manager_v1 *tearing_manager = nullptr;
+    wp_tearing_control_v1 *tearing = nullptr;
     wl_surface *surface = nullptr;
     xdg_surface *xdg = nullptr;
     xdg_toplevel *toplevel = nullptr;
@@ -207,6 +226,9 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
         client.shell =
             static_cast<xdg_wm_base *>(wl_registry_bind(registry, name, &xdg_wm_base_interface, 1));
         xdg_wm_base_add_listener(client.shell, &shell_listener, nullptr);
+    } else if (std::strcmp(interface, wp_tearing_control_manager_v1_interface.name) == 0) {
+        client.tearing_manager = static_cast<wp_tearing_control_manager_v1 *>(
+            wl_registry_bind(registry, name, &wp_tearing_control_manager_v1_interface, 1));
     }
 }
 void global_remove(void *, wl_registry *, std::uint32_t) {}
@@ -385,6 +407,23 @@ bool AdaptiveSyncRig::set_game_fullscreen(bool fullscreen) {
     toggle.kind = ActionKind::toggle_window_fullscreen;
     return desktop_->dispatch(toggle, 0, game_id_).value_or(false) &&
            desktop_->windows().view(game_id_).fullscreen == fullscreen;
+}
+
+bool AdaptiveSyncRig::request_game_tearing() {
+    if (!game_->tearing_manager)
+        return false;
+    if (!game_->tearing) {
+        game_->tearing = wp_tearing_control_manager_v1_get_tearing_control(game_->tearing_manager,
+                                                                           game_->surface);
+    }
+    wp_tearing_control_v1_set_presentation_hint(game_->tearing,
+                                                WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+    return repaint_game();
+}
+
+bool AdaptiveSyncRig::repaint_game() {
+    return game_->repaint() && wl_display_flush(game_->display) >= 0 &&
+           pump(std::chrono::milliseconds(1));
 }
 
 bool AdaptiveSyncRig::focus_game(bool game) {

@@ -23,6 +23,7 @@ struct CommitCounters {
     std::uint64_t sync_bufferless = 0;
     std::uint64_t sync_rejected = 0;
     std::uint64_t sync_tearing = 0;
+    std::uint64_t tearing = 0;
 };
 
 CommitCounters &commit_counters() noexcept;
@@ -30,6 +31,8 @@ CommitCounters &commit_counters() noexcept;
 void reject_adaptive_sync(bool reject) noexcept;
 // Reject only buffer commits that carry an adaptive-sync change.
 void reject_adaptive_sync_on_buffer(bool reject) noexcept;
+// Report the headless output as DRM so the scene considers tearing flips.
+void model_drm_output(bool drm) noexcept;
 
 // A DRM control that reads and writes the real headless wlr_output. A
 // standalone adaptive-sync change is a commit without a buffer, as on KMS.
@@ -72,6 +75,10 @@ class AdaptiveSyncRig {
     }
 
     bool set_game_fullscreen(bool fullscreen);
+    // Ask for asynchronous presentation on the game, as a vsync-off game does.
+    bool request_game_tearing();
+    // Damage the game so the scene composes or scans out a new frame.
+    bool repaint_game();
     bool focus_game(bool game);
     bool has_fullscreen() const;
     bool adaptive_sync_applied();

@@ -18,16 +18,33 @@ class OutputConfig {
         bool enabled = false;
         bool adaptive_sync_requested = false;
         bool adaptive_sync_rejected = false;
+        // A fullscreen-mode release waiting out the focus debounce.
+        bool adaptive_sync_release = false;
+        // The composed retry failed; commit the change on its own.
+        bool adaptive_sync_fallback = false;
         std::optional<bool> adaptive_sync_supported;
         DrmOutputStatus status{};
     };
 
-    OutputConfig(DrmOutputControl &drm, Desktop &desktop) : drm_(drm), desktop_(desktop) {}
+    // Focus that leaves a fullscreen game and returns within this time
+    // leaves adaptive sync on.
+    static constexpr int adaptive_sync_release_ms = 500;
+
+    OutputConfig(DrmOutputControl &drm, Desktop &desktop);
+    ~OutputConfig();
+    OutputConfig(const OutputConfig &) = delete;
+    OutputConfig &operator=(const OutputConfig &) = delete;
     void observe(wlr_output *handle, std::string_view connector, std::string_view identity,
                  bool connected, const char *disabled_reason);
     const Output *enabled(wlr_output *handle, bool usable);
     std::expected<void, Diagnostic> apply(const Config &config, bool project_geometry = true);
+    // Adaptive-sync changes ride the next buffer commit and never block.
     void sync_fullscreen(const Config &config);
+    // Apply a new render.adaptive_sync mode without the output apply path.
+    void set_adaptive_sync(AdaptiveSync mode);
+    bool adaptive_sync_pending(const Output &output) const noexcept;
+    // Runs outside the frame handler after a deferred change lands or fails.
+    void on_adaptive_sync_changed(std::function<void()> notify) { changed_ = std::move(notify); }
     void set_primary();
     void refresh();
     const auto &outputs() const noexcept { return outputs_; }
@@ -36,12 +53,22 @@ class OutputConfig {
 
   private:
     Output *connected_output(wlr_output *handle) noexcept;
+    void request_adaptive_sync(Output &output, bool enabled);
+    bool commit_adaptive_sync(Output &output);
+    void defer(wl_event_source *&source, int delay_ms);
+    static void adaptive_sync_done(void *data, wlr_output *handle, bool applied) noexcept;
+    static int release_adaptive_sync(void *data) noexcept;
+    static void settle_adaptive_sync(void *data) noexcept;
 
     DrmOutputControl &drm_;
     Desktop &desktop_;
     std::map<std::string, Output, std::less<>> outputs_;
     const Output *primary_ = nullptr;
     bool configured_primary_ = false;
+    AdaptiveSync adaptive_sync_ = AdaptiveSync::off;
+    std::function<void()> changed_;
+    wl_event_source *release_ = nullptr;
+    wl_event_source *settle_ = nullptr;
 };
 
 } // namespace seaside
