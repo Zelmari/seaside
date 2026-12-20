@@ -817,6 +817,17 @@ part4_fixture = executable(
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
 )
+# Prints one JSON object per metric: configures, projections and layer
+# arranges caused by fullscreen transitions and hidden layer changes.
+fullscreen_transition_bench = executable(
+  'seaside-bench-fullscreen-transition',
+  ['tests/bench/fullscreen_transition.cpp', 'tests/integration/part3_bridge.cpp',
+   xdg_shell_client_header, xdg_shell_private_code, layer_client, layer_client_code],
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation], install: false,
+)
+benchmark('fullscreen-transition', fullscreen_transition_bench, timeout: 60)
 projection_sync_model = shared_library('seaside-projection-sync-model',
   'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)

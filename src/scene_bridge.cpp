@@ -3838,7 +3838,12 @@ bool seaside_scene_window_at(struct seaside_scene_bridge *scene, double x, doubl
 }
 
 struct seaside_scene_snapshot seaside_scene_get_snapshot(const struct seaside_scene_bridge *scene) {
-    return scene ? scene->snapshot : seaside_scene_snapshot{};
+    if (!scene) {
+        return seaside_scene_snapshot{};
+    }
+    struct seaside_scene_snapshot snapshot = scene->snapshot;
+    snapshot.layer_arranges = seaside_layer_scene_arranges(scene->layers);
+    return snapshot;
 }
 
 bool seaside_scene_watch_client(struct seaside_scene_bridge *scene, pid_t pid,
