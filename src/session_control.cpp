@@ -417,6 +417,7 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
         return adaptive_sync(config.transaction());
     }
     if (method == "query.settings") {
+        outputs_.refresh();
         const auto &active = config.transaction().active();
         return Json{
             {"revision", config.revision()},
