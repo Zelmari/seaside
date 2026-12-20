@@ -100,7 +100,7 @@ class Desktop final {
     };
 
     static std::uint64_t on_window(void *self, const seaside_scene_window_event *event) noexcept;
-    static void on_layer_changed(void *self) noexcept;
+    static void on_layer_changed(void *self, bool work_area_changed) noexcept;
     static int on_opening_deadline(void *self) noexcept;
     static void before_output_frame(void *self, wlr_output *output) noexcept;
     std::uint64_t window_event(const seaside_scene_window_event &event);
@@ -108,6 +108,8 @@ class Desktop final {
     void project_window(WindowId id, bool resize = false, bool geometry_only = false);
     void project(WindowId resize = 0, WindowId root = 0, WindowId previous_focus = 0);
     void project_focus(std::optional<WindowId> previous);
+    WindowId seat_focus_candidate() const;
+    void refresh_layer_focus();
     void place_hidden_workspace(WorkspaceId workspace);
     void place_window(const WindowState &state, bool activated,
                       const WindowState *resized = nullptr, const WindowState *dragged = nullptr);

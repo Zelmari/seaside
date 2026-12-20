@@ -26,7 +26,9 @@ struct seaside_scene_bridge;
 typedef void (*seaside_scene_focus_fn)(void *data, struct wlr_surface *surface);
 typedef void (*seaside_scene_image_release_fn)(void *data);
 typedef struct wlr_output *(*seaside_layer_output_fn)(void *data);
-typedef void (*seaside_layer_changed_fn)(void *data);
+/* work_area_changed is false when only the shown layers changed: a layer
+ * without a reservation appeared, disappeared or changed its keyboard mode. */
+typedef void (*seaside_layer_changed_fn)(void *data, bool work_area_changed);
 typedef void (*seaside_layer_hidden_fn)(void *data, struct wlr_surface *root);
 
 struct seaside_scene_rect {
@@ -137,6 +139,7 @@ struct seaside_scene_snapshot {
     uint64_t unmap_events;
     uint64_t destroyed_toplevels;
     uint64_t window_placements;
+    uint64_t layer_arranges;
     uint64_t frames;
     uint64_t failed_frames;
     bool failed;
