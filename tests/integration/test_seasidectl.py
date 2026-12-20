@@ -133,6 +133,8 @@ def main():
          {"setting": "render.tearing", "value": "client"}),
         (["tearing", "off"], "action.settings_update",
          {"setting": "render.tearing", "value": "off"}),
+        (["tearing", "toggle"], "action.settings_update",
+         {"setting": "render.tearing", "value": "toggle"}),
         (["settings"], "query.settings", {}),
         (["settings", "set", "night_light.temperature_kelvin", "5100"], "action.settings_update",
          {"setting": "night_light.temperature_kelvin", "value": 5100}),

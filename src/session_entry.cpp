@@ -444,6 +444,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                                 : seaside::ipc::decode_setting_edit(params);
                 if (!edit)
                     return std::unexpected(std::move(edit.error()));
+                resolve_tearing_toggle(*edit);
                 config_->edit(std::move(*edit), [this, done = std::move(done)](
                                                     LiveConfig::EditResult result) {
                     if (!result) {
@@ -927,9 +928,21 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         config_error_visible_ = true;
     }
 
+    // Toggling from off returns to the mode last in use this session.
+    void resolve_tearing_toggle(seaside::SettingEdit &edit) const {
+        const auto *value = std::get_if<std::string>(&edit.value);
+        if (edit.setting == seaside::Setting::tearing && value && *value == "toggle") {
+            edit.value = std::string(seaside::tearing_mode_name(seaside::toggle_tearing_mode(
+                config_->transaction().active().render.tearing, last_tearing_on_)));
+        }
+    }
+
     void apply_render_policy() {
         const auto &transaction = config_->transaction();
         const auto &config = transaction.active();
+        if (config.render.tearing != seaside::TearingMode::off) {
+            last_tearing_on_ = config.render.tearing;
+        }
         scene_.set_render_policy(config.render.direct_scanout,
                                  scene_tearing_mode(config.render.tearing),
                                  config.night_light.enabled, config.night_light.temperature_kelvin);
@@ -1621,6 +1634,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     bool output_config_pending_ = false;
     bool idle_power_changed_ = false;
     bool config_error_visible_ = false;
+    seaside::TearingMode last_tearing_on_ = seaside::TearingMode::client;
     bool ipc_exiting_ = false;
     bool clean_exit_ = false;
     bool ready_ = false;

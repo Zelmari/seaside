@@ -305,6 +305,11 @@ std::expected<std::optional<Scalar>, SettingError> scalar_value(const Config &ac
             return std::nullopt;
         break;
     case Setting::tearing:
+        // The session resolves toggle with the mode last in use; without
+        // that, off toggles to client.
+        if (const auto *value = std::get_if<std::string>(&edit.value); value && *value == "toggle")
+            return std::string(
+                tearing_mode_name(toggle_tearing_mode(active.render.tearing, TearingMode::client)));
         if (const auto *value = std::get_if<std::string>(&edit.value);
             value && parse_tearing_mode(*value))
             return *value;

@@ -498,7 +498,7 @@ TEST_F(IpcFixture, DeferredReplyKeepsIdUntilFlushAndUsesCompletionWatermark) {
 }
 
 TEST(IpcSettings, TearingModeAcceptsOnlyTheThreeModes) {
-    for (const auto *mode : {"off", "client", "always"}) {
+    for (const auto *mode : {"off", "client", "always", "toggle"}) {
         const auto edit =
             ipc::decode_setting_edit({{"setting", "render.tearing"}, {"value", mode}});
         ASSERT_TRUE(edit) << mode;
@@ -506,7 +506,7 @@ TEST(IpcSettings, TearingModeAcceptsOnlyTheThreeModes) {
         EXPECT_EQ(std::get<std::string>(edit->value), mode);
     }
     for (const IpcJson &value :
-         {IpcJson("on"), IpcJson(true), IpcJson(nullptr), IpcJson("toggle")}) {
+         {IpcJson("on"), IpcJson(true), IpcJson(nullptr), IpcJson("Toggle")}) {
         const auto edit =
             ipc::decode_setting_edit({{"setting", "render.tearing"}, {"value", value}});
         ASSERT_FALSE(edit) << value;

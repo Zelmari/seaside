@@ -572,6 +572,18 @@ std::optional<TearingMode> parse_tearing_mode(std::string_view name) noexcept {
     return std::nullopt;
 }
 
+TearingMode toggle_tearing_mode(TearingMode current, TearingMode last_on) noexcept {
+    switch (current) {
+    case TearingMode::client:
+        return TearingMode::always;
+    case TearingMode::always:
+        return TearingMode::client;
+    case TearingMode::off:
+        break;
+    }
+    return last_on == TearingMode::off ? TearingMode::client : last_on;
+}
+
 bool render_needs_output_apply(const Config::Render &active,
                                const Config::Render &candidate) noexcept {
     auto ignored = candidate;

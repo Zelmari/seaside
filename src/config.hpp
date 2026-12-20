@@ -164,6 +164,9 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text,
 void log_config_warnings(const std::vector<Diagnostic> &warnings) noexcept;
 std::string_view tearing_mode_name(TearingMode mode) noexcept;
 std::optional<TearingMode> parse_tearing_mode(std::string_view name) noexcept;
+// The mode "toggle" selects: client and always swap, and off returns to
+// last_on, the last mode other than off in use.
+TearingMode toggle_tearing_mode(TearingMode current, TearingMode last_on) noexcept;
 // Whether a change between two render sections needs the output apply path.
 // The tearing mode alone does not: the scene applies it on the next frame.
 bool render_needs_output_apply(const Config::Render &active,

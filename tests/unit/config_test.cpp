@@ -163,6 +163,36 @@ TEST_F(ConfigTest, TearingSettingReplacesTheOldKeyInPlace) {
     EXPECT_EQ(seaside::parse_setting("render.tearing"), seaside::Setting::tearing);
 }
 
+TEST_F(ConfigTest, TearingToggleSwapsClientAndAlwaysAndLeavesOffForTheLastMode) {
+    using seaside::TearingMode;
+    using seaside::toggle_tearing_mode;
+    for (const auto last : {TearingMode::off, TearingMode::client, TearingMode::always}) {
+        EXPECT_EQ(toggle_tearing_mode(TearingMode::client, last), TearingMode::always);
+        EXPECT_EQ(toggle_tearing_mode(TearingMode::always, last), TearingMode::client);
+    }
+    EXPECT_EQ(toggle_tearing_mode(TearingMode::off, TearingMode::always), TearingMode::always);
+    EXPECT_EQ(toggle_tearing_mode(TearingMode::off, TearingMode::client), TearingMode::client);
+    EXPECT_EQ(toggle_tearing_mode(TearingMode::off, TearingMode::off), TearingMode::client);
+    // Without the session's memory, rewriting resolves toggle from the file.
+    const struct {
+        const char *before, *after;
+    } cases[] = {
+        {"[render]\ntearing = 'client'\n", "[render]\ntearing = 'always'\n"},
+        {"[render]\ntearing = 'always'\n", "[render]\ntearing = 'client'\n"},
+        {"[render]\ntearing = 'off'\n", "[render]\ntearing = 'client'\n"},
+        {"", "[render]\ntearing = 'always'\n"},
+    };
+    for (const auto &[before, after] : cases) {
+        SCOPED_TRACE(before);
+        const auto active = seaside::parse_config(before);
+        ASSERT_TRUE(active);
+        const auto result = seaside::rewrite_setting(
+            before, *active, {seaside::Setting::tearing, std::string("toggle")});
+        ASSERT_TRUE(result) << result.error().message;
+        EXPECT_EQ(*result, after);
+    }
+}
+
 TEST_F(ConfigTest, OnlyTheTearingModeSkipsTheOutputApply) {
     const auto active = seaside::default_config().render;
     auto candidate = active;
