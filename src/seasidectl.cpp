@@ -40,6 +40,7 @@ constexpr std::string_view usage =
     "       seasidectl window icon ID\n"
     "       seasidectl window screenshot ID --output FILE\n"
     "       seasidectl night-light status|on|off|toggle\n"
+    "       seasidectl adaptive-sync status|off|fullscreen|always|toggle\n"
     "       seasidectl settings [set SETTING VALUE]\n"
     "       seasidectl keybind set CHORD ACTION | unset CHORD | reset\n"
     "       seasidectl debug render\n"
@@ -204,6 +205,10 @@ std::optional<Command> command(Args args) {
     }
     if (group == "night-light" && operation == "toggle")
         return settings_update("night_light.enabled", "toggle");
+    if (group == "adaptive-sync" && operation == "status")
+        return Command{"query.adaptive_sync", IpcJson::object()};
+    if (group == "adaptive-sync" && seaside::parse_adaptive_sync_action(operation))
+        return settings_update("render.adaptive_sync", operation);
     if (group == "debug" && operation == "render") {
         return Command{"query.diagnostics", IpcJson::object()};
     }
