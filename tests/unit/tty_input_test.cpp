@@ -7,7 +7,6 @@
 #include "primary-selection-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
 
-#include <algorithm>
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
@@ -479,7 +478,7 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     auto *client = static_cast<keyboard_client *>(data);
     if (strcmp(interface, wl_compositor_interface.name) == 0) {
         client->compositor = static_cast<wl_compositor *>(
-            wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 4u)));
+            wl_registry_bind(registry, name, &wl_compositor_interface, 1));
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
         client->seat =
             static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, 5));
