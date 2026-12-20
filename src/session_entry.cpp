@@ -892,23 +892,20 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
             wallpaper = std::move(*pending);
         }
-        if (seaside::adaptive_sync_only_change(active, candidate)) {
-            // Rides the next buffer commit of each output; nothing blocks here.
-            outputs_.set_adaptive_sync(candidate.render.adaptive_sync);
-        } else if (candidate.monitors != active.monitors || candidate.render != active.render) {
-            applying_config_ = true;
-            try {
-                const auto applied = outputs_.apply(candidate);
-                applying_config_ = false;
-                if (!applied) {
-                    return reject(applied.error());
-                }
-            } catch (...) {
-                applying_config_ = false;
-                throw;
+        applying_config_ = true;
+        try {
+            const auto applied = outputs_.apply_change(active, candidate);
+            applying_config_ = false;
+            if (!applied) {
+                return reject(applied.error());
             }
-            reposition_capture();
-            input_->refresh_pointer();
+            if (*applied) {
+                reposition_capture();
+                input_->refresh_pointer();
+            }
+        } catch (...) {
+            applying_config_ = false;
+            throw;
         }
         if (wallpaper) {
             scene_.set_wallpaper(std::move(*wallpaper));
@@ -947,14 +944,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
     }
 
-    // A toggle turns back on the last mode that was not off. An explicit
-    // mode counts as soon as it is queued, ahead of a toggle behind it.
+    // A toggle turns back on the last accepted mode that was not off.
     seaside::SettingEdit adaptive_sync_edit(seaside::AdaptiveSyncEdit edit) noexcept {
-        if (edit.action == seaside::AdaptiveSyncAction::fullscreen) {
-            remember_adaptive_sync(seaside::AdaptiveSync::fullscreen);
-        } else if (edit.action == seaside::AdaptiveSyncAction::always) {
-            remember_adaptive_sync(seaside::AdaptiveSync::always);
-        }
         edit.restore = adaptive_sync_restore_;
         return {seaside::Setting::adaptive_sync, edit};
     }

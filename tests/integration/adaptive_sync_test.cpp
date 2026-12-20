@@ -5,6 +5,8 @@
 
 #include <chrono>
 #include <gtest/gtest.h>
+#include <optional>
+#include <utility>
 
 namespace seaside {
 namespace {
@@ -217,6 +219,114 @@ TEST_F(AdaptiveSync, RuntimeModeChangesRideTheNextFrameAndAreReportedOnIt) {
     ASSERT_TRUE(rig.set_game_fullscreen(true));
     ASSERT_TRUE(rig.wait([&] { return rig.adaptive_sync_applied(); }, a_few_frames));
     EXPECT_EQ(since().bufferless, 0U);
+}
+
+TEST_F(AdaptiveSync, AFailedOutputApplyKeepsAPendingRequest) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_TRUE(rig.set_game_fullscreen(true));
+    ASSERT_TRUE(rig.outputs().adaptive_sync_pending(rig.output()));
+    rig.drm().fail_apply = true;
+    EXPECT_FALSE(rig.outputs().apply(rig.config()));
+    rig.drm().fail_apply = false;
+    EXPECT_TRUE(rig.output().adaptive_sync_requested);
+    ASSERT_TRUE(rig.wait([&] { return rig.adaptive_sync_applied(); }, a_few_frames));
+    EXPECT_EQ(since().bufferless, 0U);
+    EXPECT_TRUE(settled());
+}
+
+TEST_F(AdaptiveSync, AFailedOutputApplyKeepsAnArmedRelease) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_TRUE(rig.set_game_fullscreen(true));
+    ASSERT_TRUE(rig.wait([&] { return rig.adaptive_sync_applied(); }, a_few_frames));
+    ASSERT_TRUE(rig.focus_game(false));
+    ASSERT_TRUE(rig.outputs().adaptive_sync_pending(rig.output()));
+    rig.drm().fail_apply = true;
+    EXPECT_FALSE(rig.outputs().apply(rig.config()));
+    rig.drm().fail_apply = false;
+    ASSERT_TRUE(rig.wait([&] { return !rig.adaptive_sync_applied(); }, 2s));
+    EXPECT_FALSE(rig.output().adaptive_sync_requested);
+    EXPECT_EQ(since().bufferless, 0U);
+}
+
+TEST_F(AdaptiveSync, ADisplayThatRejectsBufferCommitsGoesStraightToTheStandaloneCommit) {
+    ASSERT_NO_FATAL_FAILURE(start());
+    bench::reject_adaptive_sync_on_buffer(true);
+    const auto transition = [&](bool fullscreen) {
+        return rig.set_game_fullscreen(fullscreen) &&
+               rig.wait([&] { return rig.adaptive_sync_applied() == fullscreen && settled(); }, 2s);
+    };
+    ASSERT_TRUE(transition(true));
+    EXPECT_EQ(since().sync_rejected, 2U);
+    EXPECT_EQ(since().bufferless, 1U);
+    // Later changes skip the two frames a rejected buffer commit costs.
+    ASSERT_TRUE(transition(false));
+    ASSERT_TRUE(transition(true));
+    EXPECT_EQ(since().sync_rejected, 2U);
+    EXPECT_EQ(since().bufferless, 3U);
+    EXPECT_EQ(since().sync_bufferless, 3U);
+
+    // A new output configuration tries the buffer commit again.
+    bench::reject_adaptive_sync_on_buffer(false);
+    ASSERT_TRUE(rig.outputs().apply(rig.config()));
+    ASSERT_TRUE(transition(false));
+    EXPECT_EQ(since().bufferless, 3U);
+    EXPECT_EQ(since().sync_on_buffer, 1U);
+}
+
+TEST_F(AdaptiveSync, ALiveAdaptiveSyncEditSkipsTheOutputApplyPath) {
+    test::Directory directory;
+    const ConfigPaths paths{directory.path() / "config/seaside/config.toml",
+                            directory.path() / "state/seaside/last-good-config.toml"};
+    ConfigStore store;
+    ASSERT_TRUE(store.publish(paths.user, "[render]\nadaptive_sync = 'off'\n",
+                              PublishMode::create_user_file));
+    ASSERT_NO_FATAL_FAILURE(start(seaside::AdaptiveSync::off));
+    auto *loop = rig.scene().event_loop();
+    std::uint64_t applied_at = 0;
+    unsigned full_applies = 0;
+    // The session's apply and commit callbacks, with its publish config.
+    std::unique_ptr<LiveConfig> owner;
+    auto live = LiveConfig::create(
+        loop, store, paths, load_startup_config(store, paths), {},
+        [&](const Config &active, const Config &candidate,
+            const LiveConfig::Prepared &) -> std::expected<void, Diagnostic> {
+            applied_at = commit_counters().commits;
+            const auto applied = rig.outputs().apply_change(active, candidate);
+            if (!applied)
+                return std::unexpected(applied.error());
+            full_applies += *applied ? 1 : 0;
+            return {};
+        },
+        [&](LiveConfig::Change change, const LiveConfig::Prepared &) {
+            if (change == LiveConfig::Change::committed)
+                rig.config() = owner->transaction().active();
+        });
+    ASSERT_TRUE(live) << live.error();
+    owner = std::move(*live);
+    owner->session_ready();
+    ASSERT_TRUE(rig.set_game_fullscreen(true));
+
+    for (const auto &[action, expected] :
+         {std::pair{AdaptiveSyncAction::always, true}, std::pair{AdaptiveSyncAction::off, false},
+          std::pair{AdaptiveSyncAction::fullscreen, true}}) {
+        SCOPED_TRACE(static_cast<int>(action));
+        std::optional<LiveConfig::EditResult> result;
+        owner->edit({Setting::adaptive_sync, AdaptiveSyncEdit{action}},
+                    [&](LiveConfig::EditResult edited) { result = std::move(edited); });
+        // The game keeps presenting while the edit is saved and applied.
+        ASSERT_TRUE(rig.wait(
+            [&] {
+                (void)rig.repaint_game();
+                return result.has_value();
+            },
+            3s));
+        ASSERT_TRUE(*result) << result->error().message;
+        ASSERT_TRUE(rig.wait([&] { return commit_counters().commits > applied_at; }, a_few_frames));
+        EXPECT_EQ(rig.adaptive_sync_applied(), expected);
+    }
+    EXPECT_EQ(full_applies, 0U);
+    EXPECT_EQ(since().bufferless, 0U);
+    EXPECT_EQ(since().sync_on_buffer, 3U);
 }
 
 TEST(AdaptiveSyncConfig, OnlyAnAdaptiveSyncChangeSkipsTheOutputApplyPath) {
