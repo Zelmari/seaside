@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Build the Arch package in a clean, current archlinux container, so it links the
+# libraries Arch ships today rather than whatever the build machine has.
+# Usage: packaging/repo/build-package STAGING_DIRECTORY [PKGREL]
+#   STAGING_DIRECTORY comes from packaging/prepare-source. PKGREL overrides pkgrel
+#   for a rebuild of the same source. Needs podman (run with sudo if rootless fails).
+set -euo pipefail
+if [[ $# -lt 1 || ! -f $1/PKGBUILD ]]; then
+    printf 'Usage: %s STAGING_DIRECTORY [PKGREL]\n' "$0" >&2
+    exit 2
+fi
+stage=$(realpath -- "$1")
+pkgrel=${2:-}
+if [[ -n $pkgrel ]]; then sed -i "s/^pkgrel=.*/pkgrel=$pkgrel/" "$stage/PKGBUILD"; fi
+podman run --rm -v "$stage:/pkg:Z" docker.io/library/archlinux:latest bash -euo pipefail -c '
+    pacman -Syu --noconfirm --needed base-devel git >/dev/null
+    cd /pkg && source PKGBUILD
+    pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}" >/dev/null
+    useradd -m builder && chown -R builder /pkg
+    su builder -c "cd /pkg && MAKEFLAGS=-j\$(nproc) makepkg --noconfirm"
+    chown -R --reference=/pkg/.. /pkg 2>/dev/null || true
+'
+ls -l "$stage"/*.pkg.tar.zst
