@@ -16,32 +16,15 @@ open. [Verification and support status](Specification/PUBLIC_DOCUMENTATION.md)
 
 ## Install or upgrade on Arch
 
-On x86-64 Arch Linux, paste this block into a Bash terminal. It updates Arch,
-downloads the latest stable Seaside release, verifies its checksum, and
-installs it with pacman. Use the same block for a first install or an upgrade.
+On x86-64 Arch Linux or CachyOS, run:
 
 ```bash
-(
-  set -euo pipefail
-  sudo pacman -Syu --needed curl jq
-
-  downloads=$(mktemp -d)
-  trap 'rm -rf -- "$downloads"' EXIT
-  cd "$downloads"
-
-  release_info=$(curl -fsSL 'https://api.github.com/repos/Zelmari/seaside/releases/latest' |
-    jq -er '[
-      .tag_name,
-      ([.assets[].name | select(test("^seaside-[0-9][A-Za-z0-9._+-]*-x86_64\\.pkg\\.tar\\.zst$"))] |
-        if length == 1 then .[0] else error("Expected one Seaside Arch package") end)
-    ] | @tsv')
-  IFS=$'\t' read -r tag package <<< "$release_info"
-  release="https://github.com/Zelmari/seaside/releases/download/$tag"
-  curl -fsSL --fail-early -O "$release/$package" -O "$release/SHA256SUMS"
-  awk -v package="$package" '$2 == package' SHA256SUMS | sha256sum --check --strict
-  sudo pacman -U "./$package"
-)
+curl -fsSL https://raw.githubusercontent.com/Zelmari/seaside/main/install.sh | bash
 ```
+
+The installer trusts the Seaside signing key (`B90D 4100 5E21 3581 8C77  D98A E587 B092 6ADC 2DA8`), adds the signed `[seaside]` repository to `/etc/pacman.conf`, and installs Seaside with a system upgrade. After that, Seaside updates with the rest of the system through `sudo pacman -Syu`. To remove it, run `sudo pacman -R seaside` and delete the `[seaside]` block from `/etc/pacman.conf`. [Installer source](install.sh)
+
+To install one release by hand instead, download `seaside-*-x86_64.pkg.tar.zst` and `SHA256SUMS` from the [latest release](https://github.com/Zelmari/seaside/releases/latest), check the package with `sha256sum --check --ignore-missing SHA256SUMS`, and install it with `sudo pacman -U`.
 
 After upgrading, save your work, run `seasidectl exit`, and start `seaside`
 again from the TTY to use the new version. Pacman keeps your user configuration.
