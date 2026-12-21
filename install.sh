@@ -18,7 +18,8 @@ fail() { printf 'seaside install: %s\n' "$*" >&2; exit 1; }
 [[ $(uname -m) == x86_64 ]] || fail "Seaside packages are built for x86-64 only"
 if [[ $EUID == 0 ]]; then sudo() { "$@"; }; else command -v sudo >/dev/null || fail "sudo is required"; fi
 # When piped into bash, stdin is the script, so prompts read from the terminal instead.
-if [[ -r /dev/tty ]] && { : < /dev/tty; } 2>/dev/null; then prompt_input=/dev/tty; else prompt_input=/dev/stdin; fi
+# Without a terminal (CI, containers), pacman runs unattended.
+if { : < /dev/tty; } 2>/dev/null; then prompt_input=/dev/tty; confirm=(); else prompt_input=/dev/null; confirm=(--noconfirm); fi
 
 say "Trusting the Seaside signing key ${key_fingerprint: -16}"
 key_file=$(mktemp)
@@ -40,7 +41,7 @@ else
 fi
 
 say "Installing Seaside (this also upgrades the system, as pacman requires)"
-sudo pacman -Syu --needed seaside < "$prompt_input"
+sudo pacman -Syu --needed "${confirm[@]}" seaside < "$prompt_input"
 
 say "Seaside $(pacman -Q seaside | cut -d' ' -f2) is installed"
 printf 'Start it from a text console (TTY) with: seaside\n'
