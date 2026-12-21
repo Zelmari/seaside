@@ -28,9 +28,16 @@ curl -fsSL "$key_url" -o "$key_file"
 downloaded=$(gpg --batch --with-colons --import-options show-only --import "$key_file" 2>/dev/null |
     awk -F: '/^fpr/{print $10; exit}')
 [[ $downloaded == "$key_fingerprint" ]] || fail "the downloaded key does not match fingerprint $key_fingerprint"
-if [[ ! -d /etc/pacman.d/gnupg ]]; then sudo pacman-key --init >/dev/null; fi
-sudo pacman-key --add "$key_file" >/dev/null 2>&1
-sudo pacman-key --lsign-key "$key_fingerprint" >/dev/null 2>&1
+trust_key() {
+    sudo pacman-key --add "$key_file" >/dev/null 2>&1 &&
+        sudo pacman-key --lsign-key "$key_fingerprint" >/dev/null 2>&1
+}
+if ! trust_key; then
+    # Fresh images (containers, bootstrap tarballs) ship without an initialized keyring.
+    sudo pacman-key --init >/dev/null 2>&1
+    sudo pacman-key --populate >/dev/null 2>&1
+    trust_key || { sudo pacman-key --lsign-key "$key_fingerprint"; fail "pacman could not trust the Seaside signing key"; }
+fi
 
 if grep -q '^\[seaside\]' "$pacman_conf"; then
     say "The [seaside] repository is already in $pacman_conf"
