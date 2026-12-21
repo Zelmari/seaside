@@ -257,6 +257,23 @@ and the signing key in `~/.local/share/seaside-repo/gnupg`; set
 `SEASIDE_REPO_GNUPGHOME` to use another location. The key's fingerprint is
 pinned in `install.sh`, and its public half is `packaging/repo/seaside-repo.asc`.
 
+## Smoke-test an installed session
+
+`tools/session-smoke` checks a running, installed Seaside session in under
+a minute. Run it as the session's user from another shell, for example over
+SSH, while Seaside runs on a local console. It covers IPC status and
+integrations, outputs and the hardware cursor, window states, tiling
+operations, workspaces and the scratchpad, background launches, window and
+output capture, an authorized X11 connection, night light, tearing and
+adaptive sync, keybindings, the event stream, and frame presentation. It
+needs `python3`. With `--input` and passwordless `sudo`, it also drives a
+virtual keyboard and a 500 Hz virtual mouse. It opens its own terminals on
+workspace 4 and restores every setting it changes.
+
+Before announcing a release, install it on clean Arch and CachyOS systems
+with the README's one-line installer, start `seaside` on the console, and
+run `tools/session-smoke --input`.
+
 ## Build in a clean Arch chroot
 
 Use Arch's `devtools` and a fresh root with `base-devel` for a package

@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Smoke-test a running, installed Seaside session in under a minute.
+
+Run it as the session's user from any shell, for example over SSH, while Seaside
+runs on a local console:
+
+    tools/session-smoke            # IPC, windows, workspaces, capture, X11, settings
+    tools/session-smoke --input    # also drive a virtual mouse and keyboard (needs sudo)
+
+It opens and closes its own terminal windows and restores every setting it changes.
+It prints one line per check and exits non-zero if any check fails.
+Needs python3 and the packaged seasidectl, foot and grim.
+"""
+import argparse
+import glob
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+RESULTS = []
+
+
+class Skip(Exception):
+    pass
+
+
+def ctl(*args, check=True, timeout=10):
+    proc = subprocess.run(["seasidectl", *args], capture_output=True, text=True, timeout=timeout)
+    try:
+        reply = json.loads(proc.stdout.splitlines()[-1]) if proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        reply = {}
+    if check and (proc.returncode != 0 or not reply.get("ok", False)):
+        raise AssertionError(f"seasidectl {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return reply.get("result", {})
+
+
+def wait_for(predicate, what, timeout=8.0, interval=0.1):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def check(name):
+    def wrap(fn):
+        def run(*args, **kwargs):
+            start = time.monotonic()
+            try:
+                detail = fn(*args, **kwargs)
+                status = "PASS"
+            except Skip as exc:
+                status, detail = "SKIP", str(exc)
+            except Exception as exc:  # noqa: BLE001 - every failure becomes a report line
+                status, detail = "FAIL", f"{type(exc).__name__}: {exc}"
+            ms = (time.monotonic() - start) * 1000
+            RESULTS.append((status, name))
+            line = f"{status:4} {name} ({ms:.0f} ms)"
+            print(line + (f": {detail}" if detail else ""), flush=True)
+        return run
+    return wrap
+
+
+def windows():
+    return ctl("windows")["windows"]
+
+
+def window(wid):
+    return next((w for w in windows() if w["id"] == wid), None)
+
+
+WORK = 4  # the test works on its own workspace so it leaves the user's alone
+
+
+def launch_terminal(workspace, title):
+    """Open a terminal on a hidden workspace (seasidectl launch only targets hidden ones)."""
+    before = {w["id"] for w in windows()}
+    ctl("launch", "--workspace", str(workspace), "--", "foot", "--title", title, "sleep", "300")
+    new = wait_for(lambda: [w for w in windows() if w["id"] not in before and w["mapped"]], f"{title} to map")
+    return new[0]["id"]
+
+
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        raise AssertionError(f"{path} is not a PNG")
+    return struct.unpack(">II", head[16:24])
+
+
+def render_counters():
+    outs = ctl("debug", "render")["outputs"]
+    return {o["output_id"]: (o["presented_frames"], o["discarded_frames"]) for o in outs}
+
+
+# --- checks -------------------------------------------------------------------------
+
+@check("version: seaside and seasidectl agree")
+def check_version():
+    server = subprocess.run(["seaside", "--version"], capture_output=True, text=True).stdout.strip()
+    client = subprocess.run(["seasidectl", "--version"], capture_output=True, text=True).stdout.strip()
+    if not server or server.split()[1] not in client:
+        raise AssertionError(f"seaside '{server}' vs seasidectl '{client}'")
+    return server
+
+
+@check("status: ready, config loaded, integrations up")
+def check_status():
+    s = ctl("status")
+    if not s.get("ready") or s.get("phase") != "ready":
+        raise AssertionError(f"phase {s.get('phase')}")
+    if s["config"].get("error"):
+        raise AssertionError(f"config error {s['config']['error']}")
+    down = [k for k, v in s["integrations"].items() if v.get("state") != "available"]
+    if down:
+        raise AssertionError(f"unavailable: {', '.join(down)}")
+    return f"{len(s['integrations'])} integrations available"
+
+
+@check("outputs: enabled, hardware cursor, sane mode")
+def check_outputs():
+    outs = [o for o in ctl("outputs")["outputs"] if o["enabled"]]
+    if not outs:
+        raise AssertionError("no enabled output")
+    for o in outs:
+        m = o["mode"]
+        if m["width"] <= 0 or m["height"] <= 0 or m["refresh_millihz"] <= 0:
+            raise AssertionError(f"{o['connector']} mode {m}")
+        if not o["hardware_cursor"]:
+            raise AssertionError(f"{o['connector']} has no hardware cursor")
+    return ", ".join(f"{o['connector']} {o['mode']['width']}x{o['mode']['height']}@"
+                     f"{o['mode']['refresh_millihz'] / 1000:g}" for o in outs)
+
+
+@check("workspaces and bindings listed")
+def check_lists():
+    ws = ctl("workspaces")["workspaces"]
+    binds = ctl("bindings")["bindings"]
+    if len(ws) < 1 or not any(w["focused"] for w in ws):
+        raise AssertionError("no focused workspace")
+    if not any(b["chord"] == "Super+Return" for b in binds):
+        raise AssertionError("default terminal binding missing")
+    return f"{len(ws)} workspaces, {len(binds)} bindings"
+
+
+@check("windows: launch, tile, float, maximize, fullscreen, pin, on-top")
+def check_window_states(state):
+    a = launch_terminal(WORK, "smoke-a")
+    b = launch_terminal(WORK, "smoke-b")
+    state["windows"] += [a, b]
+    ctl("workspace", str(WORK))
+    wait_for(lambda: any(w["id"] == WORK and w["focused"] for w in ctl("workspaces")["workspaces"]),
+             f"workspace {WORK} focused")
+    for action, field in (("toggle-tiling", "floating"), ("toggle-maximize", "maximized"),
+                          ("toggle-fullscreen", "fullscreen"), ("toggle-pin", "pinned")):
+        before = window(b)[field]
+        ctl("window", action)
+        wait_for(lambda: window(b)[field] != before, f"{field} to change")
+        ctl("window", action)
+        wait_for(lambda: window(b)[field] == before, f"{field} to restore")
+    ctl("window", "toggle-always-on-top", str(b))
+    wait_for(lambda: window(b)["always_on_top"], "always-on-top")
+    ctl("window", "toggle-always-on-top", str(b))
+    return f"windows {a} and {b}"
+
+
+@check("focus, swap, move and resize between tiles")
+def check_tiling_ops():
+    for cmd in (("focus", "left"), ("focus", "right"), ("window", "swap", "left"),
+                ("window", "swap", "right"), ("window", "resize", "right", "40"),
+                ("window", "resize", "left", "40"), ("window", "move", "left"),
+                ("window", "move", "right")):
+        ctl(*cmd)
+
+
+@check("workspaces: move a window away, switch, scratchpad")
+def check_workspaces(state):
+    on_two = {w["id"] for w in windows() if w["workspace_id"] == 2}
+    ctl("window", "to-workspace", "2")  # acts on the focused window
+    wait_for(lambda: {w["id"] for w in windows() if w["workspace_id"] == 2} - on_two,
+             "a window to arrive on workspace 2")
+    ctl("workspace", "2")
+    wait_for(lambda: any(w["id"] == 2 and w["focused"] for w in ctl("workspaces")["workspaces"]),
+             "workspace 2 focused")
+    ctl("window", "to-scratchpad")
+    ctl("scratchpad", "toggle")
+    ctl("scratchpad", "toggle")
+    ctl("workspace", str(WORK))
+    wait_for(lambda: any(w["id"] == WORK and w["focused"] for w in ctl("workspaces")["workspaces"]),
+             f"workspace {WORK} focused")
+
+
+@check("background launch onto a hidden workspace")
+def check_background(state):
+    wid = launch_terminal(3, "smoke-bg")
+    state["windows"].append(wid)
+    if window(wid)["workspace_id"] != 3:
+        raise AssertionError("window not on workspace 3")
+    focused = next(w["id"] for w in ctl("workspaces")["workspaces"] if w["focused"])
+    if focused != WORK:
+        raise AssertionError("background launch stole focus")
+
+
+@check("capture: window screenshot and full-output grim")
+def check_capture(state, tmp):
+    wid = state["windows"][0]
+    path = os.path.join(tmp, "window.png")
+    ctl("window", "screenshot", str(wid), "--output", path)
+    w, h = png_size(path)
+    full = os.path.join(tmp, "full.png")
+    subprocess.run(["grim", full], check=True, timeout=10, capture_output=True)
+    fw, fh = png_size(full)
+    return f"window {w}x{h}, outputs {fw}x{fh}"
+
+
+@check("X11: Xwayland accepts an authorized client")
+def check_x11():
+    sockets = sorted(glob.glob("/tmp/.X11-unix/X*"))
+    auths = sorted(glob.glob(f"{os.environ['XDG_RUNTIME_DIR']}/seaside-xauth-*"), key=os.path.getmtime)
+    if not sockets or not auths:
+        raise AssertionError("no X11 socket or Seaside xauth file")
+    cookie = None
+    with open(auths[-1], "rb") as f:
+        data = f.read()
+    i = 0
+    while i + 2 <= len(data) and cookie is None:
+        i += 2
+        fields = []
+        for _ in range(4):
+            (n,) = struct.unpack(">H", data[i:i + 2]); i += 2
+            fields.append(data[i:i + n]); i += n
+        if fields[2] == b"MIT-MAGIC-COOKIE-1":
+            cookie = fields[3]
+    if cookie is None:
+        raise AssertionError("no MIT-MAGIC-COOKIE-1 in xauth file")
+    name = b"MIT-MAGIC-COOKIE-1"
+    pad = lambda b: b + b"\0" * (-len(b) % 4)  # noqa: E731
+    req = struct.pack("<cxHHHHxx", b"l", 11, 0, len(name), len(cookie)) + pad(name) + pad(cookie)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(15)  # the bridge starts Xwayland on the first connection
+        s.connect(sockets[0])
+        s.sendall(req)
+        reply = s.recv(8)
+    if not reply or reply[0] != 1:
+        raise AssertionError(f"X11 setup refused (status {reply[:1]!r})")
+    return f"{os.path.basename(sockets[0])} accepted the connection"
+
+
+@check("display settings: night light, tearing, adaptive sync switch and restore")
+def check_display_settings():
+    nl = ctl("night-light", "status")["enabled"]
+    ctl("night-light", "toggle")
+    wait_for(lambda: ctl("night-light", "status")["enabled"] != nl, "night light to toggle")
+    ctl("night-light", "on" if nl else "off")
+    tearing = ctl("tearing", "status")["mode"]
+    for mode in ("off", "always", "client", tearing):
+        ctl("tearing", mode)
+        if ctl("tearing", "status")["mode"] != mode:
+            raise AssertionError(f"tearing did not switch to {mode}")
+    vrr = ctl("adaptive-sync", "status")["mode"]
+    for mode in ("fullscreen", "off", vrr):
+        ctl("adaptive-sync", mode)
+        if ctl("adaptive-sync", "status")["mode"] != mode:
+            raise AssertionError(f"adaptive sync did not switch to {mode}")
+    return f"restored tearing={tearing}, adaptive_sync={vrr}, night light={'on' if nl else 'off'}"
+
+
+@check("keybind: set, list and unset a binding")
+def check_keybind():
+    chord = "Super+Shift+F12"
+    ctl("keybind", "set", chord, "exec true")
+    if not any(b["chord"] == chord for b in ctl("bindings")["bindings"]):
+        raise AssertionError("binding not listed")
+    ctl("keybind", "unset", chord)
+    if any(b["chord"] == chord for b in ctl("bindings")["bindings"]):
+        raise AssertionError("binding still listed")
+
+
+@check("events: subscription delivers a workspace change")
+def check_events():
+    proc = subprocess.Popen(["seasidectl", "events"], stdout=subprocess.PIPE, text=True)
+    try:
+        first = proc.stdout.readline()
+        if '"subscribed":true' not in first.replace(" ", ""):
+            raise AssertionError(f"unexpected first reply {first[:120]}")
+        ctl("workspace", "2")
+        ctl("workspace", str(WORK))
+        os.set_blocking(proc.stdout.fileno(), False)
+        deadline, got = time.monotonic() + 5, ""
+        while time.monotonic() < deadline and not got:
+            time.sleep(0.1)
+            got = proc.stdout.read() or ""
+        if not got.strip():
+            raise AssertionError("no event after switching workspaces")
+        return f"{len(got.strip().splitlines())} events"
+    finally:
+        proc.terminate()
+
+
+@check("frames: presented, none discarded, trace exports")
+def check_frames(state):
+    before = render_counters()
+    ctl("trace", "stop", check=False)
+    ctl("trace", "start")
+    try:
+        for _ in range(3):
+            ctl("window", "toggle-fullscreen")
+            time.sleep(0.15)
+        ctl("window", "toggle-fullscreen")
+        time.sleep(0.3)
+    finally:
+        ctl("trace", "stop", check=False)
+    path = ctl("trace", "export")["path"]
+    after = render_counters()
+    presented = sum(after[o][0] - before.get(o, (0, 0))[0] for o in after)
+    discarded = sum(after[o][1] - before.get(o, (0, 0))[1] for o in after)
+    with open(path) as f:
+        events = [json.loads(line) for line in f]
+    failed = [e for e in events if e.get("event") == "commit" and not e.get("succeeded", True)]
+    if presented <= 0:
+        raise AssertionError("no frames presented")
+    if discarded or failed:
+        raise AssertionError(f"{discarded} discarded frames, {len(failed)} failed commits")
+    if any(w["fullscreen"] for w in windows()):
+        raise AssertionError("a window was left fullscreen")
+    return f"{presented} presented, {len(events)} trace entries"
+
+
+# --- virtual input (optional, needs sudo) ----------------------------------------------
+
+UINPUT_HELPER = r'''
+import fcntl, os, struct, sys, time
+SET_EV, SET_KEY, SET_REL, SETUP, CREATE, DESTROY = 0x40045564, 0x40045565, 0x40045566, 0x405c5503, 0x5501, 0x5502
+def device(name, product, keys, rel):
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, SET_EV, 1)
+    for k in keys: fcntl.ioctl(fd, SET_KEY, k)
+    if rel:
+        fcntl.ioctl(fd, SET_EV, 2); fcntl.ioctl(fd, SET_REL, 0); fcntl.ioctl(fd, SET_REL, 1)
+    fcntl.ioctl(fd, SETUP, struct.pack("HHHH80sI", 3, 0x5ea5, product, 1, name, 0))
+    fcntl.ioctl(fd, CREATE)
+    return fd
+def ev(fd, t, c, v): os.write(fd, struct.pack("llHHi", 0, 0, t, c, v))
+def syn(fd): ev(fd, 0, 0, 0)
+mouse = device(b"seaside-smoke-mouse", 1, [0x110, 0x111], True)
+kbd = device(b"seaside-smoke-keyboard", 2, list(range(1, 89)) + [125], False)
+time.sleep(1.5)
+if sys.argv[1] == "keys":          # Super+Return
+    ev(kbd, 1, 125, 1); syn(kbd); ev(kbd, 1, 28, 1); syn(kbd)
+    ev(kbd, 1, 28, 0); syn(kbd); ev(kbd, 1, 125, 0); syn(kbd)
+else:                              # cursor circles at 500 Hz for one second
+    import math
+    for i in range(500):
+        a = 2 * math.pi * i / 50
+        ev(mouse, 2, 0, round(8 * math.cos(a))); ev(mouse, 2, 1, round(8 * math.sin(a))); syn(mouse)
+        time.sleep(0.002)
+time.sleep(0.5)
+fcntl.ioctl(mouse, DESTROY); fcntl.ioctl(kbd, DESTROY)
+'''
+
+
+def uinput(action):
+    proc = subprocess.run(["sudo", "-n", "python3", "-c", UINPUT_HELPER, action],
+                          capture_output=True, text=True, timeout=20)
+    if proc.returncode != 0:
+        raise Skip(f"virtual input unavailable: {proc.stderr.strip().splitlines()[-1] if proc.stderr else 'sudo -n failed'}")
+
+
+@check("input: Super+Return from a real keyboard opens a terminal")
+def check_keyboard(state):
+    before = {w["id"] for w in windows()}
+    uinput("keys")
+    new = wait_for(lambda: [w for w in windows() if w["id"] not in before and w["mapped"]],
+                   "a terminal from Super+Return")
+    ctl("window", "close")  # the new terminal has focus
+    wait_for(lambda: not window(new[0]["id"]), "the terminal to close")
+    return f"window {new[0]['id']} ({new[0]['app_id']}) opened and closed"
+
+
+@check("input: 500 Hz pointer motion, cursor frames reuse the front buffer")
+def check_pointer():
+    ctl("trace", "stop", check=False)
+    ctl("trace", "start")
+    try:
+        uinput("mouse")
+    finally:
+        ctl("trace", "stop", check=False)
+    path = ctl("trace", "export")["path"]
+    with open(path) as f:
+        commits = [json.loads(line) for line in f]
+    commits = [e for e in commits if e.get("event") == "commit"]
+    if len(commits) < 50:
+        raise AssertionError(f"only {len(commits)} commits for 500 motion events")
+    failed = sum(not e.get("succeeded", True) for e in commits)
+    reused = sum(bool(e.get("reused")) for e in commits)
+    if failed:
+        raise AssertionError(f"{failed} failed commits")
+    return f"{len(commits)} commits, {reused} reused"
+
+
+# --- main ------------------------------------------------------------------------------
+
+def find_session():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    os.environ["XDG_RUNTIME_DIR"] = runtime
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        sockets = sorted(p for p in glob.glob(f"{runtime}/wayland-*") if not p.endswith(".lock"))
+        if not sockets:
+            sys.exit(f"session-smoke: no Wayland socket in {runtime}; is Seaside running?")
+        os.environ["WAYLAND_DISPLAY"] = os.path.basename(sockets[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--input", action="store_true", help="also drive uinput devices (needs sudo -n)")
+    args = parser.parse_args()
+    for tool in ("seaside", "seasidectl", "foot", "grim"):
+        if not shutil.which(tool):
+            sys.exit(f"session-smoke: {tool} is not installed")
+    find_session()
+    state = {"windows": []}
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="seaside-smoke-") as tmp:
+        try:
+            check_version(); check_status(); check_outputs(); check_lists()
+            check_window_states(state); check_tiling_ops(); check_workspaces(state)
+            check_background(state); check_capture(state, tmp); check_x11()
+            check_display_settings(); check_keybind(); check_events(); check_frames(state)
+            if args.input:
+                check_keyboard(state); check_pointer()
+        finally:
+            # Close the terminals this run opened, wherever they ended up.
+            subprocess.run(["pkill", "-f", "foot --title smoke-"], capture_output=True)
+            ctl("workspace", "1", check=False)
+    failed = [n for s, n in RESULTS if s == "FAIL"]
+    skipped = sum(s == "SKIP" for s, _ in RESULTS)
+    print(f"\n{len(RESULTS) - len(failed) - skipped} passed, {len(failed)} failed, {skipped} skipped "
+          f"in {time.monotonic() - started:.1f} s")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

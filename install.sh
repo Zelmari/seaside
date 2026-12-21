@@ -50,6 +50,17 @@ fi
 say "Installing Seaside (this also upgrades the system, as pacman requires)"
 sudo pacman -Syu --needed "${confirm[@]}" seaside < "$prompt_input"
 
+# The user's service manager started at login, before PipeWire's user units were
+# installed, so it would not start them until the next login. Start them now, or
+# Seaside's screen sharing, screenshots portal and audio stay unavailable.
+services_ready=false
+if [[ $EUID != 0 ]] && systemctl --user daemon-reload 2>/dev/null; then
+    systemctl --user start pipewire.socket pipewire-pulse.socket 2>/dev/null && services_ready=true
+fi
+
 say "Seaside $(pacman -Q seaside | cut -d' ' -f2) is installed"
+if ! $services_ready; then
+    printf 'Log out and back in (or reboot) before the first start, so audio and screen sharing work.\n'
+fi
 printf 'Start it from a text console (TTY) with: seaside\n'
 printf 'Future updates arrive with: sudo pacman -Syu\n'
