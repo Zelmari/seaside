@@ -1,3 +1,4 @@
+#include "alpha-modifier-v1-client-protocol.h"
 #include "automation.hpp"
 #include "desktop.hpp"
 #include "ext-image-capture-source-v1-client-protocol.h"
@@ -37,6 +38,7 @@
 #include <fstream>
 #include <functional>
 #include <linux/input-event-codes.h>
+#include <map>
 #include <memory>
 #include <png.h>
 #include <poll.h>
@@ -223,6 +225,7 @@ struct Client {
     wl_compositor *compositor = nullptr;
     wl_subcompositor *subcompositor = nullptr;
     wp_viewporter *viewporter = nullptr;
+    wp_alpha_modifier_v1 *alpha_modifier = nullptr;
     wp_linux_drm_syncobj_manager_v1 *sync_manager = nullptr;
     wl_shm *shm = nullptr;
     xdg_wm_base *shell = nullptr;
@@ -257,6 +260,8 @@ struct Client {
     std::uint32_t depressed_modifiers = 0;
     unsigned seat_globals = 0;
     unsigned seat_index = 1;
+    std::vector<std::string> interfaces;
+    std::map<std::string, std::uint32_t, std::less<>> versions;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
     Configure pending;
@@ -459,7 +464,12 @@ const xdg_wm_base_listener shell_listener{.ping = ping};
 void global(void *data, wl_registry *registry, std::uint32_t name, const char *interface,
             std::uint32_t version) {
     auto &client = *static_cast<Client *>(data);
-    if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
+    client.interfaces.emplace_back(interface);
+    client.versions[interface] = version;
+    if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
+        client.alpha_modifier = static_cast<wp_alpha_modifier_v1 *>(
+            wl_registry_bind(registry, name, &wp_alpha_modifier_v1_interface, 1));
+    } else if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
         client.compositor = static_cast<wl_compositor *>(
             wl_registry_bind(registry, name, &wl_compositor_interface,
                              std::min(version, client.compositor_version)));
@@ -1641,6 +1651,116 @@ bool check_idle_resize(const Fixture &fixture, Connection &connection, Client &c
     return true;
 }
 
+// A paced move follows every report in the model and projects once per frame.
+bool run_paced_move(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto output = fixture.output();
+    REQUIRE(output);
+    REQUIRE(desktop.add_output(part3_output_handle(output.get()), "headless", output_bounds));
+    desktop.enable_frame_paced_resize();
+    unsigned projections = 0;
+    desktop.on_projection([&] { ++projections; });
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client));
+    REQUIRE(connection.attach(client, ordinary_width, ordinary_height));
+    REQUIRE(connection.wait(client, [&] { return client.configured.activated; }));
+    const auto id = desktop.windows().focused_window();
+    REQUIRE(id);
+    const auto initial = desktop.windows().view(*id).geometry;
+    const auto shown_at = [&](WindowRect geometry) {
+        seaside_scene_target target{};
+        return fixture.scene.window_at(geometry.x + 1, geometry.y + 1, target) &&
+               target.id == *id && target.sx == 1 && target.sy == 1;
+    };
+    REQUIRE(shown_at(initial));
+    const double x = initial.x + 10, y = initial.y + 10;
+    REQUIRE(begin_drag(fixture, *id, BTN_LEFT, x, y));
+    REQUIRE(pump_frames(connection, client));
+
+    // Starting the move projects at once.
+    auto before = projections;
+    desktop.motion(x + 1, y);
+    REQUIRE(projections == before + 1);
+    REQUIRE(shown_at(desktop.windows().view(*id).geometry));
+    before = projections;
+    for (int step = 2; step <= 6; ++step) {
+        desktop.motion(x + step, y + 0.4 * step);
+    }
+    const auto moved = desktop.windows().view(*id).geometry;
+    REQUIRE(moved.x == initial.x + 6 && moved.y == initial.y + 2);
+    REQUIRE(projections == before && !shown_at(moved));
+    // An idle output projects on the frame the move schedules.
+    REQUIRE(connection.wait(client, [&] { return projections == before + 1; }));
+    REQUIRE(shown_at(moved));
+    REQUIRE(pump_frames(connection, client) && projections == before + 1);
+
+    // A release before the next frame places the window at its exact final position.
+    // Whole-pixel steps keep their fractions, so this lands one pixel above y - 3.2.
+    desktop.motion(x + 30, y - 5.5);
+    desktop.motion(x + 20, y - 3.2);
+    REQUIRE(!shown_at(desktop.windows().view(*id).geometry));
+    desktop.button(0, BTN_LEFT, false, super, x + 20, y - 3.2);
+    const auto dropped = desktop.windows().view(*id).geometry;
+    REQUIRE(dropped.x == initial.x + 20 && dropped.y == initial.y - 4);
+    REQUIRE(shown_at(dropped));
+    before = projections;
+    REQUIRE(pump_frames(connection, client) && projections == before);
+    return true;
+}
+
+// A move paces to whichever output shows the window, not only its home output.
+bool run_paced_move_across_outputs(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto home = fixture.output();
+    auto neighbor = fixture.output();
+    REQUIRE(home && neighbor);
+    REQUIRE(desktop.add_output(part3_output_handle(home.get()), "home", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(neighbor.get()), "neighbor", {160, 0, 160, 90}));
+    desktop.enable_frame_paced_resize();
+    unsigned projections = 0;
+    desktop.on_projection([&] { ++projections; });
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client));
+    REQUIRE(connection.attach(client, ordinary_width, ordinary_height));
+    REQUIRE(connection.wait(client, [&] { return client.configured.activated; }));
+    const auto id = desktop.windows().focused_window();
+    REQUIRE(id);
+    const auto shown_at = [&](WindowRect geometry) {
+        seaside_scene_target target{};
+        return fixture.scene.window_at(geometry.x + 1, geometry.y + 1, target) &&
+               target.id == *id && target.sx == 1 && target.sy == 1;
+    };
+    const auto initial = desktop.windows().view(*id).geometry;
+    REQUIRE(initial.x + initial.width <= 160 && shown_at(initial));
+    const double x = initial.x + 10, y = initial.y + 10;
+    REQUIRE(begin_drag(fixture, *id, BTN_LEFT, x, y));
+    desktop.motion(x + 1, y);
+    // Straddle both outputs, then leave only the one being crossed onto producing frames.
+    const double straddle = 170 - initial.x - initial.width;
+    desktop.motion(x + straddle, y);
+    REQUIRE(pump_frames(connection, client));
+    REQUIRE(part3_output_set_enabled(home.get(), false));
+    auto before = projections;
+    for (int step = 2; step <= 120; step += 2) {
+        desktop.motion(x + straddle + step, y);
+    }
+    auto moved = desktop.windows().view(*id).geometry;
+    REQUIRE(moved.x >= 160 && projections == before && !shown_at(moved));
+    REQUIRE(connection.wait(client, [&] { return projections == before + 1; }));
+    REQUIRE(shown_at(moved));
+
+    // With no output left to frame it, the move projects at once.
+    REQUIRE(part3_output_set_enabled(neighbor.get(), false));
+    before = projections;
+    desktop.motion(x + straddle + 125, y);
+    moved = desktop.windows().view(*id).geometry;
+    REQUIRE(projections == before + 1 && shown_at(moved));
+    desktop.button(0, BTN_LEFT, false, super, x + straddle + 125, y);
+    return true;
+}
+
 bool run_opening_transaction(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     OpeningDeadline deadline;
@@ -2156,6 +2276,12 @@ struct LayerSeat : seaside::TtyInputObserver {
         return fixture.scene.pointer_content(surface, content);
     }
 
+    bool pointer_position(double &px, double &py) noexcept override {
+        px = x;
+        py = y;
+        return true;
+    }
+
     bool place_pointer(double px, double py) noexcept override {
         x = px;
         y = py;
@@ -2176,8 +2302,9 @@ struct LayerSeat : seaside::TtyInputObserver {
         fixture.scene.set_input_popup(popup, surface, cursor);
     }
 
-    bool start() {
-        auto created = seaside::TtyInput::create(fixture.backend, *this, {.pointer_targets = true});
+    bool start(bool client_cursor = false) {
+        auto created = seaside::TtyInput::create(
+            fixture.backend, *this, {.pointer_targets = true, .client_cursor = client_cursor});
         if (!created || !(*created)->enable_keyboard(fixture.display)) {
             return false;
         }
@@ -3245,6 +3372,377 @@ bool run_layer_shell(const Fixture &fixture) {
     return true;
 }
 
+// Answer every outstanding configure with a buffer of the configured size.
+bool settle_clients(Connection &connection, std::span<Client *const> clients) {
+    for (int round = 0; round < 16; ++round) {
+        REQUIRE(connection.roundtrip(*clients.front()));
+        bool answered = false;
+        for (auto *client : clients) {
+            if (client->toplevel && client->serial != client->acked_serial) {
+                answered = true;
+                REQUIRE(connection.attach_configured(*client));
+            }
+        }
+        if (!answered) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Eight tiles on two workspaces under a panel. Returns the clients and IDs in
+// mapping order: four on hidden workspace 2, then four on visible workspace 1.
+bool map_two_workspaces(const Fixture &fixture, Connection &connection, Client &owner,
+                        std::array<Client, 8> &clients, std::vector<Client *> &settled,
+                        std::array<WindowId, 8> &ids) {
+    auto &desktop = fixture.desktop;
+    settled.push_back(&owner);
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        if (i == 0 || i == 4) {
+            REQUIRE(desktop.action(action(ActionKind::workspace, i == 0 ? 2 : 1)));
+        }
+        auto &client = clients[i];
+        REQUIRE(connection.connect_sibling(client, owner) && connection.open(client));
+        settled.push_back(&client);
+        REQUIRE(settle_clients(connection, settled));
+        ids[i] = desktop.windows().focused_window().value_or(0);
+        REQUIRE(ids[i] && fixture.scene.window_surface(ids[i]));
+    }
+    // Let any staged opening expire before the caller counts configures.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    REQUIRE(connection.wait(owner, [&] { return std::chrono::steady_clock::now() > deadline; }));
+    REQUIRE(settle_clients(connection, settled));
+    const auto &windows = desktop.windows();
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        const auto view = windows.view(ids[i]);
+        REQUIRE(view.tile_layout && view.visible == (i >= 4));
+        REQUIRE(clients[i].configured.width == view.geometry.width &&
+                clients[i].configured.height == view.geometry.height);
+    }
+    return true;
+}
+
+bool run_fullscreen_work_area(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    const auto &windows = desktop.windows();
+    auto output = fixture.output();
+    REQUIRE(output &&
+            desktop.add_output(part3_output_handle(output.get()), "HEADLESS-1", output_bounds));
+    Connection connection(fixture.display);
+    Client owner;
+    REQUIRE(connection.connect(owner) && owner.layers && owner.outputs[0]);
+    constexpr auto edges = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                           ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    Layer panel;
+    panel.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, edges, 0, 12, 12);
+    REQUIRE(map_layer(connection, owner, panel, 160, 12, blue));
+
+    std::array<Client, 8> clients;
+    std::vector<Client *> settled;
+    std::array<WindowId, 8> ids{};
+    REQUIRE(map_two_workspaces(fixture, connection, owner, clients, settled, ids));
+    const auto game = ids[7];
+    auto &player = clients[7];
+    std::array<WindowRect, 8> tiles;
+    std::array<unsigned, 8> configures;
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        tiles[i] = windows.view(ids[i]).geometry;
+        configures[i] = clients[i].configures;
+        REQUIRE(tiles[i].y >= 12 && tiles[i].y + tiles[i].height <= output_bounds.height);
+    }
+
+    // Entering and leaving fullscreen keeps the panel's reservation, so no
+    // other window, visible or hidden, is configured.
+    const auto toggle = action(ActionKind::toggle_window_fullscreen);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+        REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+        REQUIRE(player.configured.width == output_bounds.width &&
+                player.configured.height == output_bounds.height);
+        REQUIRE(settle_clients(connection, settled));
+        REQUIRE(wait_pixel(connection, owner, output.get(), 2, 2, 0));
+        REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+        REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+        REQUIRE(player.configured.width == tiles[7].width &&
+                player.configured.height == tiles[7].height);
+        REQUIRE(settle_clients(connection, settled));
+        REQUIRE(wait_pixel(connection, owner, output.get(), 2, 2, blue));
+    }
+    for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+        REQUIRE(clients[i].configures == configures[i]);
+        REQUIRE(windows.view(ids[i]).geometry == tiles[i]);
+    }
+
+    // A real reservation change still moves every tile, including hidden ones.
+    const auto expect_top = [&](int top) {
+        REQUIRE(settle_clients(connection, settled));
+        // Each workspace's first tile spans the work area's full height.
+        for (const std::size_t first : {0u, 4u}) {
+            const auto geometry = windows.view(ids[first]).geometry;
+            REQUIRE(geometry.y == top && geometry.y + geometry.height == output_bounds.height);
+        }
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            const auto geometry = windows.view(ids[i]).geometry;
+            REQUIRE(geometry.y >= top && clients[i].configured.height == geometry.height &&
+                    clients[i].configured.width == geometry.width);
+        }
+        return true;
+    };
+    zwlr_layer_surface_v1_set_exclusive_zone(panel.role, 20);
+    wl_surface_commit(panel.surface);
+    REQUIRE(expect_top(20));
+    wl_surface_attach(panel.surface, nullptr, 0, 0);
+    wl_surface_commit(panel.surface);
+    REQUIRE(expect_top(0));
+    const auto unmapped_serial = panel.serial;
+    wl_surface_commit(panel.surface);
+    REQUIRE(connection.wait(owner, [&] { return panel.serial != unmapped_serial; }));
+    REQUIRE(connection.attach_layer(owner, panel, blue));
+    REQUIRE(expect_top(20));
+
+    // A reservation that changes under fullscreen applies to the tiles too.
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    zwlr_layer_surface_v1_set_exclusive_zone(panel.role, 16);
+    wl_surface_commit(panel.surface);
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(player.configured.fullscreen && player.configured.height == output_bounds.height);
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+    REQUIRE(expect_top(16));
+
+    // A panel that unmaps, maps again and is destroyed while the game is
+    // fullscreen changes the tiles' work area each time. Each tile behind the
+    // game that changes size is configured once per change.
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    const auto change_under_fullscreen = [&](const auto &change, int top) {
+        std::array<WindowRect, 8> previous;
+        std::array<unsigned, 8> counts;
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            previous[i] = windows.view(ids[i]).geometry;
+            counts[i] = clients[i].configures;
+        }
+        REQUIRE(change());
+        REQUIRE(settle_clients(connection, settled));
+        REQUIRE(player.configured.fullscreen && windows.view(game).fullscreen &&
+                player.configures == counts[7]);
+        REQUIRE(windows.view(ids[0]).geometry.y == top && windows.view(ids[4]).geometry.y == top);
+        for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+            const auto geometry = windows.view(ids[i]).geometry;
+            REQUIRE(geometry.y >= top && geometry.y + geometry.height <= output_bounds.height);
+            REQUIRE(clients[i].configures - counts[i] == (geometry == previous[i] ? 0u : 1u));
+            REQUIRE(clients[i].configured.width == geometry.width &&
+                    clients[i].configured.height == geometry.height);
+        }
+        return true;
+    };
+    REQUIRE(change_under_fullscreen(
+        [&] {
+            wl_surface_attach(panel.surface, nullptr, 0, 0);
+            wl_surface_commit(panel.surface);
+            return connection.roundtrip(owner);
+        },
+        0));
+    REQUIRE(change_under_fullscreen(
+        [&] {
+            const auto serial = panel.serial;
+            wl_surface_commit(panel.surface);
+            return connection.wait(owner, [&] { return panel.serial != serial; }) &&
+                   connection.attach_layer(owner, panel, blue);
+        },
+        16));
+    REQUIRE(change_under_fullscreen(
+        [&] {
+            panel.destroy();
+            return connection.roundtrip(owner);
+        },
+        0));
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+    REQUIRE(expect_top(0));
+
+    // Fullscreen hides the config-error banner but keeps its strip, so the
+    // tiles keep their size and the banner returns at the same height.
+    auto &scene = fixture.scene;
+    const auto banner =
+        seaside::render_config_banner("Configuration error\nInvalid value", output_bounds.width, 1);
+    REQUIRE(banner);
+    const int banner_height = banner->logical_height;
+    const auto &banner_pixel = banner->pixels;
+    const auto banner_color =
+        static_cast<std::uint32_t>(banner_pixel[0] | banner_pixel[1] << 8 | banner_pixel[2] << 16);
+    scene.set_config_error(
+        seaside::Diagnostic{.path = {}, .field = {}, .message = "Invalid value"});
+    REQUIRE(
+        connection.wait(owner, [&] { return windows.view(ids[4]).geometry.y == banner_height; }));
+    REQUIRE(expect_top(banner_height));
+    REQUIRE(wait_pixel(connection, owner, output.get(), 0, 0, banner_color));
+    for (std::size_t i = 0; i < clients.size(); ++i) {
+        tiles[i] = windows.view(ids[i]).geometry;
+        configures[i] = clients[i].configures;
+    }
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(wait_pixel(connection, owner, output.get(), 0, 0, 0));
+    for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+        REQUIRE(clients[i].configures == configures[i] &&
+                windows.view(ids[i]).geometry == tiles[i]);
+    }
+    REQUIRE(desktop.dispatch(toggle, 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return !player.configured.fullscreen; }));
+    REQUIRE(expect_top(banner_height));
+    REQUIRE(wait_pixel(connection, owner, output.get(), 0, 0, banner_color));
+    for (std::size_t i = 0; i + 1 < clients.size(); ++i) {
+        REQUIRE(clients[i].configures == configures[i] &&
+                windows.view(ids[i]).geometry == tiles[i]);
+    }
+    scene.set_config_error(std::nullopt);
+    REQUIRE(connection.wait(owner, [&] { return windows.view(ids[4]).geometry.y == 0; }));
+    REQUIRE(expect_top(0));
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
+bool run_layer_changes_over_fullscreen(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    const auto &windows = desktop.windows();
+    auto primary = fixture.output();
+    auto other = fixture.output();
+    REQUIRE(primary && other);
+    REQUIRE(desktop.add_output(part3_output_handle(primary.get()), "HEADLESS-1", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(other.get()), "HEADLESS-2", {160, 0, 160, 90}));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client owner;
+    REQUIRE(connection.connect(owner) && owner.layers && owner.outputs[0] && owner.outputs[1]);
+    REQUIRE(connection.wait(owner, [&] { return owner.keyboard && owner.pointer; }));
+    constexpr auto top = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+    constexpr auto left = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+    constexpr auto right = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    Layer panel;
+    panel.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | left | right, 0, 12,
+                 12);
+    REQUIRE(map_layer(connection, owner, panel, 160, 12, blue));
+
+    std::array<Client, 8> clients;
+    std::vector<Client *> settled;
+    std::array<WindowId, 8> ids{};
+    REQUIRE(map_two_workspaces(fixture, connection, owner, clients, settled, ids));
+    const auto game = ids[7];
+    auto &player = clients[7];
+    REQUIRE(
+        desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0, game).value_or(false));
+    REQUIRE(connection.wait(owner, [&] { return player.configured.fullscreen; }));
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(player.keyboard_surface == player.surface && player.configured.activated);
+
+    const auto projections = std::make_shared<unsigned>(0);
+    desktop.on_projection([projections] { ++*projections; });
+    struct ResetProjection {
+        seaside::Desktop &desktop;
+        ~ResetProjection() { desktop.on_projection({}); }
+    } reset{desktop};
+
+    // A notification over the game stays hidden. Its two commits and its
+    // destruction each arrange the game's output once and project nothing.
+    auto before = scene.snapshot();
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        Layer notification;
+        notification.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | right, 40,
+                            10, 0);
+        REQUIRE(map_layer(connection, owner, notification, 40, 10, green));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 150, 2, 0));
+        notification.destroy();
+        REQUIRE(connection.roundtrip(owner));
+    }
+    auto after = scene.snapshot();
+    REQUIRE(*projections == 0 && after.window_placements == before.window_placements);
+    REQUIRE(after.layer_arranges - before.layer_arranges == 6);
+
+    // On the other output a notification is shown. That refreshes focus once
+    // when it appears and once when it goes, without placing any window or
+    // arranging the game's output.
+    // The refresh also moves pointer focus to it under a stationary cursor.
+    seat.x = 160 + 150;
+    seat.y = 2;
+    seat.input->refresh_pointer();
+    REQUIRE(connection.roundtrip(owner) && !owner.pointer_surface);
+    before = scene.snapshot();
+    {
+        Layer notification;
+        notification.create(owner, owner.outputs[1], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | right, 40,
+                            10, 0);
+        REQUIRE(map_layer(connection, owner, notification, 40, 10, green));
+        REQUIRE(wait_pixel(connection, owner, other.get(), 150, 2, green));
+        REQUIRE(*projections == 1 && owner.pointer_surface == notification.surface);
+        notification.destroy();
+        REQUIRE(connection.roundtrip(owner));
+    }
+    after = scene.snapshot();
+    REQUIRE(*projections == 2 && after.window_placements == before.window_placements);
+    REQUIRE(after.layer_arranges - before.layer_arranges == 3);
+
+    // A launcher with exclusive keyboard focus is shown over the game and
+    // takes the keyboard from it, and gives it back when it closes.
+    before = after;
+    {
+        Layer launcher;
+        launcher.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, 0, 40, 20, 0);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            launcher.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        REQUIRE(map_layer(connection, owner, launcher, 40, 20, green));
+        REQUIRE(connection.wait(owner, [&] {
+            return owner.keyboard_surface == launcher.surface && !player.configured.activated;
+        }));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, green));
+        launcher.destroy();
+        REQUIRE(connection.wait(owner, [&] {
+            return player.keyboard_surface == player.surface && player.configured.activated;
+        }));
+    }
+    after = scene.snapshot();
+    REQUIRE(after.window_placements == before.window_placements);
+
+    // A hidden layer over the game that asks for exclusive keyboard focus
+    // without remapping is shown and takes the keyboard. Going back to no
+    // keyboard focus hides it and returns the keyboard to the game.
+    {
+        Layer menu;
+        menu.create(owner, owner.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, 0, 40, 20, 0);
+        REQUIRE(map_layer(connection, owner, menu, 40, 20, green));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, 0));
+        REQUIRE(player.keyboard_surface == player.surface && player.configured.activated);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            menu.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        wl_surface_commit(menu.surface);
+        REQUIRE(connection.wait(owner, [&] {
+            return owner.keyboard_surface == menu.surface && !player.configured.activated;
+        }));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, green));
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            menu.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        wl_surface_commit(menu.surface);
+        REQUIRE(connection.wait(owner, [&] {
+            return player.keyboard_surface == player.surface && player.configured.activated;
+        }));
+        REQUIRE(wait_pixel(connection, owner, primary.get(), 80, 45, 0));
+        menu.destroy();
+        REQUIRE(connection.roundtrip(owner));
+    }
+    after = scene.snapshot();
+    REQUIRE(after.window_placements == before.window_placements);
+    REQUIRE(player.configured.fullscreen && windows.view(game).fullscreen);
+    REQUIRE(settle_clients(connection, settled));
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
 bool run_fullscreen_aspect(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -4068,6 +4566,46 @@ bool run_ordinary_focus_placement(const Fixture &fixture) {
     return true;
 }
 
+// A plane cannot apply a surface's alpha multiplier, so a translucent
+// fullscreen surface is composed over the black background, not scanned out.
+bool run_fullscreen_alpha(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    auto left = fixture.output();
+    REQUIRE(left);
+    auto *left_output = part3_output_handle(left.get());
+    REQUIRE(desktop.add_output(left_output, "left", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client game;
+    REQUIRE(connection.connect(game) && game.alpha_modifier && connection.open(game));
+    REQUIRE(connection.attach(game, 70, 50, true, red));
+    const auto game_id = desktop.keyboard_window();
+    REQUIRE(game_id);
+    REQUIRE(
+        desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0, game_id).value_or(false));
+    REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
+    REQUIRE(connection.attach_configured(game, red));
+    part3_output_allow_scanout(left.get());
+    const auto presented_as = [&](std::string_view mode) {
+        return connection.wait(
+            game, [&] { return scene.render_status(left_output).presentation_mode == mode; });
+    };
+    REQUIRE(presented_as("scanout"));
+    auto *alpha = wp_alpha_modifier_v1_get_surface(game.alpha_modifier, game.surface);
+    REQUIRE(alpha);
+    wp_alpha_modifier_surface_v1_set_multiplier(alpha, UINT32_MAX / 2);
+    REQUIRE(connection.attach_configured(game, red));
+    REQUIRE(presented_as("composed"));
+    wp_alpha_modifier_surface_v1_set_multiplier(alpha, UINT32_MAX);
+    REQUIRE(connection.attach_configured(game, red));
+    REQUIRE(presented_as("scanout"));
+    wp_alpha_modifier_surface_v1_destroy(alpha);
+    desktop.remove_output(left_output);
+    return true;
+}
+
 bool run_window_stacking(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -4149,8 +4687,13 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
     REQUIRE(connection.attach_configured(game, red));
     REQUIRE(desktop.keyboard_window() == game_id && desktop.fullscreen_inhibits_idle(left_output));
+    // Fullscreen hides the panel but keeps its reservation, so the floating
+    // overlay stays where it was placed below the panel.
+    const auto over_fullscreen = windows.view(*overlay_id).geometry;
+    REQUIRE(over_fullscreen == over_maximized);
     REQUIRE(wait_pixel(connection, game, left.get(), 5, 5, red));
-    REQUIRE(wait_pixel(connection, overlay, left.get(), overlap.x + 3, overlap.y + 3, green));
+    REQUIRE(wait_pixel(connection, overlay, left.get(), over_fullscreen.x + 3,
+                       over_fullscreen.y + 3, green));
     part3_output_allow_scanout(left.get());
     const auto presented_as = [&](std::string_view mode) {
         return connection.wait(
@@ -4163,7 +4706,8 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
                 .value_or(false));
     REQUIRE(desktop.keyboard_window() == game_id);
-    REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
+    REQUIRE(wait_pixel(connection, game, left.get(), over_fullscreen.x + 3, over_fullscreen.y + 3,
+                       red));
     REQUIRE(presented_as("scanout"));
     REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_always_on_top), 0, overlay_id)
                 .value_or(false));
@@ -4225,14 +4769,14 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(wait_pixel(connection, remote, right.get(), remote_geometry.x - 160 + 3,
                        remote_geometry.y + 3, blue));
     dialog.destroy_window();
-    REQUIRE(connection.roundtrip(overlay) && hit(scene, overlap, *overlay_id));
-    seat.click(overlap.x + 3, overlap.y + 3);
+    REQUIRE(connection.roundtrip(overlay) && hit(scene, over_fullscreen, *overlay_id));
+    seat.click(over_fullscreen.x + 3, over_fullscreen.y + 3);
     REQUIRE(desktop.keyboard_window() == overlay_id);
 
     // Save a lock position behind the overlay, then test same-output return
     // with a partly and wholly occluded constraint region.
-    const int covered_x = overlap.x + 3;
-    const int covered_y = overlap.y + 3;
+    const int covered_x = over_fullscreen.x + 3;
+    const int covered_y = over_fullscreen.y + 3;
     const std::unique_ptr<wl_region, decltype(&wl_region_destroy)> covered(
         wl_compositor_create_region(game.compositor), wl_region_destroy);
     wl_region_add(covered.get(), covered_x - 1, covered_y - 1, 4, 4);
@@ -4281,7 +4825,8 @@ bool run_window_stacking(const Fixture &fixture) {
     REQUIRE(connection.roundtrip(overlay));
     REQUIRE(desktop.keyboard_window() == game_id && desktop.fullscreen_inhibits_idle(left_output));
     REQUIRE(connection.roundtrip(game) && seat.locked);
-    REQUIRE(wait_pixel(connection, game, left.get(), overlap.x + 3, overlap.y + 3, red));
+    REQUIRE(wait_pixel(connection, game, left.get(), over_fullscreen.x + 3, over_fullscreen.y + 3,
+                       red));
     REQUIRE(presented_as("scanout"));
     desktop.remove_output(right_output);
     desktop.remove_output(left_output);
@@ -4296,17 +4841,22 @@ bool map_overlay_on_scanout_retry(const Fixture &fixture, Connection &connection
     REQUIRE(connection.wait(game, [&] { return overlay.serial != 0; }));
     // The mapping commit queues layer arrangement at idle. Interleave a
     // rejected scanout before that arrangement; its retry runs just after it.
+    // Frames repaint at idle, so emit this one before the mapping commit is
+    // handled, as when a page flip precedes the client in one epoll batch.
     struct MapFault {
-        uint32_t game_id;
+        uint32_t game_id, overlay_id;
         wlr_output *output;
         bool fired = false, rejected = false, normal_sent = false;
         bool retried = false, normal_at_retry = false;
-    } fault{wl_proxy_get_id(reinterpret_cast<wl_proxy *>(game.surface)), portrait};
+    } fault{wl_proxy_get_id(reinterpret_cast<wl_proxy *>(game.surface)),
+            wl_proxy_get_id(reinterpret_cast<wl_proxy *>(overlay.surface)), portrait};
     auto reject_before_map = [](void *data, wl_protocol_logger_type direction,
                                 const wl_protocol_logger_message *message) {
         auto &fault = *static_cast<MapFault *>(data);
         if (!fault.fired && direction == WL_PROTOCOL_LOGGER_REQUEST &&
-            std::strcmp(message->message->name, "sync") == 0) {
+            std::strcmp(message->message->name, "commit") == 0 &&
+            std::strcmp(wl_resource_get_class(message->resource), "wl_surface") == 0 &&
+            wl_resource_get_id(message->resource) == fault.overlay_id) {
             fault.fired = true;
             part8_reject_frame_now(fault.output);
         }
@@ -4582,9 +5132,9 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     REQUIRE(wait_pixel(connection, game, right.get(), 157, 86, 0xffffff));
     REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 1)));
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
-    fixture.scene.set_render_policy(false, false, false, 4500);
+    fixture.scene.set_render_policy(false, SEASIDE_TEARING_OFF, false, 4500);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
-    fixture.scene.set_render_policy(true, false, false, 4500);
+    fixture.scene.set_render_policy(true, SEASIDE_TEARING_OFF, false, 4500);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
     xdg_toplevel_unset_fullscreen(game.toplevel);
     xdg_toplevel_unset_maximized(game.toplevel);
@@ -4618,6 +5168,44 @@ std::optional<seaside::Resolution> read_solid_png(const std::filesystem::path &f
         }
     }
     return seaside::Resolution{static_cast<int>(image.width), static_cast<int>(image.height)};
+}
+
+// Every global on the isolated-workspace allow-list is one Seaside creates.
+bool run_workspace_globals(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture);
+    REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start(true));
+    Connection connection(fixture.display);
+    Client app;
+    REQUIRE(connection.connect_background(app, 2, [](auto) {}));
+    // The software renderer has no DRM device for DMA-BUF and explicit sync.
+    const bool drm = wlr_renderer_get_drm_fd(fixture.renderer) >= 0;
+    for (const auto name : seaside::ordinary_app_globals()) {
+        if (!drm && (name == "zwp_linux_dmabuf_v1" || name == "wp_linux_drm_syncobj_manager_v1")) {
+            continue;
+        }
+        if (std::ranges::find(app.interfaces, name) == app.interfaces.end()) {
+            std::fprintf(stderr, "Workspace client is not offered %.*s\n",
+                         static_cast<int>(name.size()), name.data());
+            return false;
+        }
+    }
+    // Ordinary clients see the same protocol additions.
+    Client ordinary;
+    REQUIRE(connection.connect(ordinary));
+    for (const std::string_view name : {"wp_single_pixel_buffer_manager_v1",
+                                        "wp_tearing_control_manager_v1", "wp_alpha_modifier_v1"}) {
+        REQUIRE(std::ranges::find(ordinary.interfaces, name) != ordinary.interfaces.end());
+    }
+    // Versions whose additions Seaside honours.
+    REQUIRE(ordinary.versions.at("xdg_wm_base") == 7);
+    REQUIRE(ordinary.versions.at("wp_cursor_shape_manager_v1") == 2);
+    fixture.desktop.remove_output(part3_output_handle(output.get()));
+    return true;
 }
 
 bool run_background_acceptance(const Fixture &fixture) {
@@ -5653,10 +6241,14 @@ extern "C" int __wrap_wl_event_source_timer_update(wl_event_source *source, int 
     return __real_wl_event_source_timer_update(source, delay);
 }
 
+// Benchmarks reuse these fixtures from their own entry point.
+#ifndef SEASIDE_PART4_NO_MAIN
 int main(int argc, char **argv) {
     auto config = seaside::default_config();
     if (argc == 1) {
         config.window.tiling = false;
+        auto edge_drag = config;
+        edge_drag.window.allow_edge_drag = true;
         return run_fixture(config, run_part4) && run_fixture(config, run_sparse_view_ids) &&
                        run_fixture(config, run_workspace_topology) &&
                        run_fixture(config, run_cross_output_cycle) &&
@@ -5666,6 +6258,8 @@ int main(int argc, char **argv) {
                        run_fixture(config, run_floating_resize_limits) &&
                        run_fixture(config, run_floating_delayed_commits) &&
                        run_fixture(config, run_floating_resize_edges) &&
+                       run_fixture(config, run_paced_move) &&
+                       run_fixture(edge_drag, run_paced_move_across_outputs) &&
                        run_fixture(config, run_client_gestures) &&
                        run_fixture(config, run_popup_shutdown<false>) &&
                        run_fixture(config, run_popup_shutdown<true>)
@@ -5709,6 +6303,7 @@ int main(int argc, char **argv) {
         tiled.window.border_width = 0;
         config.window.tiling = false;
         return run_fixture(config, run_workspace_launch) &&
+                       run_fixture(config, run_workspace_globals) &&
                        run_fixture(tiled, run_hidden_tile_configures)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
@@ -5721,6 +6316,15 @@ int main(int argc, char **argv) {
         config.window.gaps_inner = 0;
         config.window.border_width = 0;
         return run_fixture(config, run_layer_shell) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "fullscreen-stability") {
+        config.window.gaps_outer = 0;
+        config.window.gaps_inner = 0;
+        config.window.border_width = 0;
+        return run_fixture(config, run_fullscreen_work_area) &&
+                       run_fixture(config, run_layer_changes_over_fullscreen)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 3 && scenario == "projection-drm") {
         config.window.tiling = false;
@@ -5810,6 +6414,7 @@ int main(int argc, char **argv) {
         auto scrolling = config;
         scrolling.window.layout = seaside::Layout::scrolling;
         return run_fixture(config, run_ordinary_focus_placement) &&
+                       run_fixture(config, run_fullscreen_alpha) &&
                        run_fixture(config, run_window_stacking) &&
                        run_fixture(scrolling, run_window_stacking)
                    ? EXIT_SUCCESS
@@ -5879,3 +6484,4 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "Unknown desktop fixture scenario: %s\n", argv[1]);
     return EXIT_FAILURE;
 }
+#endif

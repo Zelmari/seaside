@@ -111,8 +111,10 @@ idle_inhibit_code = custom_target(
 display_protocols = {}
 foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fractional-scale/fractional-scale-v1',
                     'staging/tearing-control/tearing-control-v1', 'stable/viewporter/viewporter',
+                    'staging/content-type/content-type-v1',
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
-                    'unstable/xdg-decoration/xdg-decoration-unstable-v1']
+                    'unstable/xdg-decoration/xdg-decoration-unstable-v1',
+                    'staging/alpha-modifier/alpha-modifier-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
   header = custom_target(
@@ -322,6 +324,17 @@ capture_test = executable(
   link_with: [capture_foundation, core], install: false,
 )
 test('part11-blur-sync-recovery', capture_test, args: ['blur-recovery'], suite: ['integration', 'part11'], timeout: 10)
+window_capture_pacing = executable(
+  'seaside-window-capture-pacing',
+  ['tests/integration/window_capture_pacing.cpp', xdg_shell_client_header, xdg_shell_private_code],
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: ['-Wl,--wrap=wl_event_loop_add_timer', '-Wl,--wrap=wl_event_source_timer_update'],
+  link_with: core, install: false,
+)
+test('part3-window-capture-pacing', window_capture_pacing, suite: ['integration', 'part3'],
+  timeout: 20, env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3.1,7'},
+)
 test('part3-output-capture', capture_test, suite: ['integration', 'part3'], timeout: 25,
   env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3.1,7,12.2b'},
 )
@@ -610,6 +623,15 @@ ipc_tests = executable(
 test('part6-ipc', ipc_tests, suite: ['unit', 'part6', 'part9'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
 )
+bench_loop_hold = executable(
+  'seaside-bench-loop-hold',
+  ['tests/bench/loop_hold.cpp', xdg_shell_client_header, xdg_shell_private_code],
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, nlohmann_json, pixman, libdrm, threads],
+  link_args: ['-Wl,--wrap=wlr_scene_output_build_state'],
+  link_with: [ipc_foundation, core], install: false,
+)
+benchmark('loop-hold', bench_loop_hold, timeout: 30)
 test('part6-cli', python, args: [files('tests/integration/test_seasidectl.py'), seasidectl],
   suite: ['integration', 'part6'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
@@ -751,6 +773,81 @@ test('part8-display-protocols', part3_fixture, args: ['--display-protocols'],
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,8.2,11,12.2b'},
 )
 
+# Interposes sendmsg to time client socket writes; keep it out of LTO so the
+# definition stays exported for libwayland.
+input_flush_bench = executable(
+  'seaside-bench-input-flush', 'tests/bench/input_flush.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, xkbcommon],
+  cpp_args: ['-fno-lto'], link_args: ['-Wl,--export-dynamic-symbol=sendmsg'],
+  link_with: [core, tty_foundation], install: false,
+)
+benchmark('input-flush', input_flush_bench, timeout: 30)
+input_before_frame = executable(
+  'seaside-input-before-frame', 'tests/integration/input_before_frame.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, xkbcommon],
+  link_args: ['-Wl,--wrap=wl_client_flush', '-Wl,--wrap=wl_display_flush_clients',
+              '-Wl,--wrap=wl_event_loop_add_idle', '-Wl,--wrap=wl_event_source_remove',
+              '-Wl,--wrap=wlr_output_commit_state', '-Wl,--export-dynamic-symbol=sendmsg'],
+  # Keep the sendmsg interposer out of LTO so libwayland binds to it.
+  cpp_args: ['-fno-lto'],
+  link_with: [core, tty_foundation], install: false,
+)
+test('part8-input-before-frame', input_before_frame, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,6.2,12.2b'},
+)
+# A fake DRM output whose driver rejects asynchronous commits, shared by the
+# tearing benchmark and tests. It drives frames and the monotonic clock itself.
+tearing_fixture_sources = [
+  'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
+  xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
+  display_protocols['content-type-v1'],
+]
+tearing_fixture_link_args = [
+  '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
+  '-Wl,--wrap=wlr_scene_output_build_state', '-Wl,--wrap=wlr_scene_output_send_frame_done',
+  '-Wl,--wrap=clock_gettime', '-Wl,--wrap=drmSetClientCap',
+]
+tearing_reject_bench = executable(
+  'seaside-bench-tearing-reject', ['tests/bench/tearing_reject.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+benchmark('tearing-reject', tearing_reject_bench, timeout: 60)
+tearing_mode_bench = executable(
+  'seaside-bench-tearing-mode', ['tests/bench/tearing_mode.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+benchmark('tearing-mode', tearing_mode_bench, timeout: 60)
+part8_tearing_fallback = executable(
+  'seaside-part8-tearing-fallback',
+  ['tests/integration/part8_tearing_fallback.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+test('part8-tearing-fallback', part8_tearing_fallback, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
+part8_tearing_mode = executable(
+  'seaside-part8-tearing-mode',
+  ['tests/integration/part8_tearing_mode.cpp'] + tearing_fixture_sources,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: tearing_fixture_link_args,
+  link_with: core, install: false,
+)
+test('part8-tearing-mode', part8_tearing_mode, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
+
 part8_night_light = executable(
   'seaside-part8-night-light', 'tests/integration/part8_night_light.cpp',
   include_directories: include_directories('src'),
@@ -770,6 +867,42 @@ scanout_release = executable(
   link_with: core, install: false,
 )
 test('part8-scanout-release', scanout_release, suite: ['integration', 'part8'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
+)
+
+# Cursor-only frames on a static composed output. wlroots acquires swapchain
+# buffers and begins render passes inside its shared library, so the bench
+# interposes those exported symbols; the bridge's commit goes through a wrap.
+cursor_frame_bench = executable(
+  'seaside-bench-cursor-frame', 'tests/bench/cursor_frame.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, pixman],
+  link_args: ['-Wl,--wrap=wlr_output_commit_state',
+              '-Wl,--export-dynamic-symbol=wlr_renderer_begin_buffer_pass',
+              '-Wl,--export-dynamic-symbol=wlr_swapchain_acquire'],
+  link_with: core, install: false,
+)
+benchmark('cursor-frame', cursor_frame_bench, timeout: 30)
+
+reuse_frame_test = executable(
+  'seaside-reuse-frame', 'tests/integration/reuse_frame.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, pixman, libdrm],
+  link_args: ['-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_scene_output_build_state',
+              '-Wl,--export-dynamic-symbol=wlr_renderer_begin_buffer_pass',
+              '-Wl,--export-dynamic-symbol=wlr_swapchain_acquire'],
+  link_with: core, install: false,
+)
+test('part8-reuse-undamaged-frame', reuse_frame_test, suite: ['integration', 'part8'], timeout: 20)
+
+feedback_debounce = executable(
+  'seaside-feedback-debounce', 'tests/integration/feedback_debounce.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [wlroots, wayland_server, libdrm],
+  link_args: ['-Wl,--wrap=wlr_scene_output_build_state'],
+  link_with: core, install: false,
+)
+test('part8-feedback-debounce', feedback_debounce, suite: ['integration', 'part8'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,12.2b'},
 )
 
@@ -798,6 +931,34 @@ test('part8-output-policy', part6_output_tests, suite: ['integration', 'part6', 
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '5.2,5.3,6.1,8.1,8.2,10.6,12.2b'},
 )
 
+# Adaptive-sync transitions on a modelled capable display. The rig wraps the
+# output commit because the headless backend rejects adaptive sync.
+adaptive_sync_rig = ['tests/bench/adaptive_sync_rig.cpp', 'tests/integration/part3_bridge.cpp',
+                     'src/output_config.cpp', xdg_shell_client_header, xdg_shell_private_code,
+                     display_protocols['tearing-control-v1']]
+adaptive_sync_wraps = ['-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm',
+                       '-Wl,--wrap=drmGetCap', '-Wl,--wrap=drmSetClientCap']
+adaptive_sync_bench = executable(
+  'seaside-bench-adaptive-sync', ['tests/bench/adaptive_sync_bench.cpp'] + adaptive_sync_rig,
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_args: adaptive_sync_wraps,
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation], install: false,
+)
+benchmark('adaptive-sync', adaptive_sync_bench, timeout: 30)
+adaptive_sync_tests = executable(
+  'seaside-adaptive-sync-tests',
+  ['tests/integration/adaptive_sync_test.cpp', 'src/session_control.cpp'] + adaptive_sync_rig,
+  include_directories: include_directories('src', 'tests/bench', 'tests/integration', 'tests/unit'),
+  dependencies: [gtest, wlroots, wayland_server, wayland_client, pixman, libdrm, nlohmann_json],
+  link_args: adaptive_sync_wraps,
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, ipc_foundation,
+              trace_foundation], install: false,
+)
+test('part8-adaptive-sync', adaptive_sync_tests, suite: ['integration', 'part8'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,8.2,12.2b'},
+)
+
 part4_fixture = executable(
   'seaside-part4-fixture',
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
@@ -805,6 +966,7 @@ part4_fixture = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   display_protocols['alpha-modifier-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -817,6 +979,37 @@ part4_fixture = executable(
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
 )
+# Prints one JSON object per metric: configures, projections and layer
+# arranges caused by fullscreen transitions and hidden layer changes.
+fullscreen_transition_bench = executable(
+  'seaside-bench-fullscreen-transition',
+  ['tests/bench/fullscreen_transition.cpp', 'tests/integration/part3_bridge.cpp',
+   xdg_shell_client_header, xdg_shell_private_code, layer_client, layer_client_code],
+  include_directories: include_directories('src', 'tests/integration'),
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm],
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation], install: false,
+)
+benchmark('fullscreen-transition', fullscreen_transition_bench, timeout: 60)
+# Reuses the headless desktop fixtures above, so it shares their sources and wraps.
+pointer_path_bench = executable(
+  'seaside-bench-pointer-path',
+  ['tests/bench/pointer_path_bench.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   capture_source_client, capture_copy_client, capture_copy_code, legacy_capture_client,
+   xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
+   layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
+   display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   display_protocols['alpha-modifier-v1'],
+   seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
+  include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
+  cpp_args: ['-Wno-unused-function'],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
+  link_args: ['-Wl,--wrap=wl_event_source_timer_update',
+              '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
+              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
+              automation_foundation, ipc_foundation], install: false,
+)
+benchmark('pointer-path', pointer_path_bench, timeout: 60)
 projection_sync_model = shared_library('seaside-projection-sync-model',
   'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)
@@ -894,6 +1087,10 @@ test('part13-window-stacking', part4_fixture, args: ['window-stacking'],
 )
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},
+)
+test('part9-fullscreen-stability', part4_fixture, args: ['fullscreen-stability'],
+  suite: ['integration', 'part9'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1'},
 )
 
 test('part6-binding-reload-during-drag', part4_fixture, args: ['binding-reload'],
@@ -1060,6 +1257,14 @@ test(
   depends: headless_fixture,
   suite: 'runner',
   timeout: 90,
+)
+test(
+  'bench-runner',
+  python,
+  args: files('tests/runner/test_bench.py'),
+  env: {'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '12.2b'},
+  suite: 'runner',
+  timeout: 60,
 )
 test('drm-capability-observation', drm_probe, suite: 'hardware', timeout: 10, is_parallel: false)
 test(

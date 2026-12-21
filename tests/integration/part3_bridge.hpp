@@ -41,6 +41,7 @@ void part3_output_allow_scanout(struct part3_output *output);
 void part3_output_damage_whole(struct part3_output *output);
 bool part3_output_set_scale(struct part3_output *output, float scale);
 bool part3_output_set_transform(struct part3_output *output, int transform);
+bool part3_output_set_enabled(struct part3_output *output, bool enabled);
 struct part3_input *part3_input_create(struct wlr_backend *backend);
 void part3_input_destroy(struct part3_input *input);
 void part3_input_key(struct part3_input *input, uint32_t code, bool pressed);

@@ -273,9 +273,9 @@ void Scene::set_dark_appearance(bool dark) noexcept try {
     std::fputs("seaside: could not update the config banner palette\n", stderr);
 }
 
-void Scene::set_render_policy(bool direct_scanout, bool allow_tearing, bool night_light,
+void Scene::set_render_policy(bool direct_scanout, seaside_tearing_mode tearing, bool night_light,
                               int temperature_kelvin) noexcept {
-    seaside_scene_set_render_policy(bridge_.get(), direct_scanout, allow_tearing, night_light,
+    seaside_scene_set_render_policy(bridge_.get(), direct_scanout, tearing, night_light,
                                     temperature_kelvin);
 }
 
@@ -291,8 +291,30 @@ void Scene::set_before_frame(seaside_scene_before_frame_fn callback, void *data)
     seaside_scene_set_before_frame(bridge_.get(), callback, data);
 }
 
-void Scene::schedule_frame(wlr_output *output) noexcept {
-    seaside_scene_schedule_frame(output);
+bool Scene::schedule_frame(wlr_output *output) noexcept {
+    return seaside_scene_schedule_frame(output);
+}
+
+void Scene::set_input_flush(wlr_seat *seat, seaside_scene_input_flush_fn flush,
+                            void *data) noexcept {
+    seaside_scene_set_input_flush(bridge_.get(), seat, flush, data);
+}
+
+void Scene::set_adaptive_sync_handler(seaside_scene_adaptive_sync_fn callback,
+                                      void *data) noexcept {
+    seaside_scene_set_adaptive_sync_handler(bridge_.get(), callback, data);
+}
+
+bool Scene::request_adaptive_sync(wlr_output *output, bool enabled) noexcept {
+    return seaside_scene_request_adaptive_sync(bridge_.get(), output, enabled);
+}
+
+void Scene::cancel_adaptive_sync(wlr_output *output) noexcept {
+    seaside_scene_cancel_adaptive_sync(bridge_.get(), output);
+}
+
+bool Scene::adaptive_sync_pending(wlr_output *output) const noexcept {
+    return seaside_scene_adaptive_sync_pending(bridge_.get(), output);
 }
 
 wl_event_loop *Scene::event_loop() const noexcept {

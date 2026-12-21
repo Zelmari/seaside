@@ -1297,7 +1297,7 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
             wp_tearing_control_v1_destroy(hint);
         }
         count_flips = false;
-        seaside_scene_set_render_policy(scene, true, false, false, 4500);
+        seaside_scene_set_render_policy(scene, true, SEASIDE_TEARING_OFF, false, 4500);
         place_window(scene, 1, 2, 3, true);
     }};
 
@@ -1311,16 +1311,20 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
     fullscreen.visible = true;
     fullscreen.fullscreen = true;
     seaside_scene_place_window(scene, 1, &fullscreen);
-    seaside_scene_set_render_policy(scene, true, true, false, 4500);
+    seaside_scene_set_render_policy(scene, true, SEASIDE_TEARING_CLIENT, false, 4500);
     count_flips = reject_tearing = true;
     for (unsigned i = 0; i < 6; i++) {
         CHECK(paint(fixture, surface, WIDTH, HEIGHT, i) && pump_for(fixture, 50));
     }
     fprintf(stderr, "Fullscreen async rejection: async=%u synchronized=%u\n", async_flips,
             sync_flips);
-    CHECK(async_flips == 1 && sync_flips >= 6);
-    // Changing output configuration retries async once even with the same
-    // surface and hint, and tearing stays synchronized after a second rejection.
+    // Each rejected flip is presented synchronized in the same frame. The
+    // first rejection is taken as transient; after three more clean ones the
+    // output backs off for 250 ms, so at most one later frame tries again
+    // even if the 50 ms pumps run late on a loaded machine.
+    CHECK(async_flips >= 4 && async_flips <= 5 && sync_flips >= 6);
+    // Changing output configuration starts again with the same surface and
+    // hint: the back-off is cleared and both following frames try async.
     struct wlr_output_state state;
     for (unsigned i = 0; i < 2; i++) {
         wlr_output_state_init(&state);
@@ -1335,7 +1339,7 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
         unsigned attempts = async_flips;
         CHECK(paint(fixture, surface, WIDTH, HEIGHT, i) && pump_for(fixture, 50));
         CHECK(paint(fixture, surface, WIDTH, HEIGHT, i + 1) && pump_for(fixture, 50));
-        CHECK(async_flips == attempts + 1);
+        CHECK(async_flips == attempts + 2);
     }
     wlr_output_state_init(&state);
     wlr_output_state_set_scale(&state, 1);
@@ -1374,6 +1378,39 @@ static bool check_tearing(CaptureFixture *fixture, struct seaside_scene_bridge *
                                                 WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
     CHECK(paint(fixture, surface, WIDTH, HEIGHT, CURSOR_RGB) && pump_for(fixture, 50));
     CHECK(async_flips > prior);
+    // A composed tearing candidate's frames with no damage show nothing new,
+    // so they never flip asynchronously: each re-commits the previous
+    // composed buffer, synchronized. Compose long enough for the scanout
+    // feedback countdown to settle first.
+    seaside_scene_set_render_policy(scene, false, SEASIDE_TEARING_CLIENT, false, 4500);
+    wlr_output_lock_attach_render(fixture->output, true);
+    bool composed = true;
+    for (unsigned i = 0; composed && i < 32; i++) {
+        composed = paint(fixture, surface, WIDTH, HEIGHT, i) && pump_for(fixture, 20);
+    }
+    prior = async_flips;
+    const unsigned prior_sync = sync_flips;
+    struct Reuse {
+        unsigned reused, reused_async;
+    } reuse{};
+    seaside_scene_set_frame_observer(
+        scene,
+        [](void *data, struct wlr_output *, const seaside_scene_frame_observation *frame) {
+            auto &reuse = *static_cast<Reuse *>(data);
+            if (strcmp(frame->event, "commit") == 0 && frame->reused && frame->succeeded) {
+                reuse.reused++;
+                reuse.reused_async += frame->tearing;
+            }
+        },
+        &reuse);
+    bool moved = composed && fixture->output->hardware_cursor == fixture->cursor;
+    for (unsigned i = 0; moved && i < 3; i++) {
+        moved = wlr_output_cursor_move(fixture->cursor, 30 + i, 30) && pump_for(fixture, 50);
+    }
+    seaside_scene_set_frame_observer(scene, nullptr, nullptr);
+    wlr_output_lock_attach_render(fixture->output, false);
+    CHECK(moved && async_flips == prior && sync_flips >= prior_sync + 3);
+    CHECK(reuse.reused >= 3 && !reuse.reused_async);
     return true;
 }
 

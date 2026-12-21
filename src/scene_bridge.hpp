@@ -2,6 +2,7 @@
 #define SEASIDE_SCENE_BRIDGE_H
 
 #include "cursor_layout.hpp"
+#include "tearing_mode.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +20,7 @@ struct wlr_input_popup_surface_v2;
 struct wlr_linux_dmabuf_v1;
 struct wlr_output;
 struct wlr_renderer;
+struct wlr_seat;
 struct wlr_seat_client;
 struct wlr_surface;
 struct seaside_scene_bridge;
@@ -26,7 +28,9 @@ struct seaside_scene_bridge;
 typedef void (*seaside_scene_focus_fn)(void *data, struct wlr_surface *surface);
 typedef void (*seaside_scene_image_release_fn)(void *data);
 typedef struct wlr_output *(*seaside_layer_output_fn)(void *data);
-typedef void (*seaside_layer_changed_fn)(void *data);
+/* work_area_changed is false when only the shown layers changed: a layer
+ * without a reservation appeared, disappeared or changed its keyboard mode. */
+typedef void (*seaside_layer_changed_fn)(void *data, bool work_area_changed);
 typedef void (*seaside_layer_hidden_fn)(void *data, struct wlr_surface *root);
 
 struct seaside_scene_rect {
@@ -42,6 +46,9 @@ enum seaside_output_support {
 struct seaside_scene_render_status {
     enum seaside_output_support tearing, night_light;
     bool tearing_applied, night_light_applied;
+    /* The applied tearing was forced by SEASIDE_TEARING_ALWAYS: the window
+       did not ask for it. */
+    bool tearing_forced;
     const char *tearing_reason, *night_light_reason;
     const char *backend, *frame_state, *presentation_mode, *fallback_reason;
 };
@@ -54,11 +61,17 @@ struct seaside_scene_frame_observation {
     bool tearing;
     /* Monotonic presentation feedback. Zero means unavailable. */
     uint64_t presentation_ns;
+    /* A commit that showed the previous composed buffer again because the
+     * frame had no damage. No render pass ran for it. */
+    bool reused;
 };
 
 typedef void (*seaside_scene_frame_fn)(void *data, struct wlr_output *output,
                                        const struct seaside_scene_frame_observation *observation);
 typedef void (*seaside_scene_before_frame_fn)(void *data, struct wlr_output *output);
+/* Reports an adaptive-sync request that rode a buffer commit, or that a
+ * composed retry also failed. Runs inside the output frame handler. */
+typedef void (*seaside_scene_adaptive_sync_fn)(void *data, struct wlr_output *output, bool applied);
 
 enum seaside_scene_window_event_kind {
     SEASIDE_WINDOW_CREATED,
@@ -137,6 +150,7 @@ struct seaside_scene_snapshot {
     uint64_t unmap_events;
     uint64_t destroyed_toplevels;
     uint64_t window_placements;
+    uint64_t layer_arranges;
     uint64_t frames;
     uint64_t failed_frames;
     bool failed;
@@ -150,14 +164,31 @@ void seaside_scene_set_titlebars(struct seaside_scene_bridge *scene, bool visibl
 void seaside_scene_set_border_colors(struct seaside_scene_bridge *scene, uint32_t active,
                                      uint32_t inactive);
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
-                                     bool allow_tearing, bool night_light, int temperature_kelvin);
+                                     enum seaside_tearing_mode tearing, bool night_light,
+                                     int temperature_kelvin);
 void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, double strength,
                             int passes);
 void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
                                       seaside_scene_frame_fn callback, void *data);
 void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
                                     seaside_scene_before_frame_fn callback, void *data);
-void seaside_scene_schedule_frame(struct wlr_output *output);
+bool seaside_scene_schedule_frame(struct wlr_output *output);
+typedef void (*seaside_scene_input_flush_fn)(void *data);
+/* Each repaint first calls flush, which writes input already queued for the
+ * seat's clients. The scene forgets both when the seat is destroyed. */
+void seaside_scene_set_input_flush(struct seaside_scene_bridge *scene, struct wlr_seat *seat,
+                                   seaside_scene_input_flush_fn flush, void *data);
+void seaside_scene_set_adaptive_sync_handler(struct seaside_scene_bridge *scene,
+                                             seaside_scene_adaptive_sync_fn callback, void *data);
+/* Apply adaptive sync on the output's next buffer commit, which stays a
+ * non-blocking page flip. That commit is never an asynchronous flip. False
+ * means the scene does not present this output. */
+bool seaside_scene_request_adaptive_sync(struct seaside_scene_bridge *scene,
+                                         struct wlr_output *output, bool enabled);
+void seaside_scene_cancel_adaptive_sync(struct seaside_scene_bridge *scene,
+                                        struct wlr_output *output);
+bool seaside_scene_adaptive_sync_pending(const struct seaside_scene_bridge *scene,
+                                         struct wlr_output *output);
 struct wl_event_loop *seaside_scene_event_loop(const struct seaside_scene_bridge *scene);
 struct seaside_scene_render_status
 seaside_scene_get_render_status(const struct seaside_scene_bridge *scene,

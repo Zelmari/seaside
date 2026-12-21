@@ -25,6 +25,9 @@ inline constexpr std::string_view legacy_move_binding_example =
 enum class Layout { dwindle, scrolling };
 enum class Insertion { focused, largest };
 enum class AdaptiveSync { off, fullscreen, always };
+// When a fullscreen window is presented with asynchronous page flips: never,
+// when the window asks, or also without asking unless it shows video or photos.
+enum class TearingMode { off, client, always };
 enum class FullscreenAspect { preserve, stretch };
 enum class ColorScheme { dark, light };
 enum class ScrollDirection { normal, inverse };
@@ -130,7 +133,8 @@ struct Config {
     struct Render {
         bool direct_scanout = true;
         AdaptiveSync adaptive_sync = AdaptiveSync::off;
-        bool allow_tearing = true;
+        // Also read from the older allow_tearing: true is client, false is off.
+        TearingMode tearing = TearingMode::client;
         FullscreenAspect fullscreen_aspect = FullscreenAspect::preserve;
         struct Blur {
             bool enabled = false;
@@ -151,9 +155,24 @@ struct Config {
 
 Config default_config();
 std::string_view default_template() noexcept;
+// Problems that do not stop the config from loading are added to *warnings,
+// for the caller to report once the config is accepted.
 std::expected<Config, Diagnostic> parse_config(std::string_view text,
                                                std::string_view path = "config.toml",
-                                               bool *migrated_playback = nullptr);
+                                               bool *migrated_playback = nullptr,
+                                               std::vector<Diagnostic> *warnings = nullptr);
+void log_config_warnings(const std::vector<Diagnostic> &warnings) noexcept;
+std::string_view tearing_mode_name(TearingMode mode) noexcept;
+std::optional<TearingMode> parse_tearing_mode(std::string_view name) noexcept;
+// The mode "toggle" selects: client and always swap, and off returns to
+// last_on, the last mode other than off in use.
+TearingMode toggle_tearing_mode(TearingMode current, TearingMode last_on) noexcept;
+// Whether a change between two render sections needs the output apply path.
+// The tearing mode alone does not: the scene applies it on the next frame.
+bool render_needs_output_apply(const Config::Render &active,
+                               const Config::Render &candidate) noexcept;
+// Whether a config change must go through the output apply path at all.
+bool config_needs_output_apply(const Config &active, const Config &candidate) noexcept;
 MonitorSettings effective_monitor_settings(const MonitorSettings &defaults,
                                            const MonitorOverride &override);
 

@@ -19,6 +19,9 @@ IpcResult desktop_action_result(std::expected<bool, DesktopActionError> result);
 IpcJson ipc_diagnostic(const Diagnostic &diagnostic, std::string_view component = "config");
 IpcJson ipc_action_result(bool changed);
 IpcJson ipc_workspace_reference(std::optional<WorkspaceId> workspace, IpcJson data);
+// An output's tearing capability, with the source of applied tearing:
+// "client" when the window asked, "forced" by tearing = "always", or null.
+IpcJson ipc_tearing_status(const seaside_scene_render_status &render);
 
 class SessionControl {
   public:
@@ -82,6 +85,8 @@ class SessionControl {
     IpcJson windows() const;
     IpcJson output_rows() const;
     IpcJson night_light(const ConfigTransaction &config) const;
+    IpcJson adaptive_sync(const ConfigTransaction &config) const;
+    IpcJson tearing(const ConfigTransaction &config) const;
     IpcJson diagnostics(Trace &trace) const;
     FocusState focus_state() const;
     WorkspaceState workspace_state(WorkspaceId id) const;

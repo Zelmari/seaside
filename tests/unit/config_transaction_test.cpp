@@ -2,6 +2,7 @@
 #include "state.hpp"
 #include "test_directory.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
@@ -26,6 +27,38 @@ ConfigCandidate candidate(std::uint64_t generation, std::string text) {
 auto schema_only = [](const Config &, const Config &) -> std::expected<void, Diagnostic> {
     return {};
 };
+
+TEST(ConfigTransaction, ConfigWarningsAreLoggedOnceWhenTheConfigIsTaken) {
+    const std::string conflict = "[render]\nallow_tearing=false\ntearing='always'\n";
+    std::vector<Diagnostic> warnings;
+    auto parsed = parse_config(conflict, "/home/user/config.toml", nullptr, &warnings);
+    ASSERT_TRUE(parsed);
+    ASSERT_EQ(warnings.size(), 1U);
+    testing::internal::CaptureStderr();
+    ConfigTransaction transaction({*parsed, conflict, ConfigSource::user, {}, warnings});
+    auto logged = testing::internal::GetCapturedStderr();
+    EXPECT_NE(logged.find("/home/user/config.toml:3:"), std::string::npos) << logged;
+    EXPECT_NE(logged.find("render.tearing"), std::string::npos) << logged;
+    // A rejected candidate is not taken, so its warning is not logged.
+    auto g = transaction.begin_reload().value();
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(transaction.commit(
+        {g, *parsed, conflict, warnings},
+        [](const Config &, const Config &) -> std::expected<void, Diagnostic> {
+            return std::unexpected(Diagnostic{"config.toml", 0, 0, "", "rejected"});
+        }));
+    EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+    g = transaction.begin_reload().value();
+    testing::internal::CaptureStderr();
+    EXPECT_TRUE(transaction.commit({g, *parsed, conflict, warnings}, schema_only));
+    logged = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(std::count(logged.begin(), logged.end(), '\n'), 1) << logged;
+    // A candidate without warnings logs nothing.
+    g = transaction.begin_reload().value();
+    testing::internal::CaptureStderr();
+    EXPECT_TRUE(transaction.commit(candidate(g, "[render]\ntearing='off'\n"), schema_only));
+    EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+}
 
 TEST(ConfigTransaction, OnlyCommittedLayoutOrTilingChangesResetOverrides) {
     ConfigTransaction transaction(startup());
@@ -198,6 +231,21 @@ class AsyncConfigTest : public testing::Test {
                                                                           wl_event_loop_destroy};
     std::unique_ptr<WorkQueue> queue;
 };
+
+TEST_F(AsyncConfigTest, LoadedConfigsCarryTheirWarningsWithTheRealPath) {
+    ConfigStore store;
+    const ConfigPaths paths{directory.path() / "config.toml", directory.path() / "last-good.toml"};
+    const std::string text = "[render]\nallow_tearing=true\ntearing='off'\n";
+    ASSERT_TRUE(store.publish(paths.user, text, PublishMode::create_user_file));
+    const auto candidate = load_config_candidate(store, paths.user, 1);
+    ASSERT_TRUE(candidate);
+    ASSERT_EQ(candidate->warnings.size(), 1U);
+    EXPECT_EQ(candidate->warnings[0].path, paths.user.string());
+    const auto loaded = load_startup_config(store, paths);
+    EXPECT_EQ(loaded.source, ConfigSource::user);
+    ASSERT_EQ(loaded.warnings.size(), 1U);
+    EXPECT_EQ(loaded.warnings[0].path, paths.user.string());
+}
 
 TEST_F(AsyncConfigTest, RealLoadCommitStateEffectAndSnapshotThroughMainLoop) {
     ConfigStore store;

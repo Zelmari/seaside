@@ -2,6 +2,7 @@
 #include "trace.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace seaside {
@@ -91,6 +92,14 @@ Json bindings(const BindingMap &active) {
     return {{"bindings", std::move(entries)}};
 }
 } // namespace
+
+IpcJson ipc_tearing_status(const seaside_scene_render_status &render) {
+    auto result = capability(render.tearing, render.tearing_applied, render.tearing_reason);
+    result["source"] = !render.tearing_applied ? Json(nullptr)
+                       : render.tearing_forced ? Json("forced")
+                                               : Json("client");
+    return result;
+}
 
 IpcJson ipc_diagnostic(const Diagnostic &diagnostic, std::string_view component) {
     return {{"component", component},
@@ -293,7 +302,7 @@ IpcJson SessionControl::output_rows() const {
                         output.adaptive_sync_supported == false ? "output lacks adaptive sync"
                         : output.adaptive_sync_rejected         ? "backend rejected adaptive sync"
                                                                 : nullptr)},
-            {"tearing", capability(render.tearing, render.tearing_applied, render.tearing_reason)},
+            {"tearing", ipc_tearing_status(render)},
             {"night_light",
              capability(render.night_light, render.night_light_applied, render.night_light_reason)},
         };
@@ -315,6 +324,38 @@ IpcJson SessionControl::night_light(const ConfigTransaction &config) const {
     return {{"configured_enabled", config.active().night_light.enabled},
             {"enabled", config.active().night_light.enabled},
             {"temperature_kelvin", config.active().night_light.temperature_kelvin},
+            {"outputs", std::move(outputs)}};
+}
+
+IpcJson SessionControl::adaptive_sync(const ConfigTransaction &config) const {
+    constexpr std::array modes{"off", "fullscreen", "always"};
+    auto outputs = Json::array();
+    for (const auto &[id, output] : outputs_.outputs()) {
+        if (!output.enabled) {
+            continue;
+        }
+        auto row = capability(output.adaptive_sync_supported, output.status.adaptive_sync,
+                              output.adaptive_sync_supported == false ? "output lacks adaptive sync"
+                              : output.adaptive_sync_rejected ? "backend rejected adaptive sync"
+                                                              : nullptr);
+        row["output_id"] = output.id;
+        row["requested"] = output.adaptive_sync_requested;
+        // A change waits for the output's next frame, or for focus to settle.
+        row["pending"] = outputs_.adaptive_sync_pending(output);
+        outputs.push_back(std::move(row));
+    }
+    return {{"mode", modes.at(static_cast<std::size_t>(config.active().render.adaptive_sync))},
+            {"outputs", std::move(outputs)}};
+}
+
+IpcJson SessionControl::tearing(const ConfigTransaction &config) const {
+    auto outputs = Json::array();
+    for (const auto &[id, output] : outputs_.outputs()) {
+        auto status = ipc_tearing_status(scene_.render_status(output.handle));
+        status["output_id"] = output.id;
+        outputs.push_back(std::move(status));
+    }
+    return {{"mode", tearing_mode_name(config.active().render.tearing)},
             {"outputs", std::move(outputs)}};
 }
 
@@ -390,14 +431,25 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
     if (method == "query.night_light") {
         return night_light(config.transaction());
     }
+    if (method == "query.adaptive_sync") {
+        outputs_.refresh();
+        return adaptive_sync(config.transaction());
+    }
+    if (method == "query.tearing") {
+        return tearing(config.transaction());
+    }
     if (method == "query.settings") {
+        outputs_.refresh();
         const auto &active = config.transaction().active();
         return Json{
             {"revision", config.revision()},
             {"keybinds", bindings(active.keybinds)["bindings"]},
             {"night_light", night_light(config.transaction())},
             {"idle", {{"display_off_after_minutes", active.idle.display_off_after_minutes}}},
-            {"window", {{"allow_edge_drag", active.window.allow_edge_drag}}}};
+            {"window", {{"allow_edge_drag", active.window.allow_edge_drag}}},
+            {"render",
+             {{"tearing", tearing_mode_name(active.render.tearing)},
+              {"adaptive_sync", adaptive_sync(config.transaction())}}}};
     }
     return std::unexpected(IpcError{"unknown_method", "Unknown query"});
 }

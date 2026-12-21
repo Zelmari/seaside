@@ -279,6 +279,50 @@ TEST_F(LiveConfigTest, QueuedTogglesUseTheSettingAcceptedByThePreviousEdit) {
     EXPECT_FALSE(load_startup_config(store, paths).config.night_light.enabled);
 }
 
+TEST_F(LiveConfigTest, AdaptiveSyncTogglesBetweenOffAndTheRememberedModeAndPersists) {
+    const std::string text = "[render]\nadaptive_sync = 'always' # game monitor\n";
+    ASSERT_TRUE(store.publish(paths.user, text, PublishMode::create_user_file));
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto toggle = [&] {
+        return update({Setting::adaptive_sync,
+                       AdaptiveSyncEdit{AdaptiveSyncAction::toggle, AdaptiveSync::always}});
+    };
+    ASSERT_TRUE(toggle().value_or(false));
+    EXPECT_EQ(transaction().active().render.adaptive_sync, AdaptiveSync::off);
+    EXPECT_EQ(user_config(), "[render]\nadaptive_sync = 'off' # game monitor\n");
+    ASSERT_TRUE(toggle().value_or(false));
+    EXPECT_EQ(transaction().active().render.adaptive_sync, AdaptiveSync::always);
+    EXPECT_EQ(user_config(), text);
+
+    ASSERT_TRUE(update({Setting::adaptive_sync, AdaptiveSyncEdit{AdaptiveSyncAction::fullscreen}})
+                    .value_or(false));
+    EXPECT_EQ(transaction().active().render.adaptive_sync, AdaptiveSync::fullscreen);
+    EXPECT_EQ(update({Setting::adaptive_sync, AdaptiveSyncEdit{AdaptiveSyncAction::fullscreen}})
+                  .value_or(true),
+              false);
+    ASSERT_TRUE(pump_until([&] { return transaction().recovery_persisted(); }));
+    EXPECT_EQ(load_startup_config(store, paths).config.render.adaptive_sync,
+              AdaptiveSync::fullscreen);
+    EXPECT_EQ(snapshot(), user_config());
+
+    // A toggle from off with nothing remembered turns on fullscreen.
+    ASSERT_TRUE(update({Setting::adaptive_sync, AdaptiveSyncEdit{AdaptiveSyncAction::off}})
+                    .value_or(false));
+    ASSERT_TRUE(update({Setting::adaptive_sync, AdaptiveSyncEdit{}}).value_or(false));
+    EXPECT_EQ(transaction().active().render.adaptive_sync, AdaptiveSync::fullscreen);
+}
+
+TEST_F(LiveConfigTest, AdaptiveSyncEditAddsTheRenderTableWhenItIsMissing) {
+    ASSERT_TRUE(
+        store.publish(paths.user, "[window]\ngaps_outer = 3\n", PublishMode::create_user_file));
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_TRUE(update({Setting::adaptive_sync, AdaptiveSyncEdit{AdaptiveSyncAction::always}})
+                    .value_or(false));
+    EXPECT_EQ(transaction().active().render.adaptive_sync, AdaptiveSync::always);
+    EXPECT_EQ(transaction().active().window.gaps_outer, 3);
+    EXPECT_EQ(load_startup_config(store, paths).config.render.adaptive_sync, AdaptiveSync::always);
+}
+
 TEST_F(LiveConfigTest, SettingsNoOpDoesNotAcknowledgeOrReplaceAnInvalidFile) {
     ASSERT_NO_FATAL_FAILURE(start());
     const std::string malformed = "[night_light]\nenabled =";

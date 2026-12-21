@@ -1,5 +1,6 @@
 
 #include "tty_drm.hpp"
+#include "cursor_generation.hpp"
 #include "cursor_layout.hpp"
 #include "wlr_compat.hpp"
 
@@ -1055,10 +1056,11 @@ static bool stage_cursor_buffer(struct tty_output *view, struct wlr_buffer *buff
     if (!view->owner->fixture_mode && scale != 1.0) {
         struct cursor_buffer *scaled = scale_cursor_buffer(buffer, scale);
         if (scaled) {
-            const bool displayed = wlr_output_cursor_set_buffer(view->cursor, &scaled->base,
-                                                                (int32_t)ceil(hotspot_x * scale),
-                                                                (int32_t)ceil(hotspot_y * scale)) &&
-                                   has_hardware_cursor(view);
+            const bool displayed =
+                seaside_output_cursor_set_buffer(view->cursor, &scaled->base,
+                                                 (int32_t)ceil(hotspot_x * scale),
+                                                 (int32_t)ceil(hotspot_y * scale)) &&
+                has_hardware_cursor(view);
             wlr_buffer_drop(&scaled->base);
             if (displayed) {
                 return true;
@@ -1066,7 +1068,7 @@ static bool stage_cursor_buffer(struct tty_output *view, struct wlr_buffer *buff
         }
     }
     return buffer->width >= scale && buffer->height >= scale &&
-           wlr_output_cursor_set_buffer(view->cursor, buffer, hotspot_x, hotspot_y) &&
+           seaside_output_cursor_set_buffer(view->cursor, buffer, hotspot_x, hotspot_y) &&
            has_hardware_cursor(view);
 }
 
@@ -1685,6 +1687,15 @@ bool TtyDrm::set_cursor_shape(const char *shape) noexcept {
         }
         struct wlr_xcursor *cursor =
             drm->cursor_theme ? wlr_xcursor_theme_get_cursor(drm->cursor_theme, shape) : nullptr;
+        // cursor-shape v2's all_resize is not a CSS name; few themes carry it.
+        // Themes that lack it usually have the four-way move arrow.
+        if (!cursor && drm->cursor_theme && strcmp(shape, "all-resize") == 0) {
+            for (const char *alias : {"move", "fleur"}) {
+                if ((cursor = wlr_xcursor_theme_get_cursor(drm->cursor_theme, alias))) {
+                    break;
+                }
+            }
+        }
         if (cursor && cursor->image_count > 0) {
             struct wlr_xcursor_image *image = cursor->images[0];
             if (image->width <= MAX_CURSOR_IMAGE && image->height <= MAX_CURSOR_IMAGE &&

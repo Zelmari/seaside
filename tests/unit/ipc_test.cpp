@@ -2,8 +2,10 @@
 #include "ipc_protocol.hpp"
 #include "test_directory.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <map>
@@ -383,6 +385,40 @@ TEST_F(IpcFixture, CoalescedBurstYieldsToOtherLoopWorkAndDrainsInOrder) {
     EXPECT_EQ(probe.handled, 24);
 }
 
+TEST_F(IpcFixture, ExpensiveRequestsYieldTheLoopWithinAShortSlice) {
+    // Each request costs 150 us. A turn may start one more request after
+    // 200 us of work, so no turn serves more than two of them.
+    int handled = 0;
+    server->on_automation(
+        [&](int, std::string_view, const IpcJson &) -> IpcResult {
+            const auto start = std::chrono::steady_clock::now();
+            while (std::chrono::steady_clock::now() - start < std::chrono::microseconds(150)) {
+            }
+            ++handled;
+            return IpcJson::object();
+        },
+        {});
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    std::string burst;
+    for (int id = 1; id <= 12; ++id) {
+        burst += request(id, "automation.status");
+    }
+    send_all(fd, burst);
+    int most = 0;
+    for (int turns = 0; handled < 12 && turns < 200; ++turns) {
+        const int before = handled;
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 5), 0);
+        most = std::max(most, handled - before);
+    }
+    EXPECT_EQ(handled, 12);
+    EXPECT_GE(most, 1);
+    EXPECT_LE(most, 2);
+    for (int id = 1; id <= 12; ++id) {
+        EXPECT_EQ(receive(fd)["id"], id);
+    }
+}
+
 TEST_F(IpcFixture, BufferedPeersYieldBetweenContinuations) {
     struct Probe {
         std::map<int, int> handled;
@@ -495,6 +531,44 @@ TEST_F(IpcFixture, DeferredReplyKeepsIdUntilFlushAndUsesCompletionWatermark) {
     pending[0](IpcJson{{"path", "/state/stale.jsonl"}});
     pending[1](std::unexpected(IpcError{"internal_error", "export did not finish"}));
     EXPECT_EQ(receive(fd)["error"]["message"], "export did not finish");
+}
+
+TEST(IpcProtocol, AdaptiveSyncSettingAcceptsModesAndToggle) {
+    for (const auto *mode : {"off", "fullscreen", "always", "toggle"}) {
+        SCOPED_TRACE(mode);
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.adaptive_sync"}, {"value", mode}});
+        ASSERT_TRUE(edit);
+        EXPECT_EQ(edit->setting, Setting::adaptive_sync);
+        EXPECT_EQ(std::get<AdaptiveSyncEdit>(edit->value).action,
+                  parse_adaptive_sync_action(mode).value());
+    }
+    for (const auto &value : {IpcJson("on"), IpcJson(true), IpcJson(1), IpcJson(nullptr)}) {
+        SCOPED_TRACE(value.dump());
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.adaptive_sync"}, {"value", value}});
+        ASSERT_FALSE(edit);
+        EXPECT_EQ(edit.error().code, "invalid_args");
+    }
+}
+
+TEST(IpcSettings, TearingModeAcceptsOnlyTheThreeModes) {
+    for (const auto *mode : {"off", "client", "always", "toggle"}) {
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.tearing"}, {"value", mode}});
+        ASSERT_TRUE(edit) << mode;
+        EXPECT_EQ(edit->setting, Setting::tearing);
+        EXPECT_EQ(std::get<std::string>(edit->value), mode);
+    }
+    for (const IpcJson &value :
+         {IpcJson("on"), IpcJson(true), IpcJson(nullptr), IpcJson("Toggle")}) {
+        const auto edit =
+            ipc::decode_setting_edit({{"setting", "render.tearing"}, {"value", value}});
+        ASSERT_FALSE(edit) << value;
+        EXPECT_EQ(edit.error().code, "invalid_args");
+    }
+    EXPECT_FALSE(ipc::validate_request(
+        ipc::parse_record(R"({"v":1,"id":1,"method":"query.tearing","params":{}})")));
 }
 
 TEST_F(IpcFixture, SettingsUpdatesValidateTypesAndWaitForTheCommitEvent) {
