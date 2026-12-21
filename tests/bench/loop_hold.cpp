@@ -647,10 +647,10 @@ int main() {
     emit("ipc_turn_max_us", heavy.max_turn_us, "us", "lower");
     emit("ipc_turn_median_us", heavy.median_turn_us, "us", "lower");
     emit("ipc_turn_p99_us", heavy.p99_turn_us, "us", "lower");
-    emit("ipc_requests_per_second", heavy.requests_per_second, "count", "higher");
+    emit("ipc_requests_per_second", heavy.requests_per_second, "per_s", "higher");
     const auto cheap = run_ipc(std::chrono::microseconds(0), std::chrono::milliseconds(1000));
     emit("ipc_cheap_turn_max_us", cheap.max_turn_us, "us", "lower");
-    emit("ipc_cheap_requests_per_second", cheap.requests_per_second, "count", "higher");
+    emit("ipc_cheap_requests_per_second", cheap.requests_per_second, "per_s", "higher");
 
     const auto capture = run_capture(std::chrono::milliseconds(1000));
     emit("capture_tick_interval_500hz_ms", capture.median_interval_ms, "ms", "lower");
@@ -658,8 +658,8 @@ int main() {
 
     const auto slow = run_debounce(60000);
     const auto fast = run_debounce(500000);
-    emit("feedback_settle_60hz_ms", slow.settle_ms, "ms", "higher");
-    emit("feedback_settle_500hz_ms", fast.settle_ms, "ms", "higher");
+    emit("feedback_settle_60hz_ms", slow.settle_ms, "ms", "lower");
+    emit("feedback_settle_500hz_ms", fast.settle_ms, "ms", "lower");
     emit("feedback_settle_spread_ms", std::fabs(slow.settle_ms - fast.settle_ms), "ms", "lower");
 
     rmdir((std::string(runtime) + "/seaside").c_str());
