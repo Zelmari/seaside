@@ -232,18 +232,23 @@ void pointer_axis_source(void *, wl_pointer *, uint32_t) noexcept {}
 void pointer_axis_stop(void *, wl_pointer *, uint32_t, uint32_t) noexcept {}
 void pointer_axis_discrete(void *, wl_pointer *, uint32_t, int32_t) noexcept {}
 
-constexpr wl_pointer_listener pointer_listener{.enter = pointer_enter,
-                                               .leave = pointer_leave,
-                                               .motion = pointer_motion,
-                                               .button = pointer_button,
-                                               .axis = pointer_axis,
-                                               .frame = pointer_frame,
-                                               .axis_source = pointer_axis_source,
-                                               .axis_stop = pointer_axis_stop,
-                                               .axis_discrete = pointer_axis_discrete,
-                                               .axis_value120 = nullptr,
-                                               .axis_relative_direction = nullptr,
-                                               .warp = nullptr};
+constexpr wl_pointer_listener pointer_listener{
+    .enter = pointer_enter,
+    .leave = pointer_leave,
+    .motion = pointer_motion,
+    .button = pointer_button,
+    .axis = pointer_axis,
+    .frame = pointer_frame,
+    .axis_source = pointer_axis_source,
+    .axis_stop = pointer_axis_stop,
+    .axis_discrete = pointer_axis_discrete,
+    .axis_value120 = nullptr,
+    .axis_relative_direction = nullptr,
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+    // libwayland 1.26 added warp; Ubuntu 26.04 ships an older one.
+    .warp = nullptr,
+#endif
+};
 
 void round_trip(wl_display *server, wl_event_loop *loop, wl_display *client) {
     wl_callback *callback = wl_display_sync(client);
