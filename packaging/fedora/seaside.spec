@@ -37,6 +37,7 @@ tar -xf %{SOURCE0} -C %{buildroot}
 %files
 %{_bindir}/seaside
 %{_bindir}/seasidectl
+%{_bindir}/seaside-clipboard
 %{_bindir}/seaside-screenshot
 %{_libdir}/seaside
 %{_libexecdir}/seaside

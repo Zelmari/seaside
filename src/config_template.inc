@@ -67,6 +67,16 @@ default_browser = "firefox"
 # "image/jpeg" = "firefox"
 # "video/webm" = "firefox"
 
+[clipboard]
+# Clipboard history: true, or false (default). Super+V opens it, and also offers
+# to turn it on. Pick an entry to copy it again, then paste as usual.
+# WARNING: the history shows everything you copy in plain text, passwords too.
+# Only password managers that mark their copies as private are left out. Every
+# app you run can read it.
+# Keeps the last 50 texts in memory, not in a file on disk. Turning it off or
+# exiting Seaside deletes them, and so does `seaside-clipboard clear`.
+history = false
+
 [audio]
 # Run `wpctl get-volume @DEFAULT_AUDIO_SINK@` to see the current playback volume.
 # Run `wpctl status --name` and copy the name from the Sinks or Sources list.
@@ -193,6 +203,8 @@ temperature_kelvin = 4500
 # monitor, "all" captures every monitor in one picture (optional example below).
 "Super+S" = "exec seaside-screenshot region"
 "Super+Shift+S" = "exec seaside-screenshot screen"
+# Clipboard history; turn it on under [clipboard].
+"Super+V" = "exec seaside-clipboard pick"
 "Super+Q" = "close_window"
 "Super+P" = "toggle_window_pin"
 "Super+Shift+E" = "exit"
@@ -261,12 +273,13 @@ temperature_kelvin = 4500
 # Optional examples (uncomment ONLY those you want):
 # "Super+B" = "exec firefox"
 # "Super+Ctrl+S" = "exec seaside-screenshot all"
+# "Super+Shift+V" = "exec seaside-clipboard clear"  # Empties the clipboard and its history.
 # "Super+Shift+grave" = "move_to_scratchpad"
 # "Super+A" = "toggle_window_always_on_top"
 # "Super+Alt+Left" = "swap_window left"
 # "Super+Ctrl+Left" = "resize_window left 32"
 # "Super+N" = "night_light toggle"
-# "Super+V" = "adaptive_sync toggle"
+# "Super+Y" = "adaptive_sync toggle"
 # Any seasidectl command works through exec; `seasidectl --help` lists them, e.g.:
 # "Super+T" = "exec seasidectl tearing toggle"
 # "Super+F9" = "exec seasidectl settings set power.profile performance"

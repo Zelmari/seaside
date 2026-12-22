@@ -255,7 +255,7 @@ TEST_F(BindingsTest, RetiredWorkspaceTransferIsRejected) {
 
 TEST_F(BindingsTest, DefaultsHaveOnlyTheApprovedBindings) {
     auto map = seaside::default_bindings();
-    ASSERT_EQ(map.size(), 48U);
+    ASSERT_EQ(map.size(), 49U);
     EXPECT_EQ(map.at(seaside::parse_chord("Super+Return").value()).text, "foot");
     const auto &launcher = map.at(seaside::parse_chord("Super+Space").value());
     EXPECT_EQ(launcher.kind, seaside::ActionKind::exec);
@@ -266,6 +266,9 @@ TEST_F(BindingsTest, DefaultsHaveOnlyTheApprovedBindings) {
     const auto &screen = map.at(seaside::parse_chord("Super+Shift+S").value());
     EXPECT_EQ(screen.kind, seaside::ActionKind::exec);
     EXPECT_EQ(screen.text, "seaside-screenshot screen");
+    const auto &clipboard = map.at(seaside::parse_chord("Super+V").value());
+    EXPECT_EQ(clipboard.kind, seaside::ActionKind::exec);
+    EXPECT_EQ(clipboard.text, "seaside-clipboard pick");
     EXPECT_EQ(map.at(seaside::parse_chord("XF86AudioRaiseVolume").value()).text,
               "wpctl set-volume --limit 1 @DEFAULT_AUDIO_SINK@ 5%+");
     EXPECT_EQ(map.at(seaside::parse_chord("XF86AudioLowerVolume").value()).text,

@@ -447,6 +447,7 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
             {"night_light", night_light(config.transaction())},
             {"idle", {{"display_off_after_minutes", active.idle.display_off_after_minutes}}},
             {"window", {{"allow_edge_drag", active.window.allow_edge_drag}}},
+            {"clipboard", {{"history", active.clipboard.history}}},
             {"render",
              {{"tearing", tearing_mode_name(active.render.tearing)},
               {"adaptive_sync", adaptive_sync(config.transaction())}}}};

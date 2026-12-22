@@ -722,6 +722,11 @@ test('part12-browser-preferences', python,
   suite: ['integration', 'part12'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '12'},
 )
+test('part12-clipboard-history', python,
+  args: [files('tests/integration/test_clipboard_history.py', 'tools/seaside-clipboard')],
+  suite: ['integration', 'part12'], timeout: 60,
+  env: {'SEASIDE_TEST_PART': '12'},
+)
 test('part12-open-with', python,
   args: [files('tests/integration/test_open_with.py'), browser_test],
   suite: ['integration', 'part12'], timeout: 30,
@@ -743,7 +748,7 @@ seaside = executable(
 )
 install_data('packaging/seaside-portals.conf', install_dir: get_option('datadir') / 'xdg-desktop-portal')
 install_data('packaging/seaside.portal', install_dir: get_option('datadir') / 'xdg-desktop-portal' / 'portals')
-install_data('tools/seaside-screenshot', install_dir: get_option('bindir'),
+install_data('tools/seaside-clipboard', 'tools/seaside-screenshot', install_dir: get_option('bindir'),
   install_mode: 'rwxr-xr-x')
 install_data('packaging/black.png', install_dir: get_option('datadir') / 'seaside' / 'wallpapers')
 install_data('packaging/xdg-desktop-portal-wlr/Seaside',

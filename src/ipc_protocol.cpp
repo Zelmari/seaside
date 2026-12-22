@@ -352,6 +352,7 @@ std::expected<SettingEdit, IpcError> decode_setting_edit(const IpcJson &params) 
         break;
     case Setting::night_light_enabled:
     case Setting::allow_edge_drag:
+    case Setting::clipboard_history:
         if (value.is_boolean())
             edit.value = value.get<bool>();
         else if (*setting == Setting::night_light_enabled && value == "toggle")

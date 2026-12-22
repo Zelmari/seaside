@@ -65,7 +65,8 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.render.fullscreen_aspect, seaside::FullscreenAspect::preserve);
     EXPECT_FALSE(value.night_light.enabled);
     EXPECT_EQ(value.night_light.temperature_kelvin, 4500);
-    EXPECT_EQ(value.keybinds.size(), 48U);
+    EXPECT_FALSE(value.clipboard.history);
+    EXPECT_EQ(value.keybinds.size(), 49U);
 }
 
 TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefaults) {
@@ -99,6 +100,13 @@ TEST_F(ConfigTest, EveryCommentedShortcutExampleCanBeUncommented) {
     ASSERT_TRUE(parsed) << parsed.error().message;
     // An example that reuses a default chord or another example's would not add one.
     EXPECT_EQ(parsed->keybinds.size(), seaside::default_config().keybinds.size() + examples);
+}
+
+TEST_F(ConfigTest, ClipboardHistoryIsAnOnOffSetting) {
+    EXPECT_TRUE(seaside::parse_config("[clipboard]\nhistory = true\n").value().clipboard.history);
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\n").value().clipboard.history);
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\nhistory = 1\n"));
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\nsize = 5\n"));
 }
 
 TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {
@@ -646,6 +654,7 @@ TEST_F(ConfigTest, AddsDirectionalMovesToAnOldStockMap) {
     }
     old.erase(seaside::parse_chord("Super+S").value());
     old.erase(seaside::parse_chord("Super+Shift+S").value());
+    old.erase(seaside::parse_chord("Super+V").value());
     std::string text = "[keybinds]\n";
     for (const auto &[chord, action] : old) {
         text += '"' + seaside::format_chord(chord) + "\" = \"" + seaside::format_action(action) +
@@ -671,12 +680,18 @@ TEST_F(ConfigTest, MigratesGeneratedStockAndHonorsScratchpadBindingEdits) {
     ASSERT_TRUE(fresh_edit);
     EXPECT_FALSE(fresh_edit->keybinds.contains(chord));
 
+    // Tables this old have no clipboard history shortcut, and do not get one.
+    const std::string clipboard = "\"Super+V\" = \"exec seaside-clipboard pick\"\n";
+    auto expected = seaside::default_bindings();
+    expected.erase(seaside::parse_chord("Super+V").value());
     auto old_stock = removed;
+    ASSERT_NE(old_stock.find(clipboard), std::string::npos);
+    old_stock.erase(old_stock.find(clipboard), clipboard.size());
     old_stock.replace(old_stock.find(seaside::bindings_comment), seaside::bindings_comment.size(),
                       seaside::legacy_bindings_comment);
     const auto migrated = seaside::parse_config(old_stock);
     ASSERT_TRUE(migrated);
-    EXPECT_EQ(migrated->keybinds, seaside::default_bindings());
+    EXPECT_EQ(migrated->keybinds, expected);
 
     auto customized = old_stock;
     const std::string existing = "\"Super+Q\" = \"close_window\"";

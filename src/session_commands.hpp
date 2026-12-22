@@ -31,6 +31,10 @@ class SessionCommands {
     std::expected<pid_t, int> launch_workspace(const nlohmann::json &command, int wayland_fd,
                                                std::string_view runtime);
     void reap() noexcept;
+    // False once reap() has collected the child.
+    bool running(pid_t child) const noexcept;
+    // Asks a running child and everything it started to end.
+    void terminate(pid_t child) const noexcept;
 
   private:
     void index_environment();
@@ -70,6 +74,24 @@ class Autostart {
   private:
     std::vector<std::string> commands_;
     std::optional<Clock::time_point> deadline_;
+};
+
+// Keeps one command running while it is wanted. If it ends by itself, it
+// starts again after `retry_delay`.
+class BackgroundCommand {
+  public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds retry_delay{5};
+
+    explicit BackgroundCommand(std::string command) : command_(std::move(command)) {}
+
+    void update(bool wanted, SessionCommands &commands, Clock::time_point now);
+
+  private:
+    std::string command_;
+    std::optional<pid_t> child_;
+    bool stopping_ = false;
+    Clock::time_point retry_at_{};
 };
 
 } // namespace seaside

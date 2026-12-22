@@ -333,6 +333,7 @@ until it observes a completed save.
 | Super+Space | Open the Wofi application launcher |
 | Super+S | Drag a rectangle to capture it |
 | Super+Shift+S | Capture the active monitor |
+| Super+V | Open the [clipboard history](#keep-a-clipboard-history), or offer to turn it on |
 | Super+Q | Close the focused window |
 | Super+P | Toggle whether the focused window is pinned across workspaces |
 | Super+D | Toggle tiling for the focused window |
@@ -405,6 +406,37 @@ title bars in Foot and other Wayland apps that support decoration negotiation.
 The setting updates open windows when you save the file. Set it to `true`
 to restore app-drawn title bars. Seaside's focus border is controlled by
 `border_width`. Apps that draw a header as part of their content can keep it.
+
+### Keep a clipboard history
+
+Clipboard history is off by default. Press Super+V and choose **Turn on
+clipboard history**, or set it in the config:
+
+```toml
+[clipboard]
+history = true
+```
+
+Super+V then lists the texts you copied, newest first. Type to search, press
+Enter to copy an entry again, and paste as usual. Escape or Super+V closes the
+list.
+
+**The list shows everything you copy in plain text, including passwords.**
+Seaside leaves out copies that a password manager marks as private, as KeePassXC
+does. It cannot recognise other passwords, and any app running as your user
+can read the history.
+
+The history holds the last 50 texts of up to 1 MiB each, from Wayland and X11
+apps. It leaves out images. It stays in memory and is not written to a file on
+disk. Turning it off or exiting Seaside deletes it. To empty the history and
+the clipboard yourself, run `seaside-clipboard clear` or uncomment its
+Super+Shift+V example in `[keybinds]`.
+
+If you already have a config with a `[keybinds]` table, add the shortcut to it:
+
+```toml
+"Super+V" = "exec seaside-clipboard pick"
+```
 
 ### Scratchpad
 
@@ -516,6 +548,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl settings` | Read editable values and the settings revision |
 | `seasidectl settings set power.profile balanced` | Save and apply a power profile. Use `system` to follow system policy. |
 | `seasidectl settings set cursor.theme Adwaita` | Save and apply a pointer theme. Use `cursor.size` for the size and `auto` to follow the environment. |
+| `seasidectl settings set clipboard.history true` | Turn the clipboard history on or off and save it |
 | `seasidectl settings set idle.display_off_after_minutes 15` | Set the shared display idle timeout |
 | `seasidectl keybind set Super+N 'night_light toggle'` | Save and apply a shortcut. Use `keybind unset CHORD` to remove it or `keybind reset` for defaults. |
 | `seasidectl debug render` | Show rendering, presentation, and trace status |
@@ -690,8 +723,8 @@ can show an existing mapped window yourself by selecting its workspace.
   seat and withholds surrounding text in password, PIN, and sensitive fields.
 - **Clipboard.** Local Wayland clients running as your user can read and replace
   clipboard and primary selections in the background. Use `wl-copy` and
-  `wl-paste` for command-line transfers. For history, run an external manager
-  such as `wl-paste --watch cliphist store`. A background X11 app can also
+  `wl-paste` for command-line transfers. Seaside can
+  [keep a history](#keep-a-clipboard-history). A background X11 app can also
   exchange either selection with a Wayland app while your current window keeps
   keyboard focus. For example, text copied with `xclip -selection clipboard`
   is available to `wl-paste`. Seaside’s bridge includes the upstream

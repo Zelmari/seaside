@@ -180,6 +180,8 @@ def main():
          {"setting": "power.profile", "value": None}),
         (["settings", "set", "window.allow_edge_drag", "true"], "action.settings_update",
          {"setting": "window.allow_edge_drag", "value": True}),
+        (["settings", "set", "clipboard.history", "true"], "action.settings_update",
+         {"setting": "clipboard.history", "value": True}),
         (["settings", "set", "idle.display_off_after_minutes", "15"], "action.settings_update",
          {"setting": "idle.display_off_after_minutes", "value": 15}),
         (["keybind", "set", "Super+N", "night_light toggle"], "action.settings_update",

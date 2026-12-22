@@ -163,8 +163,15 @@ TEST_F(LiveConfigTest, SettingsDoNotReplaceAnOpenEditorSaveOrActivateAFailedWrit
     EXPECT_EQ(transaction().active().idle.display_off_after_minutes, 15);
 }
 
+// The generated shortcuts before clipboard history had one.
+BindingMap generated_before_clipboard() {
+    auto bindings = legacy_default_bindings();
+    bindings.insert(playback_bindings().begin(), playback_bindings().end());
+    return bindings;
+}
+
 TEST_F(LiveConfigTest, UnsettingMigratedStockBindingsKeepsRemainingChordsAndSurvivesRestart) {
-    auto stock = default_bindings();
+    auto stock = generated_before_clipboard();
     std::vector<Chord> directional;
     for (const auto *key : {"Left", "Right", "Up", "Down"}) {
         const auto chord = parse_chord(std::string("Super+Shift+") + key).value();
@@ -177,7 +184,7 @@ TEST_F(LiveConfigTest, UnsettingMigratedStockBindingsKeepsRemainingChordsAndSurv
     text += std::string(legacy_move_binding_example) + "\n# keep this\n";
     ASSERT_TRUE(store.publish(paths.user, text, PublishMode::create_user_file));
     ASSERT_NO_FATAL_FAILURE(start());
-    auto expected = default_bindings();
+    auto expected = generated_before_clipboard();
     ASSERT_EQ(transaction().active().keybinds, expected);
     for (const auto &chord : directional) {
         const auto result = update({Setting::keybinds, {}, chord});
@@ -192,7 +199,7 @@ TEST_F(LiveConfigTest, UnsettingMigratedStockBindingsKeepsRemainingChordsAndSurv
 
 TEST_F(LiveConfigTest, KeepsMigratedScratchpadBindingRemovalAndReassignmentAcrossRestart) {
     const auto chord = parse_chord("Super+grave").value();
-    auto stock = default_bindings();
+    auto stock = generated_before_clipboard();
     stock.erase(chord);
     std::string text = "[keybinds]\n";
     for (const auto &[key, binding] : stock) {
@@ -201,7 +208,7 @@ TEST_F(LiveConfigTest, KeepsMigratedScratchpadBindingRemovalAndReassignmentAcros
     text += legacy_bindings_comment;
     ASSERT_TRUE(store.publish(paths.user, text, PublishMode::create_user_file));
     ASSERT_NO_FATAL_FAILURE(start());
-    ASSERT_EQ(transaction().active().keybinds, default_bindings());
+    ASSERT_EQ(transaction().active().keybinds, generated_before_clipboard());
 
     const auto removed = update({Setting::keybinds, {}, chord});
     ASSERT_TRUE(removed) << removed.error().message;
@@ -229,7 +236,7 @@ TEST_F(LiveConfigTest, SavesPlaybackMigrationAndHonorsRemovalOfAllPlaybackBindin
     const auto old = stock_before_playback();
     ASSERT_TRUE(store.publish(paths.user, old, PublishMode::create_user_file));
     ASSERT_NO_FATAL_FAILURE(start());
-    EXPECT_EQ(transaction().active().keybinds, default_bindings());
+    EXPECT_EQ(transaction().active().keybinds, generated_before_clipboard());
     EXPECT_NE(user_config().find(playback_bindings_comment), std::string::npos);
 
     for (const auto &[chord, action] : playback_bindings()) {
@@ -256,7 +263,7 @@ TEST_F(LiveConfigTest, MigratesPlaybackOnReloadAndLeavesCustomTablesAlone) {
 
     replace(old);
     ASSERT_TRUE(pump_until([&] {
-        return transaction().active().keybinds == default_bindings() &&
+        return transaction().active().keybinds == generated_before_clipboard() &&
                transaction().recovery_persisted();
     }));
     EXPECT_NE(user_config().find(playback_bindings_comment), std::string::npos);

@@ -26,7 +26,8 @@ def installed_payload(source, build, stage):
         return (paths["prefix"] / paths[option] / filename).relative_to("/")
 
     binaries = {name: destination("bindir", name) for name in ("seaside", "seasidectl")}
-    screenshot = destination("bindir", "seaside-screenshot")
+    scripts = {name: destination("bindir", name)
+               for name in ("seaside-clipboard", "seaside-screenshot")}
     bridge = destination("libexecdir", "seaside/seaside-xwayland-satellite")
     wlroots = destination("libdir", "seaside/libseaside-wlroots-0.20.so")
     data = {
@@ -83,7 +84,8 @@ def installed_payload(source, build, stage):
         installed = stage / path
         assert installed.resolve().is_relative_to(stage / theme), path
         assert stat.S_IMODE(installed.stat().st_mode) == 0o644, path
-    expected = cursors | set(data) | set(binaries.values()) | {bridge, screenshot, wlroots, notices}
+    expected = cursors | set(data) | set(binaries.values()) | set(scripts.values()) | {
+        bridge, wlroots, notices}
     assert actual == expected, f"Missing {expected - actual}; unexpected {actual - expected}"
     text = (stage / notices).read_text()
     for cursor in ("xcursor/xcursor.c", "xcursor/wlr_xcursor.c", "include/xcursor/cursor_data.h"):
@@ -98,9 +100,10 @@ def installed_payload(source, build, stage):
     assert any("libseaside-wlroots-0.20.so =>" in line
                and Path(line.split("=>")[1].split()[0]).resolve() == stage / wlroots
                for line in linked.splitlines()), linked
-    installed_screenshot = stage / screenshot
-    assert not installed_screenshot.is_symlink() and os.access(installed_screenshot, os.X_OK)
-    assert installed_screenshot.read_bytes() == (source / "tools/seaside-screenshot").read_bytes()
+    for name, path in scripts.items():
+        script = stage / path
+        assert not script.is_symlink() and os.access(script, os.X_OK), name
+        assert script.read_bytes() == (source / "tools" / name).read_bytes(), name
     private = stage / bridge
     assert not private.is_symlink() and os.access(private, os.X_OK), bridge
     assert private.read_bytes() == (build / private.name).read_bytes(), bridge

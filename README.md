@@ -63,6 +63,7 @@ endless row of columns instead of splitting the screen.
   screenshots.
 - An application launcher (Wofi) on **Super+Space**, and region or whole-monitor
   screenshots on **Super+S** and **Super+Shift+S**.
+- An optional clipboard history on **Super+V**, kept in memory only.
 - X11 apps through Xwayland, screen sharing and screenshots through the
   desktop portals, and media keys through PipeWire and MPRIS.
 - Low-latency input, tearing for fullscreen games, adaptive sync, night light,
@@ -95,6 +96,7 @@ Windows key.
 | Super+P | Pin the focused window to every workspace |
 | Super+\` | Show or hide the scratchpad |
 | Super+S / Super+Shift+S | Screenshot a region / the active monitor |
+| Super+V | Clipboard history (off until you turn it on) |
 | Alt+Tab | Cycle recently used windows |
 | Super+drag | Move (left button) or resize (right button) |
 | Super+Shift+E | Exit to the console |

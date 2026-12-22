@@ -400,6 +400,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             activation_.reset();
         }
         settings_.reset();
+        update_clipboard_history(false);
         // End the bridge and its Xwayland process before closing their Wayland connection.
         satellite_.reset();
         // Disconnect Wayland clients while the seat and surface owners still exist.
@@ -1200,6 +1201,14 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         autostart_.ready(Clock::now());
     }
 
+    void update_clipboard_history(bool wanted) noexcept {
+        try {
+            clipboard_history_.update(wanted, *commands_, Clock::now());
+        } catch (...) {
+            std::fputs("seaside: couldn't start the clipboard history\n", stderr);
+        }
+    }
+
     void run_autostart() noexcept {
         autostart_.run([this](const std::string &command) { launch(command); });
     }
@@ -1554,6 +1563,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
         if (session.ready_) {
             session.recover_integrations();
+            session.update_clipboard_history(
+                !session.stopping_ && !session.ipc_exiting_ &&
+                session.config_->transaction().active().clipboard.history);
             session.power_.tick(display.active);
         }
         session.idle_->set_active(session.ready_ && display.active);
@@ -1578,6 +1590,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::Autostart autostart_;
     std::unique_ptr<seaside::Satellite> satellite_;
     std::optional<seaside::SessionCommands> commands_;
+    seaside::BackgroundCommand clipboard_history_{"exec seaside-clipboard watch"};
     const seaside::CursorEnvironment cursor_environment_ = seaside::CursorEnvironment::read();
     seaside::CursorChoice cursor_;
     std::optional<seaside::Config::Cursor> cursor_requested_;

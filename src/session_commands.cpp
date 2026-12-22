@@ -1,6 +1,7 @@
 #include "session_commands.hpp"
 #include "cursor_environment.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -54,16 +55,16 @@ void SessionCommands::set_cursor(std::string_view theme, int size) {
 }
 
 std::expected<pid_t, int> SessionCommands::launch(const std::string &command, ColorScheme scheme) {
-    const char *line = command.c_str();
+    std::string line = command;
     if (command == "foot") {
         line = "exec foot";
-    } else if (command == "wofi --show drun" && !std::getenv("GTK_THEME")) {
-        // The GTK3 launcher does not consume the standard appearance key.
-        line = scheme == ColorScheme::dark ? "GTK_THEME=Adwaita:dark wofi --show drun"
-                                           : "GTK_THEME=Adwaita wofi --show drun";
+    } else if ((command == "wofi --show drun" || command == "seaside-clipboard pick") &&
+               !std::getenv("GTK_THEME")) {
+        // Wofi, a GTK3 app, does not consume the standard appearance key.
+        line.insert(0,
+                    scheme == ColorScheme::dark ? "GTK_THEME=Adwaita:dark " : "GTK_THEME=Adwaita ");
     }
-    char *const argv[]{const_cast<char *>("sh"), const_cast<char *>("-c"), const_cast<char *>(line),
-                       nullptr};
+    char *const argv[]{const_cast<char *>("sh"), const_cast<char *>("-c"), line.data(), nullptr};
     return spawn("/bin/sh", argv, environment_.data());
 }
 
@@ -111,6 +112,18 @@ void SessionCommands::reap() noexcept {
         } else {
             ++child;
         }
+    }
+}
+
+bool SessionCommands::running(pid_t child) const noexcept {
+    return std::ranges::find(children_, child) != children_.end();
+}
+
+void SessionCommands::terminate(pid_t child) const noexcept {
+    // Every command leads its own session, so its process group has its ID. An
+    // unreaped child keeps that ID from being reused.
+    if (running(child)) {
+        kill(-child, SIGTERM);
     }
 }
 
@@ -164,6 +177,28 @@ std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *cons
         return std::unexpected(error);
     }
     return children_.back();
+}
+
+void BackgroundCommand::update(bool wanted, SessionCommands &commands, Clock::time_point now) {
+    if (child_ && !commands.running(*child_)) {
+        if (!stopping_) {
+            retry_at_ = now + retry_delay;
+        }
+        child_.reset();
+        stopping_ = false;
+    }
+    if (child_) {
+        if (!wanted && !stopping_) {
+            commands.terminate(*child_);
+            stopping_ = true;
+        }
+    } else if (wanted && now >= retry_at_) {
+        if (const auto child = commands.launch(command_, ColorScheme::dark)) {
+            child_ = *child;
+        } else {
+            retry_at_ = now + retry_delay;
+        }
+    }
 }
 
 } // namespace seaside

@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Clipboard history for Seaside. Seaside runs "watch" while [clipboard] history
+# is true. The history lives in the runtime directory, which is kept in memory,
+# and goes away when "watch" ends.
+set -uo pipefail
+umask 077
+export LC_CTYPE=C.UTF-8
+
+max_entries=50
+max_bytes=1048576
+name=${0##*/}
+
+fail() {
+    printf '%s: %s\n' "$name" "$1" >&2
+    exit 1
+}
+
+usage() {
+    printf 'Usage: %s pick|clear|watch\n' "$name" >&2
+    exit 2
+}
+
+[[ ${XDG_RUNTIME_DIR:-} == /* && -n ${WAYLAND_DISPLAY:-} ]] || fail 'run this inside a Seaside session'
+history="$XDG_RUNTIME_DIR/seaside/${WAYLAND_DISPLAY##*/}.clipboard"
+shopt -s nullglob
+
+# Entries are named SEQUENCE-SHA256, so sorting by name puts the newest last.
+entries() { files=("$history"/[0-9]*-*); }
+
+watch() {
+    rm -rf -- "$history"
+    mkdir -p -- "$history" || fail 'could not create the history'
+    child=
+    trap 'exit 0' HUP INT TERM
+    trap '[[ -z $child ]] || kill "$child" 2>/dev/null; rm -rf -- "$history"' EXIT
+    wl-paste --type text --watch "$0" store &
+    child=$!
+    wait "$child"
+}
+
+# Called by wl-paste for each copy, with the text on standard input.
+store() {
+    [[ -d $history && ${CLIPBOARD_STATE:-data} == data ]] || exit 0
+    # Password managers mark their copies with this type. Older versions of
+    # wl-paste do not report it in CLIPBOARD_STATE.
+    [[ $(timeout --foreground 2 wl-paste --list-types 2>/dev/null) != *x-kde-passwordManagerHint* ]] || exit 0
+    new=$(mktemp -- "$history/.new.XXXXXX") || exit 0
+    trap 'rm -f -- "$new"' EXIT
+    # An app that never finishes sending must not hold up the next copy.
+    timeout --foreground 10 head -c "$((max_bytes + 1))" > "$new" || exit 0
+    if (($(stat -c %s -- "$new") > max_bytes)); then
+        timeout --foreground 10 cat > /dev/null # Closing early could end the app that sends.
+        exit 0
+    fi
+    [[ -n $(tr -d '[:space:]\0' < "$new" | head -c 1) ]] || exit 0
+
+    read -r sum _ < <(sha256sum < "$new")
+    entries
+    last=0
+    ((${#files[@]})) && last=${files[-1]##*/} && last=$((10#${last%%-*}))
+    rm -f -- "$history"/[0-9]*-"$sum"
+    mv -- "$new" "$history/$(printf '%010d' "$((last + 1))")-$sum" || exit 0
+    entries
+    if ((${#files[@]} > max_entries)); then
+        rm -f -- "${files[@]:0:${#files[@]}-max_entries}"
+    fi
+}
+
+# Wofi would otherwise remember choices, and so copied text, in a file on disk.
+menu() {
+    wofi --dmenu --insensitive --no-custom-entry --cache-file=/dev/null \
+        --prompt "$1" --define allow_markup=false --define allow_images=false
+}
+
+pick() {
+    # Pressing the shortcut again closes the list.
+    pkill -u "$UID" -f '^wofi --dmenu .*--prompt Clipboard history' && exit 0
+    if [[ ! -d $history ]]; then
+        choice=$(printf '%s\n' 'Turn on clipboard history' 'Cancel' |
+            menu 'Clipboard history is off. It keeps passwords you copy, too.') || exit 0
+        [[ $choice == 'Turn on clipboard history' ]] || exit 0
+        seasidectl settings set clipboard.history true > /dev/null || fail 'could not turn on the history'
+        exit 0
+    fi
+    entries
+    if ((${#files[@]} == 0)); then
+        printf '%s\n' 'Nothing copied yet' | menu 'Clipboard history' > /dev/null
+        exit 0
+    fi
+    lines=()
+    for ((i = ${#files[@]} - 1; i >= 0; i--)); do
+        text=
+        IFS= read -r -d '' -n 200 text < "${files[i]}"
+        text=${text//[[:cntrl:]]/ }
+        text=${text#"${text%%[! ]*}"}
+        lines+=("$((${#files[@]} - i))  $text")
+    done
+    choice=$(printf '%s\n' "${lines[@]}" | menu 'Clipboard history') || exit 0
+    number=${choice%% *}
+    [[ $number =~ ^[1-9][0-9]?$ ]] && ((number <= ${#files[@]})) || exit 0
+    chosen=${files[${#files[@]} - number]}
+    [[ -f $chosen ]] || fail 'that entry is gone'
+    wl-copy --type text/plain < "$chosen"
+}
+
+clear() {
+    wl-copy --clear
+    rm -f -- "$history"/[0-9]*-*
+}
+
+(($# == 1)) || usage
+case $1 in
+    watch | store | pick | clear) "$1" ;;
+    *) usage ;;
+esac

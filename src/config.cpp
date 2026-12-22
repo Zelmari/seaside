@@ -667,9 +667,9 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         Validator v(path);
         Config config = default_config();
         v.keys(parsed,
-               {"autostart", "wallpaper", "window", "appearance", "cursor", "applications", "audio",
-                "power", "workspaces", "monitors", "dwindle", "scrolling", "input", "idle",
-                "render", "night_light", "keybinds"},
+               {"autostart", "wallpaper", "window", "appearance", "cursor", "applications",
+                "clipboard", "audio", "power", "workspaces", "monitors", "dwindle", "scrolling",
+                "input", "idle", "render", "night_light", "keybinds"},
                "");
         if (auto *table = v.table(parsed, "autostart", "autostart")) {
             v.keys(*table, {"commands"}, "autostart");
@@ -762,6 +762,10 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
                         config.applications.open_with.emplace(key.str(), std::move(*value));
                 }
             }
+        }
+        if (auto *table = v.table(parsed, "clipboard", "clipboard")) {
+            v.keys(*table, {"history"}, "clipboard");
+            v.boolean(*table, "history", "clipboard.history", config.clipboard.history);
         }
         if (auto *table = v.table(parsed, "audio", "audio")) {
             v.keys(*table, {"default_output", "default_input"}, "audio");

@@ -101,6 +101,10 @@ struct Config {
         std::map<std::string, std::string, std::less<>> open_with;
         bool operator==(const Applications &) const = default;
     } applications;
+    struct Clipboard {
+        bool history = false;
+        bool operator==(const Clipboard &) const = default;
+    } clipboard;
     struct Audio {
         std::optional<std::string> default_output;
         std::optional<std::string> default_input;

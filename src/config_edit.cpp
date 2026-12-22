@@ -20,6 +20,7 @@ constexpr std::array settings{
     SettingName{Setting::power_profile, "power.profile"},
     SettingName{Setting::idle_minutes, "idle.display_off_after_minutes"},
     SettingName{Setting::allow_edge_drag, "window.allow_edge_drag"},
+    SettingName{Setting::clipboard_history, "clipboard.history"},
     SettingName{Setting::adaptive_sync, "render.adaptive_sync"},
     SettingName{Setting::tearing, "render.tearing"},
     SettingName{Setting::cursor_theme, "cursor.theme"},
@@ -293,6 +294,7 @@ std::expected<std::optional<Scalar>, SettingError> scalar_value(const Config &ac
     switch (edit.setting) {
     case Setting::night_light_enabled:
     case Setting::allow_edge_drag:
+    case Setting::clipboard_history:
         if (const auto *value = std::get_if<bool>(&edit.value))
             return *value;
         break;

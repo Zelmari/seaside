@@ -398,6 +398,8 @@ const BindingMap &playback_bindings() {
 BindingMap default_bindings() {
     auto bindings = legacy_default_bindings();
     bindings.insert(playback_bindings().begin(), playback_bindings().end());
+    // Not in the legacy set, which has to match the tables older versions generated.
+    bindings.merge(make_bindings(std::array{std::pair{"Super+V", "exec seaside-clipboard pick"}}));
     return bindings;
 }
 

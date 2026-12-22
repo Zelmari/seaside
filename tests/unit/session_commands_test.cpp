@@ -1,16 +1,19 @@
 #include "session_commands.hpp"
 #include "test_directory.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -18,6 +21,7 @@
 namespace {
 using namespace std::chrono_literals;
 using seaside::Autostart;
+using seaside::BackgroundCommand;
 using seaside::ColorScheme;
 using seaside::SessionCommands;
 
@@ -120,6 +124,80 @@ TEST_F(SessionCommandsTest, CommandsDoNotInheritSessionDescriptors) {
     ASSERT_EQ(waitpid(*pid, &status, 0), *pid);
     close(leaked);
     EXPECT_TRUE(std::filesystem::exists(marker));
+}
+
+class BackgroundCommandTest : public SessionCommandsTest {
+  protected:
+    using Clock = BackgroundCommand::Clock;
+
+    std::size_t starts() const {
+        std::ifstream input(log);
+        return static_cast<std::size_t>(
+            std::count(std::istreambuf_iterator<char>(input), {}, '\n'));
+    }
+    // Reaps and updates like the session's timer until the condition holds.
+    template <class Condition>
+    bool update_until(BackgroundCommand &command, bool wanted, Clock::time_point now,
+                      Condition condition) {
+        for (const auto end = Clock::now() + 5s; Clock::now() < end;) {
+            command.update(wanted, commands, now);
+            commands.reap();
+            if (condition())
+                return true;
+            std::this_thread::sleep_for(5ms);
+        }
+        return false;
+    }
+
+    const std::string log = (directory.path() / "starts").string();
+    const std::string stopped = (directory.path() / "stopped").string();
+    SessionCommands commands{"wayland-7", "/socket"};
+};
+
+TEST_F(BackgroundCommandTest, RunsOnceWhileWantedAndEndsWithItsChildren) {
+    // The shell waits for its own child, like the clipboard history does.
+    BackgroundCommand command("trap 'echo >> \"" + stopped +
+                              "\"; exit' TERM; sleep 60 & echo $! >> '" + log + "'; wait");
+    const auto now = Clock::now();
+    command.update(false, commands, now);
+    EXPECT_EQ(starts(), 0U);
+    ASSERT_TRUE(update_until(command, true, now, [&] { return starts() == 1; }));
+    for (int i = 0; i < 20; ++i)
+        command.update(true, commands, now + 1h);
+    EXPECT_EQ(starts(), 1U);
+    pid_t grandchild = 0;
+    std::ifstream(log) >> grandchild;
+    ASSERT_GT(grandchild, 0);
+
+    ASSERT_TRUE(
+        update_until(command, false, now, [&] { return std::filesystem::exists(stopped); }));
+    ASSERT_TRUE(update_until(command, false, now, [&] {
+        std::ifstream stat("/proc/" + std::to_string(grandchild) + "/stat");
+        std::string id, name, state;
+        return !(stat >> id >> name >> state) || state == "Z";
+    }));
+    // Turning it off is not a failure, so it can start again at once.
+    EXPECT_TRUE(update_until(command, true, now, [&] { return starts() == 2; }));
+    ASSERT_TRUE(update_until(command, false, now, [&] {
+        std::ifstream input(stopped);
+        return std::count(std::istreambuf_iterator<char>(input), {}, '\n') == 2;
+    }));
+}
+
+TEST_F(BackgroundCommandTest, StartsAgainAfterADelayWhenItEndsByItself) {
+    BackgroundCommand command("echo >> '" + log + "'");
+    const auto now = Clock::now();
+    ASSERT_TRUE(update_until(command, true, now, [&] { return starts() == 1; }));
+    EXPECT_FALSE([&] {
+        for (int i = 0; i < 40; ++i) {
+            commands.reap();
+            command.update(true, commands, now + BackgroundCommand::retry_delay - 1ms);
+            std::this_thread::sleep_for(5ms);
+        }
+        return starts() > 1;
+    }());
+    EXPECT_TRUE(update_until(command, true, now + 2 * BackgroundCommand::retry_delay,
+                             [&] { return starts() == 2; }));
 }
 
 TEST(Autostart, RunsEachCommandOnceAtTheFirstTrigger) {

@@ -14,6 +14,7 @@ enum class Setting {
     power_profile,
     idle_minutes,
     allow_edge_drag,
+    clipboard_history,
     adaptive_sync,
     tearing,
     cursor_theme,
