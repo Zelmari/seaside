@@ -39,6 +39,7 @@ struct part3_output *part3_output_create(struct wl_display *display, struct wlr_
 struct wlr_output *part3_output_handle(struct part3_output *output);
 void part3_output_allow_scanout(struct part3_output *output);
 void part3_output_damage_whole(struct part3_output *output);
+bool part3_output_set_mode(struct part3_output *output, int width, int height);
 bool part3_output_set_scale(struct part3_output *output, float scale);
 bool part3_output_set_transform(struct part3_output *output, int transform);
 bool part3_output_set_enabled(struct part3_output *output, bool enabled);

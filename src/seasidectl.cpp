@@ -27,6 +27,7 @@ using Command = std::pair<std::string_view, IpcJson>;
 constexpr auto connection_timeout = std::chrono::seconds(5);
 constexpr std::string_view usage =
     "Usage: seasidectl status|bindings|outputs|workspaces|windows|exit|events\n"
+    "       seasidectl outputs --focused-connector\n"
     "       seasidectl focus [left|right|up|down]\n"
     "       seasidectl workspace ID\n"
     "       seasidectl launch --workspace ID -- COMMAND [ARG ...]\n"
@@ -188,6 +189,9 @@ std::optional<Command> command(Args args) {
     const std::string_view operation = args[1];
     if (args.size() != 2) {
         return {};
+    }
+    if (group == "outputs" && operation == "--focused-connector") {
+        return Command{"query.outputs", IpcJson::object()};
     }
     if (group == "scratchpad" && operation == "toggle") {
         return Command{"action.scratchpad_toggle", IpcJson::object()};
@@ -423,6 +427,18 @@ int screenshot(Client &client, ipc::ParsedRecord response, const IpcJson &params
     return std::cout ? 0 : error("Could not write screenshot metadata");
 }
 
+// Prints the bare name, so a shell script needs no JSON parser to use it.
+int print_focused_connector(const IpcJson &result) {
+    for (const auto &output : result.at("outputs")) {
+        if (output.at("focused") == true) {
+            std::cout << output.at("connector").get_ref<const std::string &>() << '\n'
+                      << std::flush;
+            return std::cout ? 0 : error("Could not write the response");
+        }
+    }
+    return error("No monitor is focused");
+}
+
 int run(Args args) {
     if (args.size() == 1 && std::string_view(args.front()) == "--help") {
         std::cout << usage;
@@ -488,6 +504,8 @@ int run(Args args) {
     }
     if (method == "query.window_capture")
         return screenshot(client, std::move(response), params, args.back());
+    if (method == "query.outputs" && args.size() == 2)
+        return print_focused_connector(object["result"]);
     std::cout << *wire << '\n' << std::flush;
     if (method != "events.subscribe") {
         return std::cout ? 0 : error("Could not write the response");

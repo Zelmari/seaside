@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <iterator>
 #include <random>
+#include <sstream>
 
 #ifndef SEASIDE_SOURCE_ROOT
 #define SEASIDE_SOURCE_ROOT "."
@@ -65,6 +66,26 @@ TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefa
     auto empty = seaside::parse_config("");
     ASSERT_TRUE(empty);
     EXPECT_EQ(*empty, seaside::default_config());
+}
+
+TEST_F(ConfigTest, EveryCommentedShortcutExampleCanBeUncommented) {
+    std::istringstream lines{std::string(seaside::default_template())};
+    std::string text;
+    std::size_t examples = 0;
+    bool keybinds = false;
+    for (std::string line; std::getline(lines, line);) {
+        keybinds |= line == "[keybinds]";
+        if (keybinds && line.starts_with("# \"")) {
+            line.erase(0, 2);
+            ++examples;
+        }
+        text += line + '\n';
+    }
+    ASSERT_GT(examples, 0U);
+    const auto parsed = seaside::parse_config(text);
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    // An example that reuses a default chord or another example's would not add one.
+    EXPECT_EQ(parsed->keybinds.size(), seaside::default_config().keybinds.size() + examples);
 }
 
 TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {

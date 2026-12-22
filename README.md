@@ -61,7 +61,7 @@ endless row of columns instead of splitting the screen.
 - `seasidectl` for scripting: inspect and move windows and workspaces, list
   outputs, change settings and shortcuts, follow live events, and save window
   screenshots.
-- An application launcher (Wofi) on **Super+Space**, and region or full-screen
+- An application launcher (Wofi) on **Super+Space**, and region or whole-monitor
   screenshots on **Super+S** and **Super+Shift+S**.
 - X11 apps through Xwayland, screen sharing and screenshots through the
   desktop portals, and media keys through PipeWire and MPRIS.
@@ -90,7 +90,7 @@ Windows key.
 | Super+F / Super+Shift+F | Maximize / fullscreen |
 | Super+P | Pin the focused window to every workspace |
 | Super+\` | Show or hide the scratchpad |
-| Super+S / Super+Shift+S | Screenshot a region / the whole desktop |
+| Super+S / Super+Shift+S | Screenshot a region / the active monitor |
 | Alt+Tab | Cycle recently used windows |
 | Super+drag | Move (left button) or resize (right button) |
 | Super+Shift+E | Exit to the console |

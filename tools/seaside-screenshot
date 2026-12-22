@@ -8,10 +8,17 @@ case "${1:-}" in
         set -- -g "$geometry"
         ;;
     screen)
+        connector=$(seasidectl outputs --focused-connector) || {
+            printf '%s: could not find the active monitor\n' "${0##*/}" >&2
+            exit 1
+        }
+        set -- -o "$connector"
+        ;;
+    all)
         set --
         ;;
     *)
-        printf 'Usage: %s region|screen\n' "${0##*/}" >&2
+        printf 'Usage: %s region|screen|all\n' "${0##*/}" >&2
         exit 2
         ;;
 esac
@@ -20,9 +27,15 @@ directory="$HOME/Pictures/Screenshots"
 mkdir -p -- "$directory"
 timestamp=$(date +%Y-%m-%d_%H-%M-%S)
 image=$(mktemp -- "$directory/Screenshot-${timestamp}-XXXXXX.png")
-if ! grim "$@" "$image"; then
+trap 'rm -f -- "$image"; exit 1' HUP INT TERM
+# grim waits without end for a monitor that is asleep. The limit leaves a slow
+# machine enough time to compress a very large picture.
+if ! timeout --foreground 30 grim "$@" "$image"; then
     rm -f -- "$image"
+    printf '%s: no picture taken within 30 seconds; the monitor may be asleep or gone\n' \
+        "${0##*/}" >&2
     exit 1
 fi
+trap - HUP INT TERM
 
 wl-copy --type image/png < "$image"

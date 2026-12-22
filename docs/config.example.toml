@@ -68,7 +68,8 @@ default_input = "auto"
 
 [power]
 # Optional system power profile. Omit to follow the system policy.
-# Run `powerprofilesctl list` to see the available profiles.
+# Run `powerprofilesctl list` to see the available profiles. Switch it at run time with
+# `seasidectl settings set power.profile NAME`; that saves it here ("system" = omit).
 # profile = "balanced"  # "saver", "balanced", or "performance"
 
 [monitors]
@@ -145,6 +146,7 @@ adaptive_sync = "off"
 # mark their content as video or photo. "off" keeps presentation synchronized.
 # Browsers rarely mark fullscreen video and X11 apps cannot, so such video
 # tears under "always": run `seasidectl tearing client` or use adaptive sync.
+# Switch it at run time with `seasidectl tearing off|client|always|toggle`; that saves it here.
 # Replaces allow_tearing: true = "client", false = "off"; tearing wins.
 tearing = "client"
 # "preserve" (default) for aspect ratio / bars, or "stretch" to fill.
@@ -176,7 +178,10 @@ temperature_kelvin = 4500
 # This table is the complete binding map. Delete or comment an entry to disable it.
 # Seaside playback shortcut migration is complete.
 # An empty [keybinds] table disables all bindings; omitting the table uses defaults.
+# Run `seasidectl bindings` to list the shortcuts in use.
 "Super+Space" = "exec wofi --show drun"
+# Screenshots: "region" lets you drag a rectangle, "screen" captures the active
+# monitor, "all" captures every monitor in one picture (optional example below).
 "Super+S" = "exec seaside-screenshot region"
 "Super+Shift+S" = "exec seaside-screenshot screen"
 "Super+Q" = "close_window"
@@ -246,11 +251,18 @@ temperature_kelvin = 4500
 # DISTANCE = optional positive logical pixels, default 32.
 # Optional examples (uncomment ONLY those you want):
 # "Super+B" = "exec firefox"
+# "Super+Ctrl+S" = "exec seaside-screenshot all"
 # "Super+Shift+grave" = "move_to_scratchpad"
+# "Super+A" = "toggle_window_always_on_top"
 # "Super+Alt+Left" = "swap_window left"
 # "Super+Ctrl+Left" = "resize_window left 32"
 # "Super+N" = "night_light toggle"
 # "Super+V" = "adaptive_sync toggle"
+# Any seasidectl command works through exec; `seasidectl --help` lists them, e.g.:
+# "Super+T" = "exec seasidectl tearing toggle"
+# "Super+F9" = "exec seasidectl settings set power.profile performance"
+# "Super+F10" = "exec seasidectl settings set power.profile balanced"
+# "Super+Ctrl+Return" = "exec seasidectl launch --workspace 5 -- foot"  # Opens it on a hidden workspace.
 # System actions are EXTERNAL commands, e.g.:
 # "Super+Shift+R" = "exec systemctl reboot"
 # No dedicated power command, confirmation UI or automatic boot into Seaside.
