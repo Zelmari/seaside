@@ -469,7 +469,7 @@ void pencil(CursorCanvas &c) {
 constexpr std::array shapes{
     CursorShape{"default", arrow, 0, 0,
                 "left_ptr arrow top_left_arrow left_arrow right_ptr size-bdiag"},
-    CursorShape{"context-menu", context_menu, 0, 0, "", "default"},
+    CursorShape{"context-menu", context_menu, 0, 0, "08ffe1e65f80fcfdf9fff11263e74c48", "default"},
     CursorShape{"help", help, 0, 0,
                 "question_arrow whats_this left_ptr_help gumby "
                 "5c6cd98b3f3ebcb1f9c7f1c204630408 d9ce0ab605698f320427677b458ad60b"},
@@ -484,19 +484,20 @@ constexpr std::array shapes{
     CursorShape{"crosshair", crosshair, 12, 12,
                 "cross tcross cross_reverse diamond_cross target color-picker"},
     CursorShape{"text", text, 12, 12, "xterm ibeam"},
-    CursorShape{"vertical-text", vertical_text, 12, 12, "", "text"},
+    CursorShape{"vertical-text", vertical_text, 12, 12, "048008013003cff3c00c801001200000", "text"},
     CursorShape{"alias", alias, 0, 0,
-                "dnd-link link 3085a0e285430894940527032f8b26df "
+                "0876e1c15ff2fc01f906f1c363074c0f dnd-link link 3085a0e285430894940527032f8b26df "
                 "640fb0e74195791501fd1ed57b41487f a2a266d0498c3109214a4fbd64ab0fc8"},
     CursorShape{"copy", copy, 0, 0,
-                "dnd-copy 1081e37283d90000800003c07f3ef6bf "
+                "08ffe1cb5fe6fc01f906f1c063814ccf dnd-copy 1081e37283d90000800003c07f3ef6bf "
                 "6407b0e94181790501fd1e167b474872 b66166c04f8c3109214a4fbd64a50fc8"},
     CursorShape{"move", four_way, 12, 12,
                 "fleur size_all dnd-move 4498f0e0c1937ffe01fd06f973665830 "
                 "9081237383d90e509aa00f00170e968f"},
     CursorShape{"no-drop", no_drop, 0, 0, "dnd-no-drop", "not-allowed"},
     CursorShape{"not-allowed", not_allowed, 12, 12,
-                "forbidden crossed_circle circle 03b6e0fcb3499374a867c041f52298f0"},
+                "03b6e0fcb3499374a867d041f52298f0 forbidden crossed_circle circle "
+                "03b6e0fcb3499374a867c041f52298f0"},
     CursorShape{"grab", grab, 12, 12, "openhand 5aca4d189052212118709018842178c0"},
     CursorShape{"grabbing", grabbing, 12, 12,
                 "closedhand dnd-none 208530c400c041818281048008011002 "
@@ -516,15 +517,17 @@ constexpr std::array shapes{
                 "sb_v_double_arrow v_double_arrow double_arrow size_ver size-ver sb_down_arrow "
                 "00008160000006810000408080010102"},
     CursorShape{"nesw-resize", rising, 12, 12,
-                "fd_double_arrow size_bdiag fcf1c3c7cd4491d801f1e1c78f100000"},
+                "50585d75b494802d0151028115016902 fd_double_arrow size_bdiag "
+                "fcf1c3c7cd4491d801f1e1c78f100000"},
     CursorShape{"nwse-resize", falling, 12, 12,
-                "bd_double_arrow size_fdiag size-fdiag c7088f0f3e6c8088236ef8e1e3e70000"},
+                "38c5dff7c7b8962045400281044508d2 bd_double_arrow size_fdiag size-fdiag "
+                "c7088f0f3e6c8088236ef8e1e3e70000"},
     CursorShape{"col-resize", column, 12, 12, "split_h 14fef782d02440884392942c11205230",
                 "ew-resize"},
     CursorShape{"row-resize", row, 12, 12, "split_v 2870a09082c103050810ffdffffe0204", "ns-resize"},
     CursorShape{"all-scroll", all_scroll, 12, 12, "", "move"},
-    CursorShape{"zoom-in", zoom_in, 10, 10, "zoom_in"},
-    CursorShape{"zoom-out", zoom_out, 10, 10, "zoom_out"},
+    CursorShape{"zoom-in", zoom_in, 10, 10, "f41c0e382c94c0958e07017e42b00462 zoom_in"},
+    CursorShape{"zoom-out", zoom_out, 10, 10, "f41c0e382c97c0938e07017e42800402 zoom_out"},
     CursorShape{"dnd-ask", help, 0, 0, "", "help"},
     CursorShape{"all-resize", four_way, 12, 12, "", "move"},
     // Outside cursor-shape and CSS, but in the X11 cursor font.
