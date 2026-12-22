@@ -576,7 +576,8 @@ For example, send an atomic click using the frame ID returned by your capture.
 
 A game that captures the pointer to turn its camera needs a distance rather than
 a position. Set `relative` to `true` and `x` and `y` are how far to move, in
-logical units and without a limit at the edges of the window.
+logical units and without a limit at the edges of the window. Each may be at most
+100000 in either direction.
 
 ```json
 {"v":1,"id":4,"method":"automation.move","params":{"frame_id":27,"x":120,"y":-15,"relative":true}}

@@ -667,7 +667,13 @@ TEST_F(IpcFixture, AutomationRequestsAreValidatedAndScopedToTheirConnectionLifet
     turn["relative"] = 1;
     send_all(second, request(4, "automation.move", turn));
     EXPECT_EQ(receive(second)["error"]["code"], "invalid_args");
-    ASSERT_EQ(owners.size(), 4U);
+    turn = {{"frame_id", 8}, {"x", 0}, {"y", -100000}, {"relative", true}};
+    send_all(second, request(5, "automation.move", turn));
+    EXPECT_EQ(receive(second)["result"]["params"], turn);
+    turn["y"] = -100000.5;
+    send_all(second, request(6, "automation.move", turn));
+    EXPECT_EQ(receive(second)["error"]["code"], "invalid_args");
+    ASSERT_EQ(owners.size(), 5U);
     EXPECT_EQ(owners[0], owners[1]);
     EXPECT_NE(owners[0], owners[2]);
     close(first);
