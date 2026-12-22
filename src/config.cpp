@@ -730,6 +730,8 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
                 config.applications.default_browser = std::move(*value);
             if (auto *types = v.table(*table, "open_with", "applications.open_with")) {
                 config.applications.open_with.clear();
+                if (types->size() > 256)
+                    v.fail(types, "applications.open_with", "Expected at most 256 file types");
                 for (const auto &[key, node] : *types) {
                     const auto field = "applications.open_with." + std::string(key.str());
                     if (!mime_type(key.str()))

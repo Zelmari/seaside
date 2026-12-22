@@ -290,6 +290,13 @@ TEST_F(ConfigTest, OpenWithRejectsInvalidTypesAndApplications) {
         ASSERT_FALSE(parsed);
         EXPECT_EQ(parsed.error().field, "applications.open_with.application/pdf");
     }
+    std::string many = "[applications.open_with]\n";
+    for (int i = 0; i < 256; ++i)
+        many += "'application/x-" + std::to_string(i) + "'='firefox'\n";
+    EXPECT_TRUE(seaside::parse_config(many));
+    const auto excess = seaside::parse_config(many + "'application/pdf'='firefox'");
+    ASSERT_FALSE(excess);
+    EXPECT_EQ(excess.error().field, "applications.open_with");
     const auto scalar = seaside::parse_config("[applications]\nopen_with='firefox'");
     ASSERT_FALSE(scalar);
     EXPECT_EQ(scalar.error().field, "applications.open_with");
