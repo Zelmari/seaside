@@ -118,6 +118,21 @@ bool upgrade_stock_bindings(std::string_view text, BindingMap &bindings) {
     return migrate_playback;
 }
 
+// Accepts the type and subtype names that RFC 6838 allows.
+bool mime_type(std::string_view text) {
+    constexpr std::string_view first =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const auto name = [&](std::string_view part) {
+        return !part.empty() && part.size() <= 127 && first.contains(part.front()) &&
+               std::ranges::all_of(part, [&](char character) {
+                   return first.contains(character) ||
+                          std::string_view("!#$&-^_.+").contains(character);
+               });
+    };
+    const auto slash = text.find('/');
+    return slash != text.npos && name(text.substr(0, slash)) && name(text.substr(slash + 1));
+}
+
 // toml++ bounds nested values, but not arbitrarily long dotted table paths.
 // This lexical guard limits such paths before constructing a recursive DOM.
 // Strings/comments are skipped; the actual TOML parser remains the authority.
@@ -281,6 +296,21 @@ class Validator {
             return {};
         }
         return value;
+    }
+
+    std::optional<std::string> application(const toml::node *node, std::string_view field) {
+        auto value = string(node, field);
+        if (!value)
+            return {};
+        const bool desktop_id =
+            value->size() > sizeof(".desktop") - 1 && value->size() <= 255 &&
+            value->front() != '.' && value->ends_with(".desktop") &&
+            value->find_first_not_of(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == value->npos;
+        if (*value == "firefox" || desktop_id)
+            return value;
+        fail(node, field, "Expected 'firefox' or a desktop entry ID ending in .desktop");
+        return {};
     }
 
     void boolean(const toml::table &table, std::string_view key, std::string_view field,
@@ -599,6 +629,11 @@ bool config_needs_output_apply(const Config &active, const Config &candidate) no
 Config default_config() {
     Config config;
     config.keybinds = default_bindings();
+    // Documents a browser displays itself. Images, audio, video and plain text
+    // stay with the viewers and editors people install for them.
+    for (const auto *type :
+         {"application/json", "application/pdf", "application/xml", "image/svg+xml", "text/xml"})
+        config.applications.open_with.emplace(type, "firefox");
     return config;
 }
 
@@ -689,20 +724,22 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
                           {{"dark", ColorScheme::dark}, {"light", ColorScheme::light}});
         }
         if (auto *table = v.table(parsed, "applications", "applications")) {
-            v.keys(*table, {"default_browser"}, "applications");
-            auto *node = table->get("default_browser");
-            if (auto value = v.string(node, "applications.default_browser")) {
-                const bool desktop_id =
-                    value->size() > sizeof(".desktop") - 1 && value->size() <= 255 &&
-                    value->front() != '.' && value->ends_with(".desktop") &&
-                    value->find_first_not_of(
-                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") ==
-                        value->npos;
-                if (*value == "firefox" || desktop_id)
-                    config.applications.default_browser = std::move(*value);
-                else
-                    v.fail(node, "applications.default_browser",
-                           "Expected 'firefox' or a desktop entry ID ending in .desktop");
+            v.keys(*table, {"default_browser", "open_with"}, "applications");
+            if (auto value =
+                    v.application(table->get("default_browser"), "applications.default_browser"))
+                config.applications.default_browser = std::move(*value);
+            if (auto *types = v.table(*table, "open_with", "applications.open_with")) {
+                config.applications.open_with.clear();
+                for (const auto &[key, node] : *types) {
+                    const auto field = "applications.open_with." + std::string(key.str());
+                    if (!mime_type(key.str()))
+                        v.fail(&node, field, "Expected a MIME type such as application/pdf");
+                    else if (key.str() == "x-scheme-handler/http" ||
+                             key.str() == "x-scheme-handler/https")
+                        v.fail(&node, field, "Use applications.default_browser for web links");
+                    if (auto value = v.application(&node, field))
+                        config.applications.open_with.emplace(key.str(), std::move(*value));
+                }
             }
         }
         if (auto *table = v.table(parsed, "audio", "audio")) {

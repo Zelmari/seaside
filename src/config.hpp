@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -89,6 +90,9 @@ struct Config {
     } appearance;
     struct Applications {
         std::string default_browser = "firefox";
+        // Applications by the MIME type they open. Unlike an absent table, an
+        // empty one manages no file types.
+        std::map<std::string, std::string, std::less<>> open_with;
         bool operator==(const Applications &) const = default;
     } applications;
     struct Audio {

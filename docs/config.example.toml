@@ -40,6 +40,25 @@ color_scheme = "dark"
 # the installed desktop entry ID of another browser, such as "chromium.desktop".
 default_browser = "firefox"
 
+[applications.open_with]
+# Application for local files, as "MIME type" = "application". Use "firefox" or
+# an installed desktop entry ID that lists the type, such as "org.gnome.Evince.desktop".
+# This table is the complete list. Delete or comment an entry to stop managing that
+# type; omitting the whole table uses these defaults.
+# Run `gio info -a standard::content-type FILE` to see the type of a file.
+"application/pdf" = "firefox"
+"application/json" = "firefox"
+"application/xml" = "firefox"
+"text/xml" = "firefox"  # Some programs report this name for XML files.
+"image/svg+xml" = "firefox"
+# HTML files use default_browser unless you set them here:
+# "text/html" = "firefox"
+# "application/xhtml+xml" = "firefox"
+# Optional examples. Your image viewer and media player keep these by default:
+# "image/png" = "firefox"
+# "image/jpeg" = "firefox"
+# "video/webm" = "firefox"
+
 [audio]
 # Run `wpctl get-volume @DEFAULT_AUDIO_SINK@` to see the current playback volume.
 # Run `wpctl status --name` and copy the name from the Sinks or Sources list.
