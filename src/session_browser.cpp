@@ -15,6 +15,12 @@ constexpr char defaults[] = "Default Applications";
 // value it replaced. The group is named after the first setting that used it.
 constexpr char ownership[] = "X-Seaside Browser";
 constexpr std::string_view previous_suffix = "-previous";
+// Types Firefox displays although some packages, such as Fedora's, leave them out
+// of its desktop entry. These are the types the default config offers for it.
+constexpr std::array firefox_mime_types{
+    "application/json", "application/pdf", "application/xhtml+xml", "application/xml",
+    "image/jpeg",       "image/png",       "image/svg+xml",         "text/html",
+    "text/xml",         "video/webm"};
 
 template <class T> using AppInfo = std::unique_ptr<T, decltype(&g_object_unref)>;
 using Text = std::unique_ptr<char, decltype(&g_free)>;
@@ -226,15 +232,16 @@ DesktopEntry inspect_requested(std::string_view requested) {
     if (requested != "firefox")
         return inspect_entry(std::string(requested).c_str());
 
-    auto firefox = inspect_entry("firefox.desktop");
-    if (firefox.browser)
-        return firefox;
-    for (const auto *id : {"org.mozilla.firefox.desktop", "firefox_firefox.desktop"}) {
-        auto packaged = inspect_entry(id);
-        if (packaged.browser)
-            return packaged;
+    for (const auto *id :
+         {"firefox.desktop", "org.mozilla.firefox.desktop", "firefox_firefox.desktop"}) {
+        auto firefox = inspect_entry(id);
+        if (firefox.browser) {
+            firefox.types.insert(firefox.types.end(), firefox_mime_types.begin(),
+                                 firefox_mime_types.end());
+            return firefox;
+        }
     }
-    return firefox;
+    return inspect_entry("firefox.desktop");
 }
 
 std::string resolve_default(const char *type) {

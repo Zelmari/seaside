@@ -218,7 +218,10 @@ types. To open PDFs in Zathura and SVG images in Firefox, for example:
 
 Use `"firefox"` or an installed desktop entry ID. The entry must list the type
 under `MimeType`; run `gio mime application/pdf` to see the installed choices,
-and `gio info -a standard::content-type FILE` for the type of a file. Images,
+and `gio info -a standard::content-type FILE` for the type of a file. Some
+packages, such as Fedora's, leave types that Firefox displays out of its entry.
+`"firefox"` still accepts the types in the default table, HTML, PNG, JPEG and
+WebM, but its desktop entry ID accepts only the listed ones. Images,
 audio, video and plain text keep their usual applications unless you add them.
 A `"text/html"` or `"application/xhtml+xml"` entry takes precedence over
 `default_browser` for local files. Web links always use `default_browser`.

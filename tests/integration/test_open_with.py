@@ -23,6 +23,10 @@ DOCUMENTS = (JSON, PDF, XML, SVG, XML_ALIAS)
 FIREFOX = "firefox.desktop"
 READER = "org.example.Reader.desktop"
 EDITOR = "editor.desktop"
+FEDORA_FIREFOX = "org.mozilla.firefox.desktop"
+# The MimeType line of Fedora 45's Firefox package.
+FEDORA_TYPES = ("text/html;text/xml;application/xhtml+xml;application/vnd.mozilla.xul+xml;text/mml;"
+                "x-scheme-handler/http;x-scheme-handler/https;")
 APPS = {
     FIREFOX: (HTTP, HTTPS, HTML, XHTML, *DOCUMENTS, "image/png"),
     READER: (PDF,),
@@ -193,6 +197,36 @@ def check_external_changes(desktop):
     desktop.mime.write_text(INITIAL)
 
 
+def check_partial_firefox_entry(desktop):
+    """Some packages list only part of what Firefox displays."""
+    original = desktop.entries / FIREFOX
+    packaged = desktop.entries / FEDORA_FIREFOX
+    text = original.read_text()
+    original.unlink()
+    packaged.write_text("".join(f"MimeType={FEDORA_TYPES}\n" if line.startswith("MimeType=") else line
+                                for line in text.splitlines(keepends=True)))
+    desktop.index()
+    status = desktop.apply()
+    assert status["state"] == "applied", status
+    for mime in DOCUMENTS:
+        expect(status, mime, "applied", FEDORA_FIREFOX)
+    # Another installed application lists PDF, but the configured application still wins.
+    desktop.opens("a file.pdf", "%PDF-1.4\n", FIREFOX)
+    desktop.opens("data.json", "{}\n", FIREFOX)
+    images = {mime: "firefox" for mime in ("image/png", "image/jpeg", "video/webm")}
+    status = desktop.apply(images)
+    for mime in images:
+        expect(status, mime, "applied", FEDORA_FIREFOX)
+    # Other types and explicit desktop entry IDs still depend on the entry.
+    expect(desktop.apply({"audio/flac": "firefox"}), "audio/flac", "unavailable", None)
+    expect(desktop.apply({PDF: FEDORA_FIREFOX}), PDF, "unavailable", READER)
+    expect(desktop.apply({XML_ALIAS: FEDORA_FIREFOX}), XML_ALIAS, "applied", FEDORA_FIREFOX)
+    desktop.apply({}, browser="missing.desktop")
+    packaged.unlink()
+    original.write_text(text)
+    desktop.index()
+
+
 def check_upgrade(desktop):
     """Ownership data from versions that only managed the browser."""
     old = (f"[Default Applications]\ntext/plain={EDITOR};\n{HTTP}={FIREFOX};\n"
@@ -221,6 +255,7 @@ if __name__ == "__main__":
         with desktop.session:
             check_file_types(desktop)
             check_external_changes(desktop)
+            check_partial_firefox_entry(desktop)
             check_upgrade(desktop)
             desktop.session.stdin.close()
             assert desktop.session.wait(timeout=5) == 0

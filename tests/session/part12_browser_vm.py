@@ -62,12 +62,14 @@ os.close(fd)
     set_config(root, "firefox")
 
 
-def set_config(root, browser):
+def set_config(root, browser, open_with={}):
     file = root / "config/seaside/config.toml"
     temporary = file.with_suffix(".new")
     autostart = json.dumps(f"xdg-open {shlex.quote(AUTOSTART_URL)}")
     temporary.write_text(
         f"[autostart]\ncommands = [{autostart}]\n[applications]\ndefault_browser = {json.dumps(browser)}\n"
+        "[applications.open_with]\n"
+        + "".join(f"{json.dumps(mime)} = {json.dumps(app)}\n" for mime, app in open_with.items())
     )
     temporary.replace(file)
 
