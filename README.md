@@ -20,11 +20,16 @@ open. [Verification and support status](Specification/PUBLIC_DOCUMENTATION.md)
 
 ## Install or upgrade on Arch
 
-On x86-64 Arch Linux or CachyOS, run:
+On x86-64 Arch Linux or CachyOS, log in on a text console (TTY) as your
+normal user and type:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Zelmari/seaside/main/install.sh | bash
+curl -L zelmari.github.io/seaside/i | bash
 ```
+
+Press Enter at each question to accept the default, then type `seaside` to
+start it. The same installer is also at
+`https://raw.githubusercontent.com/Zelmari/seaside/main/install.sh`.
 
 The installer trusts the Seaside signing key (`B90D 4100 5E21 3581 8C77  D98A E587 B092 6ADC 2DA8`), adds the signed `[seaside]` repository to `/etc/pacman.conf`, and installs Seaside with a system upgrade. After that, Seaside updates with the rest of the system through `sudo pacman -Syu`. To remove it, run `sudo pacman -R seaside` and delete the `[seaside]` block from `/etc/pacman.conf`. [Installer source](install.sh)
 

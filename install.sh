@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install Seaside on Arch Linux or CachyOS from the signed [seaside] pacman repository:
-#   curl -fsSL https://raw.githubusercontent.com/Zelmari/seaside/main/install.sh | bash
+#   curl -L zelmari.github.io/seaside/i | bash
+# (the same file as https://raw.githubusercontent.com/Zelmari/seaside/main/install.sh)
 # It trusts the Seaside signing key, adds the [seaside] repository to pacman, then
 # installs Seaside with a full system upgrade. Later updates arrive with `pacman -Syu`.
 # Running it again is safe.
