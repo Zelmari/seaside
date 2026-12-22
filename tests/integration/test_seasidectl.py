@@ -90,6 +90,27 @@ def screenshot_exchange(binary, listener, env, success, runtime):
         assert not list(Path(runtime).glob(".seaside-screenshot.*"))
 
 
+def focused_connector(binary, listener, env, success):
+    # An identity is free text from the monitor and may imitate the JSON around it.
+    idle = {"connector": "eDP-1", "focused": False,
+            "identity_selector": 'identity:","connector":"WRONG","focused":true'}
+    active = {"connector": "HDMI-A-1", "focused": True, "identity_selector": None}
+    for rows, expected in (([idle, active], b"HDMI-A-1\n"), ([active, idle], b"HDMI-A-1\n"),
+                           ([idle], b""), ([], b"")):
+        with subprocess.Popen([binary, "outputs", "--focused-connector"], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as cli:
+            with listener.accept()[0] as peer, peer.makefile("rb") as requests:
+                peer.settimeout(2)
+                assert json.loads(requests.readline(65536))["method"] == "query.outputs"
+                peer.sendall(json.dumps(dict(success, result={"outputs": rows})).encode() + b"\n")
+            stdout, stderr = cli.communicate(timeout=5)
+        assert stdout == expected, (rows, stdout)
+        if expected:
+            assert cli.returncode == 0 and not stderr, stderr
+        else:
+            assert cli.returncode != 0 and b"No monitor is focused" in stderr, stderr
+
+
 def main():
     binary = sys.argv[1]
     commands = [
@@ -183,6 +204,7 @@ def main():
                 assert status == 0 and not stderr, (args, status, stderr)
 
             screenshot_exchange(binary, listener, env, success, runtime)
+            focused_connector(binary, listener, env, success)
 
             del env["SEASIDE_SOCKET"]
             env["WAYLAND_DISPLAY"] = "wayland-cli"
