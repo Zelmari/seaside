@@ -3,7 +3,8 @@
 # tagged "repo". The repository holds only the newest package; pacman upgrades to it.
 # Usage: packaging/repo/publish PACKAGE.pkg.tar.zst
 # Needs: gh (logged in), repo-add, and the signing key in $SEASIDE_REPO_GNUPGHOME
-# (default ~/.local/share/seaside-repo/gnupg).
+# (default ~/.local/share/seaside-repo/gnupg). SEASIDE_REPO_RELEASE picks another release
+# for the repository (default "repo"), for example to test the release workflow.
 set -euo pipefail
 
 if [[ $# != 1 || ! -f $1 ]]; then
@@ -29,15 +30,16 @@ for name in db files; do
     cp "seaside.$name.tar.gz.sig" "seaside.$name.sig"
 done
 
-repo=Zelmari/seaside
-if ! gh release view repo --repo "$repo" >/dev/null 2>&1; then
-    gh release create repo --repo "$repo" --title 'Arch package repository' --latest=false \
+repo=${GITHUB_REPOSITORY:-Zelmari/seaside}
+release=${SEASIDE_REPO_RELEASE:-repo}
+if ! gh release view "$release" --repo "$repo" >/dev/null 2>&1; then
+    gh release create "$release" --repo "$repo" --title 'Arch package repository' --latest=false \
         --notes 'Pacman repository for Seaside on Arch Linux and CachyOS. Install with the one-line command in the README; updates then arrive with `pacman -Syu`.'
 fi
 # Remove packages from earlier releases so the repository holds only this one.
-gh release view repo --repo "$repo" --json assets --jq '.assets[].name' |
+gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name' |
     grep -E '^seaside-.*\.pkg\.tar\.zst(\.sig)?$' | grep -vxF -e "$package" -e "$package.sig" |
-    while read -r old; do gh release delete-asset repo "$old" --repo "$repo" --yes; done || true
-gh release upload repo --repo "$repo" --clobber \
+    while read -r old; do gh release delete-asset "$release" "$old" --repo "$repo" --yes; done || true
+gh release upload "$release" --repo "$repo" --clobber \
     "$package" "$package.sig" seaside.db seaside.db.sig seaside.files seaside.files.sig
-printf 'Published %s to the [seaside] repository.\n' "$package"
+printf 'Published %s to the [seaside] repository (release %s).\n' "$package" "$release"

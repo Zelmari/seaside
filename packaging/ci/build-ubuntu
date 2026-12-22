@@ -1,0 +1,30 @@
+#!/bin/bash
+# Build the Seaside DEB and its runtime backports (grim, xdg-desktop-portal-wlr)
+# inside an ubuntu:26.04 container.
+# Usage: packaging/ci/build-ubuntu SOURCE_ARCHIVE OUTPUT_DIRECTORY
+set -euxo pipefail
+archive=$(realpath -- "$1"); out=$(realpath -m -- "$2")
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends ca-certificates \
+  git build-essential meson ninja-build pkg-config rustc cargo clang clang-format clang-tidy gdb \
+  wayland-protocols libwayland-dev libdrm-dev libpixman-1-dev libxkbcommon-dev \
+  libdisplay-info-dev libliftoff-dev libseat-dev libudev-dev libevdev-dev libinput-dev \
+  libsystemd-dev hwdata libegl-dev libgles-dev libgbm-dev libvulkan-dev glslang-tools liblcms2-dev \
+  libxcb1-dev libxcb-composite0-dev libxcb-ewmh-dev libxcb-icccm4-dev libxcb-render0-dev \
+  libxcb-res0-dev libxcb-xfixes0-dev libxcb-errors-dev libxcb-dri3-dev libxcb-present-dev \
+  libxcb-render-util0-dev libxcb-shm0-dev libxcb-xinput-dev libxcb-cursor-dev libxau-dev \
+  libgtest-dev libtomlplusplus-dev nlohmann-json3-dev libpipewire-0.3-dev libpng-dev \
+  libturbojpeg0-dev libwebp-dev libpango1.0-dev libglib2.0-dev desktop-file-utils \
+  xwayland foot wofi grim slurp wl-clipboard xdg-utils dbus-user-session pipewire wireplumber \
+  xdg-desktop-portal-wlr xdg-desktop-portal-gtk libinih-dev libjpeg-turbo8-dev scdoc systemd-dev dpkg-dev python3
+build=$(mktemp -d); tar -C "$build" -xzf "$archive"; cd "$build"/seaside-*/
+mkdir -p "$out"
+packaging/ubuntu/prepare-runtime "$out"
+tools/prepare-xwayland-bridge
+meson setup build --prefix=/usr --sysconfdir=/etc --libdir="lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)" --libexecdir=libexec --buildtype=release
+ninja -C build -j"$(nproc)"
+packaging/ubuntu/build-package build "$out"
+# GitHub turns "~" in asset names into ".", which would break SHA256SUMS. Rename first.
+for f in "$out"/*~*; do [[ -e $f ]] && mv -- "$f" "${f//\~/.}"; done
+ls -l "$out"

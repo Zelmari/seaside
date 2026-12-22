@@ -1,0 +1,22 @@
+#!/bin/bash
+# Build the Seaside RPM inside a fedora:45 container.
+# Usage: packaging/ci/build-fedora SOURCE_ARCHIVE OUTPUT_DIRECTORY
+#   SOURCE_ARCHIVE is the seaside-VERSION.tar.gz from packaging/prepare-source.
+set -euxo pipefail
+archive=$(realpath -- "$1"); out=$(realpath -m -- "$2")
+dnf -y -q install gcc gcc-c++ git meson ninja-build pkgconf-pkg-config python3 rust cargo clang \
+  clang-tools-extra gdb patch glslang vulkan-headers hwdata-devel libevdev-devel \
+  wayland-devel wayland-protocols-devel wlr-protocols-devel pixman-devel libdrm-devel \
+  libinput-devel gtest-devel tomlplusplus-devel json-devel libxkbcommon-devel libXau-devel \
+  systemd-devel pipewire-devel libpng-devel turbojpeg-devel libwebp-devel pango-devel \
+  glib2-devel libdisplay-info-devel libliftoff-devel libseat-devel libglvnd-devel \
+  mesa-libgbm-devel vulkan-loader-devel lcms2-devel libxcb-devel xcb-util-wm-devel \
+  xcb-util-errors-devel xcb-util-renderutil-devel xcb-util-cursor-devel \
+  xorg-x11-server-Xwayland-devel foot wofi grim slurp wl-clipboard xdg-utils \
+  desktop-file-utils dbus-daemon pipewire wireplumber xdg-desktop-portal-wlr xdg-desktop-portal-gtk rpm-build
+build=$(mktemp -d); tar -C "$build" -xzf "$archive"; cd "$build"/seaside-*/
+tools/prepare-xwayland-bridge
+meson setup build --prefix=/usr --sysconfdir=/etc --libdir=lib64 --libexecdir=libexec --buildtype=release
+ninja -C build -j"$(nproc)"
+mkdir -p "$out"; packaging/fedora/build-package build "$out"
+ls -l "$out"

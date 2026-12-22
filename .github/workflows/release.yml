@@ -1,0 +1,180 @@
+# Build every release package and publish it.
+#
+# Pushing a tag such as v2.2.0 builds the Arch, Fedora and Ubuntu packages from
+# that tag in clean containers. It then creates the GitHub release (or adds the
+# packages to one you drafted for the tag), and signs the Arch package into the
+# [seaside] pacman repository, so `pacman -Syu` picks it up.
+#
+# Running the workflow by hand ("Run workflow" on the Actions tab) does the same
+# for any commit, into releases you name. Use it to test the workflow without
+# touching the real release or repository, for example:
+#   release_tag: ci-test   repo_release: repo-ci-test
+#
+# Needs the repository secret SEASIDE_REPO_SIGNING_KEY: the armored secret key
+# whose fingerprint install.sh pins.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, branch or tag to build
+        required: true
+        default: main
+      release_tag:
+        description: GitHub release to create or add the packages to (a test name, unless you mean it)
+        required: true
+        default: ci-test
+      repo_release:
+        description: GitHub release that holds the pacman repository ("repo" is the one users install from)
+        required: true
+        default: repo-ci-test
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  REF: ${{ github.event_name == 'push' && github.ref_name || inputs.ref }}
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+  REPO_RELEASE: ${{ github.event_name == 'push' && 'repo' || inputs.repo_release }}
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.stage.outputs.version }}
+      commit: ${{ steps.stage.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          fetch-depth: 0
+      - name: Stage the source archive and PKGBUILD
+        id: stage
+        run: |
+          packaging/prepare-source "$RUNNER_TEMP/stage"
+          version=$(sed -n 's/^pkgver=//p' "$RUNNER_TEMP/stage/PKGBUILD")
+          if [[ $GITHUB_EVENT_NAME == push && $RELEASE_TAG != "v$version" ]]; then
+            echo "::error::Tag $RELEASE_TAG does not match the version in meson.build ($version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: ${{ runner.temp }}/stage/
+
+  arch:
+    needs: source
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: stage
+      - name: Build the Arch package against current Arch libraries
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git
+          cd stage && source PKGBUILD
+          pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}"
+          useradd -m builder && chown -R builder .
+          su builder -c "MAKEFLAGS=-j$(nproc) makepkg --noconfirm"
+          mkdir ../out && cp seaside-[0-9]*.pkg.tar.zst ../out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: out/
+
+  fedora:
+    needs: source
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: stage
+      - run: bash packaging/ci/build-fedora stage/seaside-*.tar.gz out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora
+          path: out/
+
+  ubuntu:
+    needs: source
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: stage
+      - run: bash packaging/ci/build-ubuntu stage/seaside-*.tar.gz out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu
+          path: out/
+
+  publish:
+    needs: [source, arch, fedora, ubuntu]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.source.outputs.version }}
+      COMMIT: ${{ needs.source.outputs.commit }}
+    steps:
+      - name: Install publishing tools
+        run: pacman -Syu --noconfirm --needed git github-cli gnupg
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect the release files
+        run: |
+          mkdir dist
+          cp artifacts/source/seaside-*.tar.gz artifacts/arch/* artifacts/fedora/* artifacts/ubuntu/* dist/
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Create or update the GitHub release
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --clobber dist/*
+          elif [[ $GITHUB_EVENT_NAME == push ]]; then
+            gh release create "$RELEASE_TAG" --verify-tag --title "Seaside $RELEASE_TAG" \
+              --generate-notes --latest dist/*
+          else
+            gh release create "$RELEASE_TAG" --target "$COMMIT" --title "Seaside $VERSION (workflow test)" \
+              --notes "Built by the release workflow from $COMMIT. Not a real release." \
+              --prerelease --latest=false dist/*
+          fi
+      - name: Sign and publish the Arch package to the pacman repository
+        env:
+          SEASIDE_REPO_SIGNING_KEY: ${{ secrets.SEASIDE_REPO_SIGNING_KEY }}
+          SEASIDE_REPO_RELEASE: ${{ env.REPO_RELEASE }}
+        run: |
+          export SEASIDE_REPO_GNUPGHOME=$(mktemp -d)
+          chmod 700 "$SEASIDE_REPO_GNUPGHOME"
+          printf '%s\n' "$SEASIDE_REPO_SIGNING_KEY" | GNUPGHOME=$SEASIDE_REPO_GNUPGHOME gpg --batch --import
+          bash packaging/repo/publish dist/seaside-"$VERSION"-*-x86_64.pkg.tar.zst
+          rm -rf -- "$SEASIDE_REPO_GNUPGHOME"
