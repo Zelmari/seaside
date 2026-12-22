@@ -1,16 +1,158 @@
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -21,6 +21,10 @@ pub trait XConnection: Sized + 'static {
+@@ -21,6 +21,11 @@ pub trait XConnection: Sized + 'static {
      fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool);
      fn focus_window(&mut self, window: x::Window, output_name: Option<String>);
      fn send_take_focus(&mut self, window: x::Window);
-+    /// Announce that no window is active, in a way that Wine does not ignore.
-+    fn set_no_active_window(&mut self);
++    /// Announce the active window without moving the focus, or that there is none in a way that
++    /// Wine does not ignore.
++    fn set_active_window(&mut self, window: Option<x::Window>);
 +    /// Announce that the window is not minimized, also if that did not change.
 +    fn set_normal_state(&mut self, window: x::Window);
      fn close_window(&mut self, window: x::Window);
      fn unmap_window(&mut self, window: x::Window);
      fn raise_to_top(&mut self, window: x::Window);
+--- a/src/server/automation.rs
++++ b/src/server/automation.rs
+@@ -28,6 +28,10 @@ const SEAT_PREFIX: &str = "seaside-automation-";
+ /// Clients in hidden windows can take about a second to get there.
+ const LINGER: Duration = Duration::from_secs(3);
+ 
++/// How long a hidden window gets to notice that it is active before input may arrive. Wine drops
++/// keys until its message loop has come around, and hidden games can run at a few frames a second.
++const ACTIVATION: Duration = Duration::from_millis(250);
++
+ /// How many closed seats may keep their devices. Each has eight, and X11 only has 256.
+ const MAX_LINGERING: usize = 4;
+ 
+@@ -46,6 +50,8 @@ struct Seat {
+     keyboard_wanted: bool,
+     /// Whether Xwayland knows what the seat can do. It asks for all devices once it does.
+     announced: bool,
++    /// The toplevel that this seat is for, or was last in.
++    target: Option<x::Window>,
+     /// Any window of the client that this seat was last in. It may be gone by now.
+     client: Option<x::Window>,
+     /// The mapped windows that this seat was in, the most recent one last.
+@@ -67,6 +73,8 @@ struct Seat {
+     keys: Vec<u32>,
+     buttons: Vec<u32>,
+     blocked: bool,
++    /// When to bind the keyboard, which makes the seat ready.
++    bind_at: Option<Instant>,
+     removed: Option<(Instant, GlobalId)>,
+ }
+ 
+@@ -235,6 +243,7 @@ impl Automation {
+             Duration::ZERO
+         };
+         seat.removed = Some((now + linger, global));
++        seat.bind_at = None;
+ 
+         let mut lingering: Vec<_> = self
+             .seats
+@@ -262,8 +271,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             .automation
+             .seats
+             .values()
+-            .filter_map(|s| s.removed.as_ref())
+-            .map(|(deadline, _)| *deadline)
++            .filter_map(|s| s.removed.as_ref().map(|(at, _)| *at).or(s.bind_at))
+             .min()?;
+         let left = deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1);
+         Some(timespec_from_millis(left.as_millis() as u64))
+@@ -278,11 +286,22 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+                 self.drop_seat(seat);
+                 return;
+             }
+-            debug!("{name} is private");
++            // The name ends in the ID of the window's surface. Wine takes a while to make a window
++            // active, so do that before the first input.
++            let target = name.rsplit('-').next().and_then(|id| {
++                let id = id.parse::<u32>().ok()?;
++                self.world
++                    .query::<(&x::Window, &client::wl_surface::WlSurface)>()
++                    .iter()
++                    .find(|(_, (_, surface))| surface.id().protocol_id() == id)
++                    .map(|(_, (window, _))| *window)
++            });
++            debug!("{name} is private, for {target:?}");
+             self.automation.seats.insert(
+                 seat,
+                 Seat {
+                     name: name.to_string(),
++                    target,
+                     ..Default::default()
+                 },
+             );
+@@ -434,17 +453,28 @@ impl<C: XConnection> ServerState<C> {
+                     self.connection
+                         .focus_device(devices.keyboard, x::WINDOW_NONE);
+                     self.automation.seats.get_mut(&entity).unwrap().devices = Some(devices);
+-                    self.bind_keyboard(entity);
++                    self.bind_keyboard_soon(entity);
+                 }
+             } else if seat.blocked && !seat.client.is_some_and(|c| self.automation.user_uses(c)) {
+                 debug!("{} can continue", seat.name);
+                 let seat = self.automation.seats.get_mut(&entity).unwrap();
+                 seat.blocked = false;
++                self.bind_keyboard_soon(entity);
++            }
++            let seat = self.automation.seats.get_mut(&entity).unwrap();
++            if seat.bind_at.take_if(|at| *at <= Instant::now()).is_some() {
+                 self.bind_keyboard(entity);
+             }
+         }
+     }
+ 
++    fn bind_keyboard_soon(&mut self, entity: Entity) {
++        let target = self.automation.seats[&entity].target;
++        let hidden = target.is_some_and(|w| self.is_suspended(w));
++        let delay = if hidden { ACTIVATION } else { Duration::ZERO };
++        self.automation.seats.get_mut(&entity).unwrap().bind_at = Some(Instant::now() + delay);
++    }
++
+     /// The compositor waits for this before it reports the seat as ready.
+     fn bind_keyboard(&mut self, entity: Entity) {
+         let keyboard = self
+@@ -494,6 +524,7 @@ impl<C: XConnection> ServerState<C> {
+         let seat = self.automation.seats.get_mut(&entity).unwrap();
+         debug!("{} is blocked by the user", seat.name);
+         seat.blocked = true;
++        seat.bind_at = None;
+         self.leave_all(entity);
+         // The compositor reports a seat without a keyboard as paused.
+         if let Ok(keyboard) = self
+@@ -521,8 +552,12 @@ impl<C: XConnection> ServerState<C> {
+         for other in closed {
+             self.automation.seats.get_mut(&other).unwrap().assigned = false;
+         }
++        let hidden_toplevel = self.is_suspended(window);
+         let seat = self.automation.seats.get_mut(&entity).unwrap();
+         let assigned = assigned && seat.assigned;
++        if hidden_toplevel {
++            seat.target = Some(window);
++        }
+         if !same_client {
+             seat.windows.clear();
+         }
+@@ -719,6 +754,16 @@ impl<C: XConnection> ServerState<C> {
+         self.disengage();
+     }
+ 
++    /// The hidden toplevel that needs to be active for the input of a private seat.
++    pub(super) fn automation_target(&self) -> Option<x::Window> {
++        self.automation
++            .seats
++            .values()
++            .filter(|s| s.removed.is_none() && !s.blocked)
++            .filter_map(|s| s.target)
++            .find(|w| self.is_suspended(*w))
++    }
++
+     /// Gives the windows their own input shape back once no seat is in any.
+     fn disengage(&mut self) {
+         // A closed seat stays for a while and must not undo this for the next one.
 --- a/src/server/event.rs
 +++ b/src/server/event.rs
 @@ -390,6 +390,8 @@ impl SurfaceEvents {
@@ -37,8 +179,8 @@
      fn send_take_focus(&mut self, _: x::Window) {
          debug!("could not send take focus without XWayland initialized");
      }
-+    fn set_no_active_window(&mut self) {
-+        debug!("could not reset the active window without XWayland initialized");
++    fn set_active_window(&mut self, _: Option<x::Window>) {
++        debug!("could not set the active window without XWayland initialized");
 +    }
 +    fn set_normal_state(&mut self, _: x::Window) {
 +        debug!("could not set window state without XWayland initialized");
@@ -46,7 +188,7 @@
      fn close_window(&mut self, _: x::Window) {
          debug!("could not close window without XWayland initialized");
      }
-@@ -479,6 +487,10 @@ pub struct InnerServerState<S: X11Selection> {
+@@ -479,6 +487,12 @@ pub struct InnerServerState<S: X11Selection> {
      to_focus: Option<FocusData>,
      unfocus: bool,
      last_focused_toplevel: Option<x::Window>,
@@ -54,19 +196,22 @@
 +    focused_toplevel: Option<x::Window>,
 +    /// The toplevel that lost the focus to something outside X11 and has not been hidden since.
 +    unfocused_toplevel: Option<x::Window>,
++    /// The hidden toplevel that is active because a private seat sends input to it.
++    driven_toplevel: Option<x::Window>,
      last_hovered: Option<x::Window>,
  
      xdg_wm_base: XdgWmBase,
-@@ -582,6 +594,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -582,6 +596,9 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
              to_focus: None,
              unfocus: false,
              last_focused_toplevel: None,
 +            focused_toplevel: None,
 +            unfocused_toplevel: None,
++            driven_toplevel: None,
              last_hovered: None,
              xdg_wm_base,
              compositor,
-@@ -768,6 +782,10 @@ impl<C: XConnection> ServerState<C> {
+@@ -768,6 +785,10 @@ impl<C: XConnection> ServerState<C> {
                      "focusing (take_focus={has_take_focus:?}) {} {window:?}",
                      if is_popup { "popup" } else { "window" }
                  );
@@ -77,7 +222,7 @@
                  if has_take_focus {
                      self.connection.send_take_focus(window);
                  } else {
-@@ -778,8 +796,18 @@ impl<C: XConnection> ServerState<C> {
+@@ -778,8 +799,11 @@ impl<C: XConnection> ServerState<C> {
                  }
              } else if self.unfocus {
                  self.connection.focus_window(x::WINDOW_NONE, None);
@@ -85,25 +230,45 @@
              }
              self.unfocus = false;
 +
-+            // A visible window may go on as if it were active, but a hidden one must not.
-+            if self
-+                .unfocused_toplevel
-+                .is_some_and(|w| self.is_suspended(w))
-+            {
-+                self.connection.set_no_active_window();
-+                self.unfocused_toplevel = None;
-+            }
++            self.update_active_window();
          }
  
          self.update_automation();
-@@ -820,6 +848,14 @@ impl<C: XConnection> ServerState<C> {
+@@ -820,6 +844,41 @@ impl<C: XConnection> ServerState<C> {
          }
      }
  
-+    /// Windows are never minimized. Say so to the focused window if it asks, because Wine ignores
++    /// Names the active window while no X11 window has the focus.
++    fn update_active_window(&mut self) {
++        // A visible window may go on as if it were active, but a hidden one must not.
++        let hidden = self
++            .unfocused_toplevel
++            .is_some_and(|w| self.is_suspended(w));
++        if hidden {
++            self.unfocused_toplevel = None;
++        }
++        if self.focused_toplevel.is_some() {
++            self.driven_toplevel = None;
++            return;
++        }
++        // Wine sends keys to its foreground window, so a hidden window needs to be active for
++        // background input.
++        let driven = self.automation_target();
++        let previous = std::mem::replace(&mut self.driven_toplevel, driven);
++        if let Some(window) = driven {
++            if driven != previous {
++                self.connection.set_active_window(driven);
++                self.connection.set_normal_state(window);
++            }
++        } else if hidden || previous.is_some() {
++            self.connection.set_active_window(self.unfocused_toplevel);
++        }
++    }
++
++    /// Windows are never minimized. Say so to the active window if it asks, because Wine ignores
 +    /// everything else until it gets an answer. Others get it with the focus.
 +    pub fn refuse_minimize(&mut self, window: x::Window) {
-+        if self.focused_toplevel == Some(window) {
++        if self.focused_toplevel.or(self.driven_toplevel) == Some(window) {
 +            self.connection.set_normal_state(window);
 +        }
 +    }
@@ -111,7 +276,7 @@
      fn close_x_window(&mut self, window: x::Window) {
          debug!("sending close request to {window:?}");
          self.connection.close_window(window);
-@@ -837,6 +873,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -837,6 +896,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
          self.queue.as_fd()
      }
  
@@ -125,7 +290,7 @@
      fn handle_globals(&mut self) {
          let globals = std::mem::take(&mut self.world.new_globals);
          handle_new_globals::<S>(&mut self.globals_map, &self.dh, &globals);
-@@ -1236,6 +1279,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1236,6 +1302,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              if matches!(self.last_focused_toplevel, Some(x) if x == window) {
                  self.last_focused_toplevel.take();
              }
@@ -135,7 +300,18 @@
              if self.last_hovered == Some(window) {
                  self.last_hovered.take();
              }
-@@ -1668,6 +1714,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1251,6 +1320,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+     /// Returns the window to restore focus to when the active window is unmapped.
+     /// If a toplevel was previously focused, returns it; otherwise returns `WINDOW_NONE`.
+     pub fn focus_restore_target(&self) -> x::Window {
++        if self.driven_toplevel.is_some() {
++            // The active window did not have the focus.
++            return x::WINDOW_NONE;
++        }
+         self.last_focused_toplevel.unwrap_or(x::WINDOW_NONE)
+     }
+ 
+@@ -1668,6 +1741,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              },
              toplevel,
              fullscreen: false,
@@ -149,7 +325,7 @@
  struct FakeXConnection {
      focused_window: Option<Window>,
      send_take_focus_window: Option<Window>,
-+    no_active_window: usize,
++    active_windows: Vec<Option<Window>>,
 +    normal_state_window: Option<Window>,
      windows: HashMap<Window, WindowData>,
      set_window_dims_counter: usize,
@@ -167,8 +343,8 @@
          self.send_take_focus_window = window.into();
      }
  
-+    fn set_no_active_window(&mut self) {
-+        self.no_active_window += 1;
++    fn set_active_window(&mut self, window: Option<Window>) {
++        self.active_windows.push(window);
 +    }
 +
 +    fn set_normal_state(&mut self, window: x::Window) {
@@ -178,6 +354,15 @@
      fn raise_to_top(&mut self, window: Window) {
          assert!(
              self.windows.contains_key(&window),
+@@ -260,7 +270,7 @@ impl super::XConnection for FakeXConnection {
+     }
+ 
+     fn automation_devices(&mut self, seat: &str) -> Option<super::AutomationDevices> {
+-        assert_eq!(seat, "seaside-automation-1");
++        assert!(seat.starts_with("seaside-automation-1-"));
+         self.automation_devices
+     }
+ 
 @@ -1913,6 +1923,75 @@ fn popup_send_take_focus_when_advertised() {
      }
  }
@@ -194,15 +379,15 @@
 +    f.testwl.configure_toplevel(id, 100, 100, vec![]);
 +    f.run();
 +    assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
-+    assert_eq!(f.connection().no_active_window, 0);
++    assert_eq!(f.connection().active_windows, []);
 +
 +    // It is hidden later.
 +    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
 +    f.run();
-+    assert_eq!(f.connection().no_active_window, 1);
++    assert_eq!(f.connection().active_windows, [None]);
 +    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
 +    f.run();
-+    assert_eq!(f.connection().no_active_window, 1);
++    assert_eq!(f.connection().active_windows, [None]);
 +
 +    // It is shown with the focus, whichever arrives first, and hidden again at once.
 +    f.testwl.focus_toplevel(id);
@@ -210,11 +395,11 @@
 +    assert_eq!(f.connection().focused_window, Some(win));
 +    f.testwl.configure_toplevel(id, 100, 100, vec![Activated]);
 +    f.run();
-+    assert_eq!(f.connection().no_active_window, 1);
++    assert_eq!(f.connection().active_windows, [None]);
 +    f.testwl.unfocus_toplevel();
 +    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
 +    f.run();
-+    assert_eq!(f.connection().no_active_window, 2);
++    assert_eq!(f.connection().active_windows, [None, None]);
 +
 +    // Hiding a window that did not have the focus changes nothing.
 +    let win2 = Window::new(2);
@@ -224,14 +409,14 @@
 +    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
 +    f.run();
 +    assert_eq!(f.connection().focused_window, Some(win2));
-+    assert_eq!(f.connection().no_active_window, 2);
++    assert_eq!(f.connection().active_windows, [None, None]);
 +
 +    // Neither does closing one.
 +    f.testwl.unfocus_toplevel();
 +    f.run();
 +    f.satellite.unmap_window(win2);
 +    f.run();
-+    assert_eq!(f.connection().no_active_window, 2);
++    assert_eq!(f.connection().active_windows, [None, None]);
 +}
 +
 +#[test]
@@ -254,6 +439,129 @@
  #[test]
  fn popup_focus_on_map_with_input_hint() {
      let (mut f, comp) = TestFixture::new_with_compositor();
+@@ -3573,8 +3652,16 @@ fn surface_serial_before_window_serial() {
+     assert!(f.testwl.get_surface_data(id).unwrap().buffer.is_some());
+ }
+ 
+-fn bind_private_seat(f: &mut TestFixture<FakeXConnection>) -> TestObject<WlSeat> {
+-    f.testwl.new_private_seat("seaside-automation-1");
++fn bind_private_seat(
++    f: &mut TestFixture<FakeXConnection>,
++    target: Option<testwl::SurfaceId>,
++) -> TestObject<WlSeat> {
++    let surface = target.map_or(0, |id| {
++        let surface = &f.testwl.get_surface_data(id).unwrap().surface;
++        surface.id().protocol_id()
++    });
++    f.testwl
++        .new_private_seat(&format!("seaside-automation-1-{surface}"));
+     f.run();
+     f.run();
+     let mut events = std::mem::take(&mut *f.registry.data.events.lock().unwrap());
+@@ -3605,7 +3692,7 @@ fn kept_seats(f: &TestFixture<FakeXConnection>) -> usize {
+ #[test]
+ fn private_seat_removed_during_setup() {
+     let (mut f, _comp) = TestFixture::new_with_compositor();
+-    let seat = bind_private_seat(&mut f);
++    let seat = bind_private_seat(&mut f, None);
+     f.run();
+     f.run();
+     assert_eq!(kept_seats(&f), 2);
+@@ -3636,7 +3723,7 @@ fn private_seat_removed_during_setup() {
+ #[test]
+ fn private_seat_removed_before_its_name() {
+     let (mut f, _comp) = TestFixture::new_with_compositor();
+-    let _seat = bind_private_seat(&mut f);
++    let _seat = bind_private_seat(&mut f, None);
+     // The satellite binds the seat, and then gets its name and its removal at once.
+     f.xwls_connection.flush().unwrap();
+     f.xwls_display.dispatch_clients(&mut *f.satellite).unwrap();
+@@ -3663,7 +3750,7 @@ fn private_seat() {
+     f.testwl.move_pointer_to(other_id, 3.0, 3.0);
+     f.run();
+ 
+-    let seat = bind_private_seat(&mut f);
++    let seat = bind_private_seat(&mut f, None);
+     f.run();
+     f.run();
+     let pointer = TestObject::<WlPointer>::from_request(&seat.obj, wl_seat::Request::GetPointer {});
+@@ -3732,3 +3819,76 @@ fn private_seat() {
+     enter(&mut f);
+     assert_eq!(f.connection().client_pointer, Some(10));
+ }
++
++#[test]
++fn private_seat_activates_hidden_window() {
++    use xdg_toplevel::State::Suspended;
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
++    let [visible, target] = [1, 0x20_0001].map(Window::new);
++    let (_visible, visible_id) = f.create_toplevel(&comp, visible);
++    let (_target, target_id) = f.create_toplevel(&comp, target);
++    f.testwl.unfocus_toplevel();
++    f.testwl
++        .configure_toplevel(target_id, 100, 100, vec![Suspended]);
++    f.run();
++    assert_eq!(f.connection().active_windows, [None]);
++
++    // It is active before the compositor can send input, also if it asks to be minimized.
++    let seat = bind_private_seat(&mut f, Some(target_id));
++    f.run();
++    f.run();
++    assert!(f.testwl.private_seat().keyboard.is_none());
++    assert_eq!(f.connection().active_windows, [None, Some(target)]);
++    assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
++    f.satellite.connection.normal_state_window = None;
++    f.satellite.refuse_minimize(target);
++    assert_eq!(f.connection().normal_state_window, Some(target));
++
++    // The window gets some time before the seat is ready.
++    f.satellite.connection.automation_devices = Some(super::AutomationDevices {
++        pointer: 10,
++        keyboard: 11,
++    });
++    TestObject::<WlKeyboard>::from_request(&seat.obj, wl_seat::Request::GetKeyboard {});
++    f.run();
++    f.run();
++    assert_eq!(f.connection().device_focus, Some((11, x::WINDOW_NONE)));
++    assert!(f.testwl.private_seat().keyboard.is_none());
++    let wait = f.satellite.automation_timeout().unwrap();
++    std::thread::sleep(std::time::Duration::from_nanos(wait.tv_nsec as u64));
++    f.run();
++    f.run();
++    assert!(f.testwl.private_seat().keyboard.is_some());
++    assert!(f.satellite.automation_timeout().is_none());
++
++    // The user's focus always wins.
++    f.testwl.focus_toplevel(visible_id);
++    f.run();
++    assert_eq!(f.connection().focused_window, Some(visible));
++    assert_eq!(f.connection().active_windows.len(), 2);
++    f.testwl.unfocus_toplevel();
++    f.run();
++    assert_eq!(f.connection().active_windows[2..], [Some(target)]);
++
++    // Afterwards the window that the user left is active again while it is visible.
++    f.testwl.remove_private_seat();
++    f.run();
++    f.run();
++    assert_eq!(f.connection().active_windows[3..], [Some(visible)]);
++    f.testwl
++        .configure_toplevel(visible_id, 100, 100, vec![Suspended]);
++    f.run();
++    assert_eq!(f.connection().active_windows[4..], [None]);
++
++    // Nothing gets the focus when the active window closes.
++    let _seat = bind_private_seat(&mut f, Some(target_id));
++    f.run();
++    f.run();
++    assert_eq!(f.connection().active_windows[5..], [Some(target)]);
++    f.satellite.unmap_window(target);
++    assert_eq!(f.satellite.focus_restore_target(), x::WINDOW_NONE);
++    f.run();
++    assert_eq!(f.connection().active_windows[6..], [None]);
++    assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
++}
 --- a/src/xstate/mod.rs
 +++ b/src/xstate/mod.rs
 @@ -599,6 +599,13 @@ impl XState {
@@ -299,7 +607,7 @@
          }));
      }
  
-+    fn set_no_active_window(&mut self) {
++    fn set_active_window(&mut self, window: Option<x::Window>) {
 +        // Wine 10 and later take the foreground window from this property. They ignore None and
 +        // would keep the old one, but the root window makes their desktop the foreground window.
 +        let root = self.root_window();
@@ -308,9 +616,9 @@
 +            window: root,
 +            property: self.atoms.active_win,
 +            r#type: x::ATOM_WINDOW,
-+            data: &[root],
++            data: &[window.unwrap_or(root)],
 +        }) {
-+            debug!("ChangeProperty failed (no active window: {e:?})");
++            debug!("ChangeProperty failed (active window {window:?}: {e:?})");
 +        }
 +    }
 +
