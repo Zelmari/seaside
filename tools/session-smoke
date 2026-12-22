@@ -4,14 +4,17 @@
 Run it as the session's user from any shell, for example over SSH, while Seaside
 runs on a local console:
 
-    tools/session-smoke            # IPC, windows, workspaces, capture, X11, settings
-    tools/session-smoke --input    # also drive a virtual mouse and keyboard (needs sudo)
+    tools/session-smoke                 # IPC, windows, capture, X11, clipboard, portals, settings
+    tools/session-smoke --input         # also drive a virtual mouse and keyboard (needs sudo)
+    tools/session-smoke --disruptive    # also restart portals and Xwayland, switch VTs and let
+                                        # the display sleep (about two minutes; needs sudo)
 
 It opens and closes its own terminal windows and restores every setting it changes.
 It prints one line per check and exits non-zero if any check fails.
-Needs python3 and the packaged seasidectl, foot and grim.
+Needs python3 and the packaged seasidectl, foot, grim, wl-clipboard and GTK 3.
 """
 import argparse
+import ctypes
 import glob
 import json
 import os
@@ -39,6 +42,60 @@ def ctl(*args, check=True, timeout=10):
     if check and (proc.returncode != 0 or not reply.get("ok", False)):
         raise AssertionError(f"seasidectl {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
     return reply.get("result", {})
+
+
+def ctl_reply(*args, timeout=10):
+    """Run seasidectl and return its whole JSON reply, including errors."""
+    proc = subprocess.run(["seasidectl", *args], capture_output=True, text=True, timeout=timeout)
+    lines = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
+    try:
+        return json.loads(lines[-1]) if lines else {}
+    except json.JSONDecodeError:
+        return {"ok": False, "error": {"message": lines[-1]}}
+
+
+def seaside_pid():
+    pids = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "seaside"],
+                          capture_output=True, text=True).stdout.split()
+    if not pids:
+        raise AssertionError("no seaside process for this user")
+    return int(min(pids, key=int))
+
+
+def x11_env():
+    sockets = sorted(glob.glob("/tmp/.X11-unix/X*"))
+    auths = sorted(glob.glob(f"{os.environ['XDG_RUNTIME_DIR']}/seaside-xauth-*"), key=os.path.getmtime)
+    if not sockets or not auths:
+        raise AssertionError("no X11 socket or Seaside xauth file")
+    return dict(os.environ, DISPLAY=":" + os.path.basename(sockets[0])[1:], XAUTHORITY=auths[-1])
+
+
+class Events:
+    """A seasidectl events subscription read without blocking."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(["seasidectl", "events"], stdout=subprocess.PIPE, text=True)
+        first = self.proc.stdout.readline()
+        if '"subscribed":true' not in first.replace(" ", ""):
+            raise AssertionError(f"unexpected first reply {first[:120]}")
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        self.buffer, self.events = "", []
+
+    def poll(self):
+        try:
+            self.buffer += self.proc.stdout.read() or ""
+        except BlockingIOError:
+            pass
+        *lines, self.buffer = self.buffer.split("\n")
+        self.events += [json.loads(line) for line in lines if line.strip()]
+        return self.events
+
+    def wait(self, predicate, what, timeout=8.0):
+        return wait_for(lambda: [e for e in self.poll() if predicate(e)], what, timeout)
+
+    def close(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=5)
 
 
 def wait_for(predicate, what, timeout=8.0, interval=0.1):
@@ -224,6 +281,10 @@ def check_capture(state, tmp):
 
 @check("X11: Xwayland accepts an authorized client")
 def check_x11():
+    return x11_connect()
+
+
+def x11_connect():
     sockets = sorted(glob.glob("/tmp/.X11-unix/X*"))
     auths = sorted(glob.glob(f"{os.environ['XDG_RUNTIME_DIR']}/seaside-xauth-*"), key=os.path.getmtime)
     if not sockets or not auths:
@@ -269,8 +330,23 @@ def check_display_settings():
     vrr = ctl("adaptive-sync", "status")["mode"]
     for mode in ("fullscreen", "off", vrr):
         ctl("adaptive-sync", mode)
-        if ctl("adaptive-sync", "status")["mode"] != mode:
+        status = ctl("adaptive-sync", "status")
+        if status["mode"] != mode:
             raise AssertionError(f"adaptive sync did not switch to {mode}")
+        if mode in ("fullscreen", "off") and any(o["applied"] for o in status["outputs"]):
+            raise AssertionError(f"adaptive sync applied on the desktop with mode {mode}")
+    kelvin = ctl("night-light", "status")["temperature_kelvin"]
+    target = 5000 if kelvin != 5000 else 4000
+    ctl("settings", "set", "night_light.temperature_kelvin", str(target))
+    try:
+        status = ctl("night-light", "status")
+        if status["temperature_kelvin"] != target:
+            raise AssertionError(f"temperature stayed {status['temperature_kelvin']}")
+        for o in status["outputs"]:
+            if not o["supported"] and not o.get("reason"):
+                raise AssertionError(f"{o['output_id']} lacks night light without a reason")
+    finally:
+        ctl("settings", "set", "night_light.temperature_kelvin", str(kelvin))
     return f"restored tearing={tearing}, adaptive_sync={vrr}, night light={'on' if nl else 'off'}"
 
 
@@ -285,25 +361,47 @@ def check_keybind():
         raise AssertionError("binding still listed")
 
 
-@check("events: subscription delivers a workspace change")
+@check("events: ordered, and a window's close arrives as unmap then destroy")
 def check_events():
-    proc = subprocess.Popen(["seasidectl", "events"], stdout=subprocess.PIPE, text=True)
+    events = Events()
     try:
-        first = proc.stdout.readline()
-        if '"subscribed":true' not in first.replace(" ", ""):
-            raise AssertionError(f"unexpected first reply {first[:120]}")
         ctl("workspace", "2")
         ctl("workspace", str(WORK))
-        os.set_blocking(proc.stdout.fileno(), False)
-        deadline, got = time.monotonic() + 5, ""
-        while time.monotonic() < deadline and not got:
-            time.sleep(0.1)
-            got = proc.stdout.read() or ""
-        if not got.strip():
-            raise AssertionError("no event after switching workspaces")
-        return f"{len(got.strip().splitlines())} events"
+        events.wait(lambda e: e.get("event") == "workspace.changed", "a workspace event")
+        # Selecting the workspace that is already shown changes nothing.
+        before = len(events.poll())
+        again = ctl("workspace", str(WORK))
+        if again.get("changed") is not False:
+            raise AssertionError(f"reselecting the shown workspace replied {again}")
+        time.sleep(0.3)
+        extra = [e["event"] for e in events.poll()[before:]]
+        if "window.focused" in extra:
+            raise AssertionError(f"reselecting the shown workspace sent {extra}")
+        # Window lifecycle: close the focused smoke window.
+        wid = launch_terminal(5, "smoke-close")
+        ctl("workspace", "5")
+        wait_for(lambda: ctl("focus").get("window_id") == wid, "the new window to take focus")
+        ctl("window", "close")
+        events.wait(lambda e: e.get("event") == "window.destroyed" and e["data"].get("window_id") == wid,
+                    "window.destroyed")
+        mine = [e["event"] for e in events.poll()
+                if e.get("event", "").startswith("window.") and e["data"].get("window_id") == wid
+                and e["event"] in ("window.unmapped", "window.destroyed")]
+        if mine != ["window.unmapped", "window.destroyed"]:
+            raise AssertionError(f"close events were {mine}")
+        gone = ctl_reply("window", "toggle-always-on-top", str(wid))
+        if gone.get("ok") or (gone.get("error") or {}).get("code") != "not_found":
+            raise AssertionError(f"a closed window id replied {gone}")
+        seqs = [e["seq"] for e in events.poll()]
+        if seqs != sorted(set(seqs)):
+            raise AssertionError("event sequence numbers are not strictly increasing")
+        ids = [w["id"] for w in windows()]
+        if ids != sorted(set(ids)):
+            raise AssertionError(f"window ids not sorted and unique: {ids}")
+        ctl("workspace", str(WORK))
+        return f"{len(seqs)} events in order"
     finally:
-        proc.terminate()
+        events.close()
 
 
 @check("frames: presented, none discarded, trace exports")
@@ -318,13 +416,27 @@ def check_frames(state):
         ctl("window", "toggle-fullscreen")
         time.sleep(0.3)
     finally:
-        ctl("trace", "stop", check=False)
+        stopped = ctl("trace", "stop", check=False)
+    stopped = stopped.get("trace", {})
+    if stopped.get("stop_reason") != "requested":
+        raise AssertionError(f"trace stop replied {stopped}")
     path = ctl("trace", "export")["path"]
     after = render_counters()
     presented = sum(after[o][0] - before.get(o, (0, 0))[0] for o in after)
     discarded = sum(after[o][1] - before.get(o, (0, 0))[1] for o in after)
     with open(path) as f:
         events = [json.loads(line) for line in f]
+    if stopped.get("entries") != len(events) or stopped.get("bytes") != os.path.getsize(path):
+        raise AssertionError(f"trace stop reported {stopped.get('entries')} entries and "
+                             f"{stopped.get('bytes')} bytes, file has {len(events)} and {os.path.getsize(path)}")
+    if not path.startswith(os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                                        "seaside", "traces")):
+        raise AssertionError(f"trace exported outside the state directory: {path}")
+    kinds = {e.get("event") for e in events}
+    if not {"commit", "present"} <= kinds:
+        raise AssertionError(f"trace lacks commit or present entries: {sorted(map(str, kinds))}")
+    if (os.stat(path).st_mode & 0o777) != 0o600:
+        raise AssertionError(f"trace file mode {oct(os.stat(path).st_mode & 0o777)}")
     failed = [e for e in events if e.get("event") == "commit" and not e.get("succeeded", True)]
     if presented <= 0:
         raise AssertionError("no frames presented")
@@ -333,6 +445,231 @@ def check_frames(state):
     if any(w["fullscreen"] for w in windows()):
         raise AssertionError("a window was left fullscreen")
     return f"{presented} presented, {len(events)} trace entries"
+
+
+@check("permissions: IPC socket, its directory and the X11 cookie are private")
+def check_permissions():
+    runtime = os.environ["XDG_RUNTIME_DIR"]
+    sock = f"{runtime}/seaside/{os.environ['WAYLAND_DISPLAY']}.sock"
+    modes = {sock: 0o600, os.path.dirname(sock): 0o700}
+    modes.update({p: 0o600 for p in glob.glob(f"{runtime}/seaside-xauth-*")})
+    wrong = [f"{p} {oct(os.stat(p).st_mode & 0o777)}" for p, m in modes.items()
+             if os.stat(p).st_mode & 0o777 != m]
+    if wrong:
+        raise AssertionError(", ".join(wrong))
+    return f"{len(modes)} paths"
+
+
+@check("environment: systemd user services see the session's displays")
+def check_environment():
+    shown = dict(line.split("=", 1) for line in subprocess.run(
+        ["systemctl", "--user", "show-environment"], capture_output=True, text=True,
+        check=True).stdout.splitlines() if "=" in line)
+    want = {"WAYLAND_DISPLAY": os.environ["WAYLAND_DISPLAY"], "XDG_CURRENT_DESKTOP": "Seaside",
+            "XDG_SESSION_TYPE": "wayland"}
+    wrong = {k: shown.get(k) for k, v in want.items() if shown.get(k) != v}
+    for key in ("DISPLAY", "XAUTHORITY"):
+        if not shown.get(key):
+            wrong[key] = None
+    if wrong:
+        raise AssertionError(f"manager environment has {wrong}")
+    # A service started by the manager (as D-Bus activation does) reaches both displays.
+    probe = ("import ctypes, os, sys\n"
+             "x = ctypes.CDLL('libxcb.so.1'); x.xcb_connect.restype = ctypes.c_void_p\n"
+             "c = x.xcb_connect(None, None); err = x.xcb_connection_has_error(ctypes.c_void_p(c))\n"
+             "print(os.environ.get('WAYLAND_DISPLAY'), err)")
+    run = subprocess.run(["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet",
+                          "python3", "-c", probe], capture_output=True, text=True, timeout=30)
+    if run.stdout.split() != [os.environ["WAYLAND_DISPLAY"], "0"]:
+        raise AssertionError(f"service saw {run.stdout.strip()!r} {run.stderr.strip()[-200:]}")
+    return f"DISPLAY={shown['DISPLAY']}, a service connected to X11 and saw {shown['WAYLAND_DISPLAY']}"
+
+
+PORTALS = {"org.freedesktop.impl.portal.desktop.wlr": "wlr",
+           "org.freedesktop.impl.portal.desktop.gtk": "gtk",
+           "org.freedesktop.portal.Desktop": "frontend"}
+
+
+def bus_owner(name):
+    out = subprocess.run(["busctl", "--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                          "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", name],
+                         capture_output=True, text=True, timeout=10)
+    if out.returncode != 0:
+        return None
+    return int(out.stdout.split()[-1])
+
+
+@check("portals: each runs in this session's unit and sees its display")
+def check_portals():
+    import re
+    found = []
+    for name, role in PORTALS.items():
+        pid = bus_owner(name)
+        if not pid:
+            raise AssertionError(f"{name} has no owner")
+        with open(f"/proc/{pid}/cgroup") as f:
+            cgroup = f.read()
+        if not re.search(rf"seaside-portal-[0-9a-f]+-{role}\.service", cgroup):
+            raise AssertionError(f"{name} runs outside a Seaside portal unit: {cgroup.strip()[-120:]}")
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            env = f.read().split(b"\0")
+        if f"WAYLAND_DISPLAY={os.environ['WAYLAND_DISPLAY']}".encode() not in env:
+            raise AssertionError(f"{name} (pid {pid}) does not see this session's display")
+        found.append(f"{role}={pid}")
+    gtk = "org.freedesktop.impl.portal.desktop.gtk"
+    intro = subprocess.run(["busctl", "--user", "--auto-start=no", "introspect", gtk,
+                            "/org/freedesktop/portal/desktop", "org.freedesktop.impl.portal.FileChooser"],
+                           capture_output=True, text=True, timeout=10).stdout
+    if ".OpenFile" not in intro:
+        raise AssertionError("the GTK portal does not offer FileChooser.OpenFile")
+    return ", ".join(found)
+
+
+CLIPBOARD_HELPER = r"""
+import ctypes as c, json, sys
+gtk, gdk = c.CDLL("libgtk-3.so.0"), c.CDLL("libgdk-3.so.0")
+glib = c.CDLL("libglib-2.0.so.0")
+def bind(lib, name, res, *args):
+    f = getattr(lib, name); f.restype = res; f.argtypes = args; return f
+P = c.c_void_p
+if not bind(gtk, "gtk_init_check", c.c_int, P, P)(None, None):
+    sys.exit("GTK could not open the X11 display")
+get = bind(gtk, "gtk_clipboard_get", P, P)
+atom = bind(gdk, "gdk_atom_intern_static_string", P, c.c_char_p)
+boards = [get(atom(b"CLIPBOARD")), get(atom(b"PRIMARY"))]
+if sys.argv[1] == "offer":
+    for board, text in zip(boards, sys.argv[2:4]):
+        bind(gtk, "gtk_clipboard_set_text", None, P, c.c_char_p, c.c_int)(board, text.encode(), -1)
+    bind(gdk, "gdk_display_sync", None, P)(bind(gdk, "gdk_display_get_default", P)())
+    print("ready", flush=True)
+    stop = c.CFUNCTYPE(c.c_int, P)(lambda _: bind(gtk, "gtk_main_quit", None)() or 0)
+    bind(glib, "g_timeout_add", c.c_uint, c.c_uint, c.CFUNCTYPE(c.c_int, P), P)(int(sys.argv[4]) * 1000, stop, None)
+    bind(gtk, "gtk_main", None)()
+else:
+    wait = bind(gtk, "gtk_clipboard_wait_for_text", P, P)
+    out = []
+    for board in boards:
+        t = wait(board)
+        out.append(c.string_at(t).decode() if t else None)
+    print(json.dumps(out))
+"""
+
+
+@check("clipboard: X11 and Wayland exchange CLIPBOARD and PRIMARY in both directions")
+def check_clipboard():
+    if not shutil.which("wl-copy"):
+        raise Skip("wl-clipboard is not installed")
+    try:
+        ctypes.CDLL("libgtk-3.so.0")
+    except OSError:
+        raise Skip("GTK 3 is not installed")
+    env = dict(x11_env(), GDK_BACKEND="x11")
+    focus_before = ctl("focus")
+    tag = f"{os.getpid()}-{time.monotonic_ns() % 100000}"
+
+    def x11_read():
+        out = subprocess.run([sys.executable, "-c", CLIPBOARD_HELPER, "read"], env=env,
+                             capture_output=True, text=True, timeout=15)
+        return json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else None
+
+    def wl_read(primary):
+        name = "PRIMARY" if primary else "CLIPBOARD"
+        try:
+            out = subprocess.run(["wl-paste", "--no-newline", *(["--primary"] if primary else [])],
+                                 capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"wl-paste hung for 5 s reading {name}") from None
+        return out.stdout if out.returncode == 0 else None
+
+    def settle(read, expected, what):
+        wait_for(lambda: read() == expected, what, timeout=6, interval=0.15)
+
+    procs = []
+    try:
+        # X11 owner -> Wayland readers.
+        x_text = [f"X11 clipboard ✓ {tag}", f"X11 primary ✓ {tag}"]
+        owner = subprocess.Popen([sys.executable, "-c", CLIPBOARD_HELPER, "offer", *x_text, "20"],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        procs.append(owner)
+        if owner.stdout.readline().strip() != "ready":
+            raise AssertionError(f"X11 owner failed: {owner.stderr.read()[-200:]}")
+        settle(lambda: [wl_read(False), wl_read(True)], x_text, "Wayland to read the X11 selections")
+        # Wayland owners replace the live X11 owner -> X11 reader.
+        w_text = [f"Wayland clipboard ✓ {tag}", f"Wayland primary ✓ {tag}"]
+        for text, extra in zip(w_text, ([], ["--primary"])):
+            procs.append(subprocess.Popen(["wl-copy", "--foreground", *extra, text],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        settle(lambda: [wl_read(False), wl_read(True)], w_text, "the Wayland offers to take over")
+        settle(x11_read, w_text, "X11 to read the Wayland selections")
+    finally:
+        for proc in procs:
+            proc.terminate()
+        for proc in procs:
+            proc.wait(timeout=5)
+    # With every owner gone, neither side keeps serving stale data.
+    wait_for(lambda: subprocess.run(["wl-paste", "--list-types"], capture_output=True).returncode != 0,
+             "the Wayland clipboard to clear", timeout=5)
+    if ctl("focus") != focus_before:
+        raise AssertionError("keyboard focus changed during the transfers")
+    return "both selections, both directions, owner replacement and clearing"
+
+
+@check("IPC: a stalled event subscriber does not hold up the session")
+def check_slow_subscriber():
+    path = f"{os.environ['XDG_RUNTIME_DIR']}/seaside/{os.environ['WAYLAND_DISPLAY']}.sock"
+    stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+    stalled.connect(path)
+    stalled.sendall(b'{"v":1,"id":1,"method":"events.subscribe","params":{}}\n')
+    try:
+        before = sum(p for p, _ in render_counters().values())
+        start = time.monotonic()
+        for _ in range(48):
+            for ws in (2, WORK):
+                if ctl("workspace", str(ws)).get("changed") is not True:
+                    raise AssertionError(f"switching to workspace {ws} did not change it")
+        took = time.monotonic() - start
+        if not ctl("status").get("ready"):
+            raise AssertionError("session not ready")
+        after = sum(p for p, _ in render_counters().values())
+        if after <= before:
+            raise AssertionError("no frames presented while the subscriber was stalled")
+    finally:
+        stalled.close()
+    return f"96 switches in {took:.1f} s, {after - before} frames"
+
+
+def resources(pid):
+    fds = len(os.listdir(f"/proc/{pid}/fd"))
+    with open(f"/proc/{pid}/status") as f:
+        rss = next(int(line.split()[1]) for line in f if line.startswith("VmRSS:"))
+    return fds, rss
+
+
+@check("capture: repeated screenshots leak no file descriptors or memory")
+def check_capture_leaks(tmp):
+    pid = seaside_pid()
+    try:
+        resources(pid)
+    except PermissionError:
+        raise Skip("cannot read the compositor's /proc entries")
+    shot = os.path.join(tmp, "soak.png")
+    for _ in range(3):
+        subprocess.run(["grim", shot], check=True, timeout=10, capture_output=True)
+    def batch():
+        for _ in range(24):
+            subprocess.run(["grim", shot], check=True, timeout=10, capture_output=True)
+        return resources(pid)
+
+    fds, rss = resources(pid)
+    fds2, rss2 = batch()
+    if fds2 - fds > 2:
+        # Something may have allocated lazily. A leak keeps growing in a second batch.
+        fds, rss = fds2, rss2
+        fds2, rss2 = batch()
+    if fds2 - fds > 2 or rss2 - rss > 32 * 1024:
+        raise AssertionError(f"fds {fds}->{fds2}, RSS {rss}->{rss2} KiB over 24 captures")
+    return f"fds {fds}->{fds2}, RSS {rss // 1024}->{rss2 // 1024} MiB"
 
 
 # --- virtual input (optional, needs sudo) ----------------------------------------------
@@ -352,11 +689,14 @@ def device(name, product, keys, rel):
 def ev(fd, t, c, v): os.write(fd, struct.pack("llHHi", 0, 0, t, c, v))
 def syn(fd): ev(fd, 0, 0, 0)
 mouse = device(b"seaside-smoke-mouse", 1, [0x110, 0x111], True)
-kbd = device(b"seaside-smoke-keyboard", 2, list(range(1, 89)) + [125], False)
+kbd = device(b"seaside-smoke-keyboard", 2, list(range(1, 89)) + [113, 114, 115, 125], False)
 time.sleep(1.5)
-if sys.argv[1] == "keys":          # Super+Return
-    ev(kbd, 1, 125, 1); syn(kbd); ev(kbd, 1, 28, 1); syn(kbd)
-    ev(kbd, 1, 28, 0); syn(kbd); ev(kbd, 1, 125, 0); syn(kbd)
+if sys.argv[1] == "keys":          # chords of evdev codes, e.g. 125+28 for Super+Return
+    for chord in sys.argv[2:]:
+        codes = [int(k) for k in chord.split("+")]
+        for k in codes: ev(kbd, 1, k, 1); syn(kbd)
+        for k in reversed(codes): ev(kbd, 1, k, 0); syn(kbd)
+        time.sleep(0.4)
 else:                              # cursor circles at 500 Hz for one second
     import math
     for i in range(500):
@@ -368,8 +708,15 @@ fcntl.ioctl(mouse, DESTROY); fcntl.ioctl(kbd, DESTROY)
 '''
 
 
-def uinput(action):
-    proc = subprocess.run(["sudo", "-n", "python3", "-c", UINPUT_HELPER, action],
+SUPER, SHIFT, RETURN, KEY_F, MUTE, VOL_DOWN, VOL_UP = 125, 42, 28, 33, 113, 114, 115
+
+
+def chord(*codes):
+    return "+".join(map(str, codes))
+
+
+def uinput(action, *chords):
+    proc = subprocess.run(["sudo", "-n", "python3", "-c", UINPUT_HELPER, action, *chords],
                           capture_output=True, text=True, timeout=20)
     if proc.returncode != 0:
         raise Skip(f"virtual input unavailable: {proc.stderr.strip().splitlines()[-1] if proc.stderr else 'sudo -n failed'}")
@@ -378,12 +725,58 @@ def uinput(action):
 @check("input: Super+Return from a real keyboard opens a terminal")
 def check_keyboard(state):
     before = {w["id"] for w in windows()}
-    uinput("keys")
+    uinput("keys", chord(SUPER, RETURN))
     new = wait_for(lambda: [w for w in windows() if w["id"] not in before and w["mapped"]],
                    "a terminal from Super+Return")
+    wid = new[0]["id"]
+    try:
+        return exercise_new_terminal(wid, new[0]["app_id"])
+    finally:
+        if window(wid) and ctl("focus").get("window_id") == wid:
+            ctl("window", "close", check=False)
+
+
+def exercise_new_terminal(wid, app_id):
+    wait_for(lambda: ctl("focus").get("window_id") == wid, "the new terminal to take focus")
+    uinput("keys", chord(SUPER, KEY_F))
+    wait_for(lambda: window(wid)["maximized"] and not window(wid)["fullscreen"], "Super+F to maximize")
+    uinput("keys", chord(SUPER, SHIFT, KEY_F))
+    wait_for(lambda: window(wid)["fullscreen"], "Super+Shift+F to go fullscreen")
+    uinput("keys", chord(SUPER, SHIFT, KEY_F), chord(SUPER, KEY_F))
+    wait_for(lambda: not window(wid)["fullscreen"] and not window(wid)["maximized"],
+             "fullscreen and maximize to toggle back")
     ctl("window", "close")  # the new terminal has focus
-    wait_for(lambda: not window(new[0]["id"]), "the terminal to close")
-    return f"window {new[0]['id']} ({new[0]['app_id']}) opened and closed"
+    wait_for(lambda: not window(wid), "the terminal to close")
+    return f"window {wid} ({app_id}) opened, maximized, fullscreened and closed"
+
+
+def volume():
+    out = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True)
+    if out.returncode != 0 or not out.stdout.startswith("Volume:"):
+        return None
+    parts = out.stdout.split()
+    return round(float(parts[1]), 2), "[MUTED]" in parts
+
+
+@check("input: volume and mute keys change the default audio output")
+def check_media_keys():
+    if not shutil.which("wpctl") or volume() is None:
+        raise Skip("no default audio output")
+    start, muted = volume()
+    subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.5"], check=True)
+    try:
+        uinput("keys", chord(VOL_UP))
+        wait_for(lambda: volume()[0] == 0.55, "the volume to rise to 55%", timeout=4)
+        uinput("keys", chord(VOL_DOWN), chord(VOL_DOWN))
+        wait_for(lambda: volume()[0] == 0.45, "the volume to fall to 45%", timeout=4)
+        uinput("keys", chord(MUTE))
+        wait_for(lambda: volume()[1] != muted, "mute to toggle", timeout=4)
+        uinput("keys", chord(MUTE))
+        wait_for(lambda: volume()[1] == muted, "mute to toggle back", timeout=4)
+    finally:
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", str(start)])
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0"])
+    return "volume up, down and mute"
 
 
 @check("input: 500 Hz pointer motion, cursor frames reuse the front buffer")
@@ -407,6 +800,121 @@ def check_pointer():
     return f"{len(commits)} commits, {reused} reused"
 
 
+# --- disruptive (optional): restarts helpers, switches VTs, lets the display sleep -----
+
+def graphical_target_started():
+    return subprocess.run(["systemctl", "--user", "show", "graphical-session.target",
+                           "-p", "ActiveEnterTimestampMonotonic", "--value"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+@check("recovery: a killed portal backend comes back without ending the session")
+def check_portal_recovery():
+    name = "org.freedesktop.impl.portal.desktop.wlr"
+    pid = bus_owner(name)
+    if not pid:
+        raise AssertionError(f"{name} has no owner")
+    target = graphical_target_started()
+    ids = sorted(w["id"] for w in windows())
+    events = Events()
+    try:
+        os.kill(pid, 15)
+        events.wait(lambda e: e.get("event") == "integration.recovered", "integration.recovered", timeout=30)
+        failed = [e for e in events.poll() if e.get("event") == "integration.failed"]
+        recovered = [e for e in events.poll() if e.get("event") == "integration.recovered"]
+        if failed and failed[0]["seq"] > recovered[-1]["seq"]:
+            raise AssertionError("recovery was reported before the failure")
+    finally:
+        events.close()
+    new = wait_for(lambda: bus_owner(name), "a new portal owner", timeout=15)
+    if new == pid:
+        raise AssertionError("the portal was not restarted")
+    wait_for(lambda: all(v.get("state") == "available"
+                         for v in ctl("status")["integrations"].values()), "every integration", timeout=20)
+    if graphical_target_started() != target:
+        raise AssertionError("graphical-session.target restarted")
+    if sorted(w["id"] for w in windows()) != ids:
+        raise AssertionError("windows changed during the portal restart")
+    return f"portal pid {pid} -> {new}, {len(failed)} failure and {len(recovered)} recovery events"
+
+
+def satellite_pids():
+    pids = []
+    for exe in glob.glob("/proc/[0-9]*/exe"):
+        try:
+            if os.readlink(exe).endswith("/seaside-xwayland-satellite"):
+                pids.append(int(exe.split("/")[2]))
+        except OSError:
+            pass
+    return pids
+
+
+@check("recovery: a killed Xwayland bridge restarts for the next X11 client")
+def check_satellite_restart():
+    x11_connect()  # make sure the bridge is running
+    old = satellite_pids()
+    if not old:
+        raise AssertionError("the Xwayland bridge is not running after an X11 connection")
+    for pid in old:
+        os.kill(pid, 15)
+    wait_for(lambda: not set(old) & set(satellite_pids()), "the bridge to exit", timeout=10)
+    if not ctl("status").get("ready"):
+        raise AssertionError("session not ready after the bridge exited")
+    x11_connect()
+    new = satellite_pids()
+    if not new or set(new) & set(old):
+        raise AssertionError(f"bridge pids {old} -> {new}")
+    return f"bridge pid {old[0]} -> {new[0]}"
+
+
+@check("VT switch: the session survives leaving and returning to its console")
+def check_vt_switch():
+    with open("/sys/class/tty/tty0/active") as f:
+        home = f.read().strip()
+    if not home.startswith("tty"):
+        raise Skip(f"active console is {home}")
+    away = "2" if home != "tty2" else "3"
+    ids = sorted(w["id"] for w in windows())
+    proc = subprocess.run(["sudo", "-n", "chvt", away], capture_output=True, text=True, timeout=10)
+    if proc.returncode != 0:
+        raise Skip("sudo -n chvt is not available")
+    try:
+        time.sleep(1.5)
+    finally:
+        subprocess.run(["sudo", "-n", "chvt", home[3:]], check=True, timeout=10)
+    wait_for(lambda: all(o["hardware_cursor"] for o in ctl("outputs")["outputs"] if o["enabled"]),
+             "the hardware cursor to return", timeout=10)
+    if not ctl("status").get("ready"):
+        raise AssertionError("session not ready after returning")
+    if sorted(w["id"] for w in windows()) != ids:
+        raise AssertionError("windows changed across the VT switch")
+    before = render_counters()
+    ctl("workspace", "2"); ctl("workspace", str(WORK))
+    wait_for(lambda: sum(p for p, _ in render_counters().values()) > sum(p for p, _ in before.values()),
+             "frames after returning", timeout=5)
+    return f"{home} -> tty{away} -> {home}"
+
+
+@check("idle: the display sleeps after the idle timeout and a key wakes it")
+def check_idle_sleep():
+    minutes = ctl("settings")["idle"]["display_off_after_minutes"]
+    ctl("settings", "set", "idle.display_off_after_minutes", "1")
+    try:
+        def asleep():
+            outs = [o for o in ctl("outputs")["outputs"] if o["enabled"]]
+            return outs and all(o["power_state"] == "asleep" for o in outs)
+        wait_for(asleep, "the display to sleep", timeout=95, interval=1)
+        if not ctl("status").get("ready"):
+            raise AssertionError("session not ready while the display sleeps")
+        uinput("keys", chord(SHIFT))
+        wait_for(lambda: all(o["power_state"] == "awake" and o["hardware_cursor"]
+                             for o in ctl("outputs")["outputs"] if o["enabled"]),
+                 "the display to wake", timeout=10)
+    finally:
+        ctl("settings", "set", "idle.display_off_after_minutes", str(minutes))
+    return "slept and woke"
+
+
 # --- main ------------------------------------------------------------------------------
 
 def find_session():
@@ -419,27 +927,40 @@ def find_session():
         os.environ["WAYLAND_DISPLAY"] = os.path.basename(sockets[0])
 
 
+def foot_pids():
+    return set(subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "foot"],
+                              capture_output=True, text=True).stdout.split())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--input", action="store_true", help="also drive uinput devices (needs sudo -n)")
+    parser.add_argument("--disruptive", action="store_true",
+                        help="also restart helpers, switch VTs and let the display sleep (needs sudo -n)")
     args = parser.parse_args()
     for tool in ("seaside", "seasidectl", "foot", "grim"):
         if not shutil.which(tool):
             sys.exit(f"session-smoke: {tool} is not installed")
     find_session()
     state = {"windows": []}
+    users_terminals = foot_pids()
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="seaside-smoke-") as tmp:
         try:
-            check_version(); check_status(); check_outputs(); check_lists()
+            check_version(); check_status(); check_outputs(); check_lists(); check_permissions()
+            check_environment(); check_portals()
             check_window_states(state); check_tiling_ops(); check_workspaces(state)
-            check_background(state); check_capture(state, tmp); check_x11()
-            check_display_settings(); check_keybind(); check_events(); check_frames(state)
+            check_background(state); check_capture(state, tmp); check_capture_leaks(tmp); check_x11()
+            check_clipboard(); check_display_settings(); check_keybind(); check_events()
+            check_slow_subscriber(); check_frames(state)
             if args.input:
-                check_keyboard(state); check_pointer()
+                check_keyboard(state); check_pointer(); check_media_keys()
+            if args.disruptive:
+                check_portal_recovery(); check_satellite_restart(); check_vt_switch(); check_idle_sleep()
         finally:
             # Close the terminals this run opened, wherever they ended up.
-            subprocess.run(["pkill", "-f", "foot --title smoke-"], capture_output=True)
+            for pid in foot_pids() - users_terminals:
+                subprocess.run(["kill", pid], capture_output=True)
             ctl("workspace", "1", check=False)
     failed = [n for s, n in RESULTS if s == "FAIL"]
     skipped = sum(s == "SKIP" for s, _ in RESULTS)

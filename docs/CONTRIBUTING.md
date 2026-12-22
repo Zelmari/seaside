@@ -290,20 +290,42 @@ packaging/repo/publish /tmp/seaside-stage/seaside-*-x86_64.pkg.tar.zst
 
 ## Smoke-test an installed session
 
-`tools/session-smoke` checks a running, installed Seaside session in under
-a minute. Run it as the session's user from another shell, for example over
-SSH, while Seaside runs on a local console. It covers IPC status and
-integrations, outputs and the hardware cursor, window states, tiling
+`tools/session-smoke` checks a running, installed Seaside session. Run it
+as the session's user from another shell, for example over SSH, while Seaside
+runs on a local console. It prints one line per check and exits non-zero if
+any check fails. It opens its own terminals on workspaces 3 to 5, closes
+them afterwards, and restores every setting it changes.
+
+```sh
+tools/session-smoke                              # about 20 seconds
+tools/session-smoke --input                      # adds a virtual keyboard and mouse
+tools/session-smoke --input --disruptive         # adds recovery, VT and idle checks, about 90 seconds
+```
+
+The default run covers IPC status and integrations, outputs and the hardware
+cursor, private socket and X11 cookie permissions, the session environment
+seen by systemd user services, portal ownership, window states, tiling
 operations, workspaces and the scratchpad, background launches, window and
-output capture, an authorized X11 connection, night light, tearing and
-adaptive sync, keybindings, the event stream, and frame presentation. It
-needs `python3`. With `--input` and passwordless `sudo`, it also drives a
-virtual keyboard and a 500 Hz virtual mouse. It opens its own terminals on
-workspace 4 and restores every setting it changes.
+output capture, file descriptor and memory leaks over repeated captures, an
+authorized X11 connection, CLIPBOARD and PRIMARY transfers between X11 and
+Wayland, night light, tearing and adaptive sync, keybindings, event order and
+window lifecycle events, a stalled event subscriber, and frame presentation
+and tracing.
+
+`--input` needs passwordless `sudo` for `/dev/uinput`. It presses
+Super+Return, Super+F and Super+Shift+F, moves a 500 Hz mouse, and presses the
+volume and mute keys when there is a default audio output. `--disruptive`
+also needs passwordless `sudo`. It kills the screen-sharing portal and the
+Xwayland bridge and expects both to come back, switches to another console and
+back, and waits for the display to sleep after a one-minute idle timeout.
+Do not use the machine while it runs.
+
+The harness needs `python3`, and the packaged `seasidectl`, `foot`, `grim`,
+`wl-clipboard` and GTK 3, which the packages pull in.
 
 Before announcing a release, install it on clean Arch and CachyOS systems
 with the README's one-line installer, start `seaside` on the console, and
-run `tools/session-smoke --input`.
+run `tools/session-smoke --input --disruptive`.
 
 ## Build in a clean Arch chroot
 
