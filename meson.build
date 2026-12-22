@@ -2,7 +2,7 @@ project(
   'seaside',
   'c',
   'cpp',
-  version: '2.2.0',
+  version: '2.2.1',
   license: 'MIT',
   license_files: 'LICENSE',
   meson_version: '>=1.3.0',
