@@ -237,25 +237,44 @@ run `packaging/ubuntu/build-package build OUTPUT_DIRECTORY`. For a release,
 provide the runtime backports from `packaging/ubuntu/prepare-runtime` alongside
 the Seaside package.
 
-## Publish the Arch package repository
+## Publish a release
 
-The one-line installer in the README adds the signed `[seaside]` pacman
-repository. That repository is the GitHub release tagged `repo`, which holds
-only the newest package. For each release, build the package in a clean,
-current Arch container so it links the libraries Arch ships today. Then sign
-and upload it:
+Releases are built and published by GitHub Actions
+(`.github/workflows/release.yml`), so any computer that can push a tag can
+make one. Set the version in `meson.build` and `packaging/aur/PKGBUILD`,
+commit, then push a matching tag:
+
+```sh
+git tag -a v2.2.0 -m "Seaside 2.2.0" && git push origin v2.2.0
+```
+
+The workflow checks that the tag matches `meson.build`. It builds the Arch,
+Fedora 45 and Ubuntu 26.04 packages from the tag in clean containers, so they
+link current libraries. It creates the GitHub release with `SHA256SUMS`, then
+signs the Arch package into the `[seaside]` pacman repository. To write the
+release notes yourself, draft a release for the tag before pushing it; the
+workflow adds the packages to it. Otherwise it generates notes from the
+commits.
+
+To test the workflow without touching the real release or repository, run it
+from the Actions tab ("Run workflow") with test names, for example
+`release_tag: ci-test` and `repo_release: repo-ci-test`. Delete both releases
+and tags afterwards.
+
+The `[seaside]` repository is the GitHub release tagged `repo`, and it holds
+only the newest package. Its signing key is the repository secret
+`SEASIDE_REPO_SIGNING_KEY`. The key's fingerprint is pinned in `install.sh`,
+and its public half is `packaging/repo/seaside-repo.asc`. Keep an offline
+backup of the secret key: GitHub secrets cannot be read back.
+
+To publish by hand instead, with the key in `~/.local/share/seaside-repo/gnupg`
+(or `SEASIDE_REPO_GNUPGHOME`):
 
 ```sh
 packaging/prepare-source /tmp/seaside-stage
 sudo packaging/repo/build-package /tmp/seaside-stage
 packaging/repo/publish /tmp/seaside-stage/seaside-*-x86_64.pkg.tar.zst
 ```
-
-To rebuild the same source against newer libraries, pass a new pkgrel, for
-example `build-package /tmp/seaside-stage 2`. `publish` needs a logged-in `gh`
-and the signing key in `~/.local/share/seaside-repo/gnupg`; set
-`SEASIDE_REPO_GNUPGHOME` to use another location. The key's fingerprint is
-pinned in `install.sh`, and its public half is `packaging/repo/seaside-repo.asc`.
 
 ## Smoke-test an installed session
 
