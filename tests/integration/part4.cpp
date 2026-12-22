@@ -6099,6 +6099,12 @@ bool run_x11_automation(const Fixture &fixture, const char *bridge, const char *
         REQUIRE(click(6 + i, 7));
         const auto expected = "pointer-button 1 release " + std::to_string(6 + i) + " 7";
         REQUIRE(wait([&] { return target.last("pointer-button") == expected; }));
+        // The seats closed before this one still exist, but must leave the window alone.
+        for (int step = 0; step < 30; ++step) {
+            REQUIRE(connection.pump(typist));
+            REQUIRE(request("automation.move", pointer(20 + step, 10 + i)));
+            REQUIRE(connection.pump(typist));
+        }
         automation.disconnect(owner);
     }
     REQUIRE(wait([&] { return reply(target, "devices", "devices") == devices; },

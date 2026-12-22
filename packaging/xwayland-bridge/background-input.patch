@@ -87,7 +87,7 @@
                      let status = xwayland_exit_code(&mut quit_rx);
 --- /dev/null
 +++ b/src/server/automation.rs
-@@ -0,0 +1,897 @@
+@@ -0,0 +1,899 @@
 +//! Seats that Seaside creates to send input to an X11 window in the background.
 +//!
 +//! Xwayland gives every seat after the first its own pair of master devices, so such a seat has
@@ -778,7 +778,7 @@
 +        seat.points.clear();
 +        seat.position = None;
 +        let Some(window) = seat.pointer.take() else {
-+            return self.disengage(entity);
++            return self.disengage();
 +        };
 +        if let (Some(surface), Ok(pointer)) = (
 +            self.server_surface(window),
@@ -789,7 +789,7 @@
 +                pointer.frame();
 +            }
 +        }
-+        self.disengage(entity);
++        self.disengage();
 +    }
 +
 +    fn leave_keyboard(&mut self, entity: Entity, serial: u32) {
@@ -806,13 +806,15 @@
 +            self.connection
 +                .focus_device(devices.keyboard, x::WINDOW_NONE);
 +        }
-+        self.disengage(entity);
++        self.disengage();
 +    }
 +
-+    /// Gives the windows their own input shape back once the seat has left them all.
-+    fn disengage(&mut self, entity: Entity) {
-+        let seat = &self.automation.seats[&entity];
-+        if seat.pointer.is_some() || seat.keyboard.is_some() || self.automation.isolated.is_empty()
++    /// Gives the windows their own input shape back once no seat is in any.
++    fn disengage(&mut self) {
++        // A closed seat stays for a while and must not undo this for the next one.
++        let mut seats = self.automation.seats.values();
++        if seats.any(|s| s.pointer.is_some() || s.keyboard.is_some())
++            || self.automation.isolated.is_empty()
 +        {
 +            return;
 +        }
