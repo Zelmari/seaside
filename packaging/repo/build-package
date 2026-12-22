@@ -12,12 +12,13 @@ fi
 stage=$(realpath -- "$1")
 pkgrel=${2:-}
 if [[ -n $pkgrel ]]; then sed -i "s/^pkgrel=.*/pkgrel=$pkgrel/" "$stage/PKGBUILD"; fi
-podman run --rm -v "$stage:/pkg:Z" docker.io/library/archlinux:latest bash -euo pipefail -c '
+owner=$(stat -c %u:%g -- "$stage")
+podman run --rm -e OWNER="$owner" -v "$stage:/pkg:Z" docker.io/library/archlinux:latest bash -euo pipefail -c '
     pacman -Syu --noconfirm --needed base-devel git >/dev/null
     cd /pkg && source PKGBUILD
     pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}" >/dev/null
     useradd -m builder && chown -R builder /pkg
     su builder -c "cd /pkg && MAKEFLAGS=-j\$(nproc) makepkg --noconfirm"
-    chown -R --reference=/pkg/.. /pkg 2>/dev/null || true
+    chown -R "$OWNER" /pkg
 '
 ls -l "$stage"/*.pkg.tar.zst

@@ -6,8 +6,12 @@ configuration, and the `seasidectl` command-line client. Dwindle is the default
 tiling layout. Scrolling columns are also available. You can add your own
 Wayland panel or keep the default empty desktop.
 
-The release page provides x86-64 packages for Arch Linux, Ubuntu 26.04 LTS,
-and Fedora 45. An Arch VirtualBox guest has
+On Arch Linux and CachyOS, Seaside installs with
+[one command](#install-or-upgrade-on-arch) and then updates through `pacman -Syu`.
+The [latest release](https://github.com/Zelmari/seaside/releases/latest) also
+provides x86-64 packages for Ubuntu 26.04 LTS and Fedora 45. Each release is
+installed on fresh, minimal Arch Linux and CachyOS systems with that command
+and checked with `tools/session-smoke`. An Arch VirtualBox guest has
 verified TTY startup, two-display window management, fullscreen pointer-lock
 recovery, hidden-workspace automation, virtual display power, and portal
 capture.
