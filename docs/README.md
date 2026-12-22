@@ -5,7 +5,7 @@ session. Find detailed workflows and support status below.
 
 ## Using Seaside
 
-- [Install on Arch](user-guide.md#install-on-arch) and [start or exit a session](user-guide.md#start-and-exit).
+- [Install Seaside](user-guide.md#install) and [start or exit a session](user-guide.md#start-and-exit).
 - [Configure settings and shortcuts](user-guide.md#configure-seaside) or open the [example configuration](config.example.toml).
 - [Control the session with `seasidectl`](user-guide.md#control-the-session).
 - [Use X11 apps, audio, and screen sharing](user-guide.md#use-applications-and-sharing).

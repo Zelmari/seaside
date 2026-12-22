@@ -1,114 +1,155 @@
 # Seaside
 
-Seaside is a Wayland compositor for Linux. It starts from a logged-in
-Linux console and provides tiling or floating windows, workspaces, live TOML
-configuration, and the `seasidectl` command-line client. Dwindle is the default
-tiling layout. Scrolling columns are also available. You can add your own
-Wayland panel or keep the default empty desktop.
+A tiling-first Wayland compositor for Linux. Seaside starts from a text
+console and gives you tiling or floating windows, workspaces, a scrolling
+layout, live TOML configuration, and a command-line control client,
+`seasidectl`.
 
-On Arch Linux and CachyOS, Seaside installs with
-[one command](#install-or-upgrade-on-arch) and then updates through `pacman -Syu`.
-The [latest release](https://github.com/Zelmari/seaside/releases/latest) also
-provides x86-64 packages for Ubuntu 26.04 LTS and Fedora 45. Each release is
-installed on fresh, minimal Arch Linux and CachyOS systems with that command
-and checked with `tools/session-smoke`. An Arch VirtualBox guest has
-verified TTY startup, two-display window management, fullscreen pointer-lock
-recovery, hidden-workspace automation, virtual display power, and portal
-capture.
-Native AMD display, gaming, and application compatibility checks are still
-open. [Verification and support status](Specification/PUBLIC_DOCUMENTATION.md)
+![Seaside with Neovim, btop and terminals tiled on one workspace](docs/assets/hero.png)
 
-## Install or upgrade on Arch
+## Install
 
-On x86-64 Arch Linux or CachyOS, log in on a text console (TTY) as your
-normal user and type:
+On a text console (TTY), logged in as your normal user, type:
 
-```bash
+```sh
 curl -L zelmari.github.io/seaside/i | bash
 ```
 
-Press Enter at each question to accept the default, then type `seaside` to
-start it. The same installer is also at
-`https://raw.githubusercontent.com/Zelmari/seaside/main/install.sh`.
+Then type `seaside` to start it. Press **Super+Enter** for a terminal.
 
-The installer trusts the Seaside signing key (`B90D 4100 5E21 3581 8C77  D98A E587 B092 6ADC 2DA8`), adds the signed `[seaside]` repository to `/etc/pacman.conf`, and installs Seaside with a system upgrade. After that, Seaside updates with the rest of the system through `sudo pacman -Syu`. To remove it, run `sudo pacman -R seaside` and delete the `[seaside]` block from `/etc/pacman.conf`. [Installer source](install.sh)
+This works on x86-64 **Arch Linux**, **CachyOS**, **Ubuntu 26.04 LTS** and
+**Fedora 45**. On Arch and CachyOS, Seaside then updates with the rest of the
+system through `sudo pacman -Syu`. On Ubuntu and Fedora, run the same command
+again to update. On Fedora's default console, start it with
+`kmscon-launch-gui seaside`.
 
-To install one release by hand instead, download `seaside-*-x86_64.pkg.tar.zst` and `SHA256SUMS` from the [latest release](https://github.com/Zelmari/seaside/releases/latest), check the package with `sha256sum --check --ignore-missing SHA256SUMS`, and install it with `sudo pacman -U`.
+![The installer finishing on Arch Linux](docs/assets/install.png)
 
-After upgrading, save your work, run `seasidectl exit`, and start `seaside`
-again from the TTY to use the new version. Pacman keeps your user configuration.
-[Release notes](https://github.com/Zelmari/seaside/releases) ·
-[System requirements](Specification/USER_GUIDE.md#install-on-arch) ·
-[Build from source](Specification/USER_GUIDE.md#build-and-install-from-source)
+The installer verifies what it downloads. Arch and CachyOS use a signed pacman
+repository, and Ubuntu and Fedora packages are checked against the release's
+checksums. [What the installer does, manual install and uninstall](docs/user-guide.md#install)
 
-## Install or upgrade on Ubuntu or Fedora
+## Features
 
-Download the package for your distribution and `SHA256SUMS` from the same
-[release](https://github.com/Zelmari/seaside/releases/latest). On Ubuntu,
-also download the release's `grim` and `xdg-desktop-portal-wlr` backports.
-In the download directory, verify the files and run the command for your
-distribution.
+**Tiling that stays out of the way.** New windows split the focused tile
+(dwindle). Move focus and windows with the arrow keys, and maximize or close
+them from the keyboard.
 
-```sh
-sha256sum --check --strict --ignore-missing SHA256SUMS
-# Ubuntu 26.04 LTS
-sudo apt install ./seaside_*_amd64.deb ./grim_*_amd64.deb ./xdg-desktop-portal-wlr_*_amd64.deb
-# Fedora 45
-sudo dnf install ./seaside-*.fc45.x86_64.rpm
+![Opening, moving and closing tiled terminals](docs/assets/tiling.gif)
+
+**Workspaces.** Ten of them, switched with **Super+1…0** and shared out
+between your monitors. Send the focused
+window to another workspace with **Super+Shift+number**.
+
+![Switching workspaces and moving a window between them](docs/assets/workspaces.gif)
+
+**Floating windows when you want them.** **Super+D** floats the focused
+window. Hold **Super** and drag to move it, or drag with the right button to
+resize it.
+
+![Floating a window and dragging it with Super and the mouse](docs/assets/floating.gif)
+
+**Scrolling columns.** Set `layout = "scrolling"` to lay windows out in an
+endless row of columns instead of splitting the screen.
+
+![The scrolling layout moving focus across columns](docs/assets/scrolling.gif)
+
+**And also:**
+
+- Live configuration: save `~/.config/seaside/config.toml` and changes apply
+  at once. A broken file keeps the last good settings and shows an error.
+- `seasidectl` for scripting: inspect and move windows and workspaces, list
+  outputs, change settings and shortcuts, follow live events, and save window
+  screenshots.
+- An application launcher (Wofi) on **Super+Space**, and region or full-screen
+  screenshots on **Super+S** and **Super+Shift+S**.
+- X11 apps through Xwayland, screen sharing and screenshots through the
+  desktop portals, and media keys through PipeWire and MPRIS.
+- Low-latency input, tearing for fullscreen games, adaptive sync, night light,
+  multiple monitors, a scratchpad, pinned and always-on-top windows, and
+  background blur.
+- Works with your own Wayland panel, launcher and notifications, or none at all.
+
+![The Wofi launcher over tiled windows](docs/assets/launcher.png)
+
+## Getting started
+
+Start Seaside by typing `seaside` on a text console. **Super** is usually the
+Windows key.
+
+| Shortcut | Action |
+|---|---|
+| Super+Enter | Open a terminal (`foot`) |
+| Super+Space | Open the application launcher |
+| Super+Q | Close the focused window |
+| Super+arrow keys | Move focus |
+| Super+Shift+arrow keys | Move the focused window |
+| Super+1…9, 0 | Switch workspace |
+| Super+Shift+1…9, 0 | Move the focused window to a workspace |
+| Super+D | Toggle tiling or floating for the focused window |
+| Super+F / Super+Shift+F | Maximize / fullscreen |
+| Super+P | Pin the focused window to every workspace |
+| Super+\` | Show or hide the scratchpad |
+| Super+S / Super+Shift+S | Screenshot a region / the whole desktop |
+| Alt+Tab | Cycle recently used windows |
+| Super+drag | Move (left button) or resize (right button) |
+| Super+Shift+E | Exit to the console |
+
+Run `seasidectl exit` or press **Super+Shift+E** to return to the console.
+In VirtualBox with 3D acceleration off, start it with
+`WLR_RENDERER=pixman seaside`. [All shortcuts](docs/user-guide.md#default-shortcuts) ·
+[Starting and exiting](docs/user-guide.md#start-and-exit)
+
+## Configuration
+
+The first start writes a commented `~/.config/seaside/config.toml`. For
+example:
+
+```toml
+[wallpaper]
+path = "/home/you/Pictures/wallpaper.png"
+
+[window]
+layout = "dwindle"          # or "scrolling"
+gaps_outer = 16
+gaps_inner = 8
+border_width = 2
+titlebars = true
+
+[render.blur]
+enabled = true
+
+[keybinds]
+"Super+B" = "exec firefox"
 ```
 
-On Fedora's KMS console, start Seaside with `kmscon-launch-gui seaside`.
-[Console and renderer setup](Specification/USER_GUIDE.md#start-and-exit)
+[Configuration guide](docs/user-guide.md#configure-seaside) ·
+[Every option, with comments](docs/config.example.toml)
 
-## Start a session
+## Documentation
 
-1. Log into an active Linux virtual console (TTY) as your normal user and
-   run `seaside` in the foreground. The default desktop is black with no
-   windows. Press **Super+Enter** to open the `foot` terminal. **Super** is
-   usually the Windows or Meta key.
-2. Edit the generated `~/.config/seaside/config.toml` to change settings and
-   shortcuts, or run `seasidectl status` in `foot` to inspect the session.
-   Run `seasidectl exit` in `foot` to return to the original console.
-   [Configuration and shortcuts](Specification/USER_GUIDE.md#configure-seaside) · [Command reference](Specification/USER_GUIDE.md#control-the-session)
+- [User guide](docs/user-guide.md): installing, configuring, `seasidectl`,
+  applications and screen sharing, troubleshooting
+- [Verification and support](docs/support.md): what is tested, and where
+- [Contributing](docs/CONTRIBUTING.md): building, tests, benchmarks and releases
+- [Release notes](https://github.com/Zelmari/seaside/releases)
 
-In VirtualBox with 3D acceleration disabled, launch with
-`WLR_RENDERER=pixman seaside`. [Startup help](Specification/USER_GUIDE.md#start-and-exit)
+## Building from source
 
-## Benchmarks
+```sh
+git clone https://github.com/Zelmari/seaside.git
+cd seaside
+tools/prepare-xwayland-bridge
+meson setup build
+meson compile -C build
+meson test -C build
+```
 
-The `seaside-bench-*` programs measure CPU cost and event counts of
-compositor paths in a headless session. They do not measure display latency,
-which needs real hardware. After a build, run `tools/bench --build-dir build`,
-or compare two builds with
-`tools/bench --baseline build-main --candidate build`.
-[Benchmark contract](Specification/CONTRIBUTING.md#benchmarks)
+The [contributor guide](docs/CONTRIBUTING.md#build-and-test) lists the build
+dependencies, how to run the tests, and how to build Arch, Fedora and Ubuntu
+packages.
 
-Results on a 32-thread WSL2 machine with no GPU, against Seaside 1.4.0.
-Counts are exact; timings are medians of 7 rounds.
+## License
 
-| Path | 1.4.0 | Now |
-|---|---|---|
-| Input waiting while a frame is built, time to reach the client | 264 µs | 4 µs |
-| Tearing frames kept when the pointer is locked (out of 600) | 10 | 599 |
-| Tearing frames kept while the cursor moves (out of 600) | 0 | 400 |
-| Fullscreen games without a tearing hint torn under `tearing = "always"` (out of 600) | 0 | 600 |
-| Render passes for a cursor-only frame | 1 | 0 |
-| Hit-tests per confined pointer motion | 4 | 2 |
-| Empty `wl_pointer.frame` events per fullscreen commit | 2 | 0 |
-| Layout passes per window-move report | 1 | 0.05 |
-| Blocking commits for 8 fullscreen enter/leave cycles with adaptive sync | 16 | 0 |
-| Resize configures to other windows per fullscreen transition | 7 | 0 |
-| Layout passes when a notification appears and goes over a fullscreen game | 3 | 0 |
-| Time one IPC client holds the event loop per turn (median) | 490 µs | 244 µs |
-| Window capture tick at 500 Hz | 16 ms | 2 ms |
-| Scanout-format switch for a fullscreen client at 60 Hz | 465 ms | 96 ms |
-
-## Find what you need
-
-- [Troubleshoot startup, output, or capture](Specification/USER_GUIDE.md#troubleshoot)
-- [Use X11 apps, audio, and screen sharing](Specification/USER_GUIDE.md#use-applications-and-sharing)
-- [Build, test, and contribute](Specification/CONTRIBUTING.md)
-- [Development handoffs and native checklist](Specification/README.md)
-
-Seaside is licensed under the [MIT License](LICENSE). Third-party dependencies
-retain their own licences.
+Seaside is licensed under the [MIT License](LICENSE). Bundled and third-party
+components keep their own licenses.

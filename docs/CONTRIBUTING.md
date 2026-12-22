@@ -29,7 +29,7 @@ Use `meson setup --reconfigure build` when changing
 options in an existing build directory. Meson resolves system dependencies
 locally and uses `wrap_mode=nodownload`. The Arch package and the Ubuntu
 source installation below install the default wallpaper and portal
-configuration. [Install and run on Arch](user-guide.md#install-on-arch)
+configuration. [Install Seaside](user-guide.md#install)
 
 The compositor and its fixtures link a private wlroots 0.20.2 with the scene
 transform-feedback patch in `subprojects/packagefiles`. Meson verifies and
@@ -147,6 +147,28 @@ a `none` metric is shown as `info` and never fails a comparison. Use
 `--format markdown` for pull request descriptions and `--fail-on-worse` to
 exit with status 1 on any regression. A crash, timeout or malformed line is
 reported and gives exit status 2. `tools/bench --help` lists every option.
+
+The benchmarks measure CPU cost and event counts of compositor paths in a
+headless session. They do not measure display latency, which needs real
+hardware. These results come from a 32-thread WSL2 machine with no GPU, for
+Seaside 2.0 against 1.4.0. Counts are exact; timings are medians of 7 rounds.
+
+| Path | 1.4.0 | 2.0 |
+|---|---|---|
+| Input waiting while a frame is built, time to reach the client | 264 µs | 4 µs |
+| Tearing frames kept when the pointer is locked (out of 600) | 10 | 599 |
+| Tearing frames kept while the cursor moves (out of 600) | 0 | 400 |
+| Fullscreen games without a tearing hint torn under `tearing = "always"` (out of 600) | 0 | 600 |
+| Render passes for a cursor-only frame | 1 | 0 |
+| Hit-tests per confined pointer motion | 4 | 2 |
+| Empty `wl_pointer.frame` events per fullscreen commit | 2 | 0 |
+| Layout passes per window-move report | 1 | 0.05 |
+| Blocking commits for 8 fullscreen enter/leave cycles with adaptive sync | 16 | 0 |
+| Resize configures to other windows per fullscreen transition | 7 | 0 |
+| Layout passes when a notification appears and goes over a fullscreen game | 3 | 0 |
+| Time one IPC client holds the event loop per turn (median) | 490 µs | 244 µs |
+| Window capture tick at 500 Hz | 16 ms | 2 ms |
+| Scanout-format switch for a fullscreen client at 60 Hz | 465 ms | 96 ms |
 
 ## Build and install on Fedora 45
 

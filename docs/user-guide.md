@@ -4,32 +4,65 @@ Start with the [project README](../README.md) for a short first-session guide
 and the [verification and support status](support.md) for the
 currently tested environments.
 
-## Install on Arch
+## Install
 
-Use an up-to-date x86-64 Arch Linux system with a normal local login managed
-by systemd and a graphics driver that exposes a working hardware cursor plane
-for your output. The package uses Arch's PipeWire audio stack, desktop portal
-services, and `foot`. The package manager resolves the runtime dependencies,
-including polkit for logind VT switching and RealtimeKit for PipeWire's audio
-and capture scheduling. Set up any Wi-Fi connection in Arch before installing
-Seaside. The package leaves networking to the operating system.
+Seaside runs on x86-64 Arch Linux, CachyOS, Ubuntu 26.04 LTS and Fedora 45.
+It needs a normal local login managed by systemd and a graphics driver that
+exposes a working hardware cursor plane for your output. The packages pull in
+PipeWire audio, the desktop portals, `foot`, Wofi and the other runtime
+dependencies. Set up networking before installing; Seaside leaves it to the
+operating system.
 
-### Install a supplied package
+### Install with one command
 
-If you received an Arch package archive and its published SHA-256 checksum,
-compare the checksum first. In the commands below, replace the sample filename
-with the exact archive you received. `pacman -U` installs or upgrades Seaside
-from that file.
+Log in on a text console (TTY) as your normal user and type:
 
 ```sh
-sha256sum ./seaside-example-x86_64.pkg.tar.zst
-sudo pacman -U ./seaside-example-x86_64.pkg.tar.zst
+curl -L zelmari.github.io/seaside/i | bash
 ```
 
-Run `pacman -Q seaside` for the installed version and `pacman -Ql seaside`
-for the installed files. To uninstall Seaside, run `sudo pacman -R seaside`.
-Your config and state are in your home directory, outside the package's files.
-[pacman manual](https://man.archlinux.org/man/pacman.8.en)
+The address serves [`install.sh`](../install.sh), which is also at
+`https://raw.githubusercontent.com/Zelmari/seaside/main/install.sh`. Answer
+the package manager's questions, or press Enter to accept the defaults. The
+installer detects your distribution:
+
+- **Arch Linux and CachyOS:** it trusts the Seaside signing key
+  (`B90D 4100 5E21 3581 8C77  D98A E587 B092 6ADC 2DA8`), adds the signed
+  `[seaside]` repository to `/etc/pacman.conf`, and installs Seaside with a
+  system upgrade. Seaside then updates with the rest of the system through
+  `sudo pacman -Syu`.
+- **Ubuntu 26.04 LTS and Fedora 45:** it downloads the latest release's
+  packages, checks them against the release's `SHA256SUMS`, and installs them
+  with `apt` or `dnf`. On Ubuntu this includes the release's `grim` and
+  `xdg-desktop-portal-wlr` backports. Run the same command again to update.
+
+Running the installer again is always safe. After an update, save your work,
+run `seasidectl exit`, and start `seaside` again to use the new version. Your
+configuration in your home directory is kept.
+
+### Install a release by hand
+
+Download your distribution's package and `SHA256SUMS` from the
+[latest release](https://github.com/Zelmari/seaside/releases/latest). On
+Ubuntu, also download the release's `grim` and `xdg-desktop-portal-wlr`
+packages. In the download directory, check the files and install them:
+
+```sh
+sha256sum --check --strict --ignore-missing SHA256SUMS
+# Arch Linux or CachyOS
+sudo pacman -U ./seaside-*-x86_64.pkg.tar.zst
+# Ubuntu 26.04 LTS
+sudo apt install ./seaside_*_amd64.deb ./grim_*_amd64.deb ./xdg-desktop-portal-wlr_*_amd64.deb
+# Fedora 45
+sudo dnf install ./seaside-*.fc45.x86_64.rpm
+```
+
+### Uninstall
+
+Remove the package with `sudo pacman -R seaside`, `sudo apt remove seaside`
+or `sudo dnf remove seaside`. On Arch and CachyOS, also delete the
+`[seaside]` block from `/etc/pacman.conf`. Your configuration and state stay
+in `~/.config/seaside` and `~/.local/state/seaside` until you delete them.
 
 ### Build and install from source
 

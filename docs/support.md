@@ -1,15 +1,18 @@
 # Verification and support
 
-Seaside targets Arch Linux on a logged-in local console. Native release
+Seaside targets Arch Linux and CachyOS on a logged-in local console, with
+packages for Ubuntu 26.04 LTS and Fedora 45. Native release
 qualification uses AMD graphics on physical hardware. A participating output
 needs a driver that can put the cursor on a hardware plane. The native release
-checks remain open. [Install prerequisites](user-guide.md#install-on-arch) · [Native hardware checks](#native-hardware-checks)
+checks remain open. [Install prerequisites](user-guide.md#install) · [Native hardware checks](#native-hardware-checks)
 
 ## Tested environments
 
 | Environment | Evidence recorded | Release context |
 |---|---|---|
 | Arch development builds | Unit tests and real clients on offscreen Wayland outputs. Coverage includes configuration, layouts, IPC, sharing, layer-shell, idle inhibition, and trace export. | The source-tree fixtures exercise software behavior. |
+| Fresh minimal Arch Linux and CachyOS guests | Each release is installed with the [one-line installer](user-guide.md#install-with-one-command) on a clean system with a zsh login and checked with `tools/session-smoke --input`: IPC, outputs, window states, tiling, workspaces, scratchpad, capture, X11, display settings, bindings, events, frame tracing, and real keyboard and 500 Hz pointer input. | Covers the published packages and installer on VirtualBox. |
+| Ubuntu 26.04 LTS and Fedora 45 containers | The one-line installer downloads, verifies and installs the latest release with all dependencies. | Package installation only; sessions on these distributions are not yet started in CI. |
 | Arch VirtualBox guest | Real TTY start and exit, virtual cursor placement, application/workspace behavior, portal capture and audio routing with test clients, live config, display sleep and wake, and service recovery. The guest uses `vmwgfx` with the Pixman renderer. | Coverage is scoped to the virtual device and the cases recorded in the guest reports. |
 | Disposable Arch package-test guest | The installed release candidate package passed first use, VT return, media keys and playback, monitor and chosen-window capture, X11 restart, bounded stability, and package reinstall and removal. | The independently rebuilt candidate is ready for native testing. |
 | Native Arch with AMD graphics | Test actions and the read-only display collector are available. | Real AMD renderer and cursor paths, DMA-BUF and explicit sync, scanout, VRR and tearing, night light, mixed outputs and hotplug, suspend/resume, physical audio and input, Steam/Proton, and OBS/Discord compatibility remain [open](#native-hardware-checks). |
