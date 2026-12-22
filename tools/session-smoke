@@ -284,7 +284,17 @@ def check_x11():
     return x11_connect()
 
 
-def x11_connect():
+@check("X11: the active window leaves an app when a Wayland window has the focus")
+def check_x11_active_window(state):
+    ctl("workspace", str(WORK))
+    wait_for(lambda: ctl("focus").get("window_id") in state["windows"], "a Wayland terminal to take focus")
+    root, active = x11_connect(active_window=True)
+    # Wine 10 and later ignore None, so games would go on as if they had the focus.
+    if active != root:
+        raise AssertionError(f"_NET_ACTIVE_WINDOW is {active:#x}, not the root window {root:#x}")
+
+
+def x11_connect(active_window=False):
     sockets = sorted(glob.glob("/tmp/.X11-unix/X*"))
     auths = sorted(glob.glob(f"{os.environ['XDG_RUNTIME_DIR']}/seaside-xauth-*"), key=os.path.getmtime)
     if not sockets or not auths:
@@ -310,9 +320,19 @@ def x11_connect():
         s.settimeout(15)  # the bridge starts Xwayland on the first connection
         s.connect(sockets[0])
         s.sendall(req)
-        reply = s.recv(8)
-    if not reply or reply[0] != 1:
-        raise AssertionError(f"X11 setup refused (status {reply[:1]!r})")
+        reply = s.recv(8, socket.MSG_WAITALL)
+        if not reply or reply[0] != 1:
+            raise AssertionError(f"X11 setup refused (status {reply[:1]!r})")
+        if active_window:
+            setup = s.recv(4 * struct.unpack("<H", reply[6:8])[0], socket.MSG_WAITALL)
+            vendor, formats = struct.unpack("<H", setup[16:18])[0], setup[21]
+            root, = struct.unpack_from("<I", setup, 32 + vendor + -vendor % 4 + 8 * formats)
+            atom = b"_NET_ACTIVE_WINDOW"
+            s.sendall(struct.pack("<BBHHxx", 16, 1, 2 + len(pad(atom)) // 4, len(atom)) + pad(atom))
+            atom_id, = struct.unpack("<8xI20x", s.recv(32, socket.MSG_WAITALL))
+            s.sendall(struct.pack("<BBHIIIII", 20, 0, 6, root, atom_id, 33, 0, 1))
+            reply = s.recv(36, socket.MSG_WAITALL)
+            return root, struct.unpack("<I", reply[32:])[0] if len(reply) == 36 else 0
     return f"{os.path.basename(sockets[0])} accepted the connection"
 
 
@@ -984,7 +1004,8 @@ def main():
             check_version(); check_status(); check_outputs(); check_lists(); check_permissions()
             check_environment(); check_portals()
             check_window_states(state); check_tiling_ops(); check_workspaces(state)
-            check_background(state); check_capture(state, tmp); check_capture_leaks(tmp); check_x11()
+            check_background(state); check_capture(state, tmp); check_capture_leaks(tmp)
+            check_x11(); check_x11_active_window(state)
             check_clipboard(); check_display_settings(); check_keybind(); check_events()
             check_slow_subscriber(); check_frames(state)
             if args.input:

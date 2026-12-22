@@ -1,0 +1,44 @@
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -284,7 +284,7 @@ impl XState {
+             .unwrap();
+ 
+         self.set_root_property(self.atoms.wm_check, x::ATOM_WINDOW, &[self.wm_window]);
+-        self.set_root_property(self.atoms.active_win, x::ATOM_WINDOW, &[x::Window::none()]);
++        self.set_root_property(self.atoms.active_win, x::ATOM_WINDOW, &[self.root]);
+         self.set_root_property(
+             self.atoms.supported,
+             x::ATOM_ATOM,
+@@ -1388,12 +1388,17 @@ impl XConnection for RealConnection {
+             debug!("SetInputFocus failed ({window:?}: {e:?})");
+             return;
+         }
++        // Name the root window when no X11 window has the focus. Wine 10 and later ignore an
++        // active window of None and keep their foreground window, so games would never learn
++        // that the focus went to a Wayland window or to an empty workspace.
++        let root = self.root_window();
++        let active = if window.is_none() { root } else { window };
+         if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+             mode: x::PropMode::Replace,
+-            window: self.root_window(),
++            window: root,
+             property: self.atoms.active_win,
+             r#type: x::ATOM_WINDOW,
+-            data: &[window],
++            data: &[active],
+         }) {
+             debug!("ChangeProperty failed ({window:?}: {e:?})");
+         }
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -942,7 +942,9 @@ fn input_focus() {
+             long_length: 1,
+         });
+ 
+-        assert_eq!(&[win], reply.value::<x::Window>());
++        // Wine ignores an active window of None, see focus_window.
++        let active = if win.is_none() { connection.root } else { win };
++        assert_eq!(&[active], reply.value::<x::Window>());
+     };
+ 
+     let mut create_win = || {
