@@ -9,10 +9,10 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
-#include <fstream>
 #include <limits.h>
 #include <poll.h>
 #include <spawn.h>
@@ -186,6 +186,28 @@ std::string private_bridge_path() {
 }
 
 using EventSource = std::unique_ptr<wl_event_source, decltype(&wl_event_source_remove)>;
+// The theme's directory in a cursor search path. Another part of a theme, such
+// as its icons, may be installed in an earlier one.
+std::filesystem::path find_cursor_theme(std::string_view path, std::string_view theme) {
+    std::filesystem::path without_cursors;
+    while (!path.empty()) {
+        const auto end = std::min(path.find(':'), path.size());
+        std::string root(path.substr(0, end));
+        path.remove_prefix(std::min(end + 1, path.size()));
+        if (const char *home = std::getenv("HOME"); home && root.starts_with("~/")) {
+            root.replace(0, 1, home);
+        }
+        std::error_code error;
+        const auto directory = std::filesystem::absolute(root, error) / theme;
+        if (std::filesystem::is_directory(directory / "cursors", error)) {
+            return directory;
+        }
+        if (without_cursors.empty() && std::filesystem::exists(directory / "index.theme", error)) {
+            without_cursors = directory;
+        }
+    }
+    return without_cursors;
+}
 } // namespace
 
 struct Satellite::Impl {
@@ -197,8 +219,9 @@ struct Satellite::Impl {
     OwnedPath lock;
     OwnedPath file_socket;
     OwnedPath authority;
-    // Holds only the "default" theme that the bridge reads.
+    // Holds only the "default" theme that the bridge reads before the others.
     std::string cursor_directory;
+    std::string cursor_path;
     Fd lock_file;
     Fd local;
     Fd abstract;
@@ -304,7 +327,8 @@ struct Satellite::Impl {
 
     // The bridge draws the pointer over the X11 root and over windows without
     // their own. Its cursor library ignores XCURSOR_THEME and loads "default",
-    // so put a default that inherits the chosen theme first in its search path.
+    // so put the chosen theme first in its search path under that name. A link
+    // works for any theme name, unlike a list of inherited themes.
     void set_cursor(std::string_view theme, int size) {
         if (cursor_directory.empty()) {
             const std::filesystem::path file(authority.path);
@@ -313,21 +337,24 @@ struct Satellite::Impl {
             cursor_directory = file.parent_path() / name;
             const auto path = std::ranges::find_if(
                 environment, [](const auto &item) { return item.starts_with("XCURSOR_PATH="); });
-            if (path == environment.end()) {
-                environment.push_back("XCURSOR_PATH=" + cursor_directory +
-                                      ":~/.local/share/icons:~/.icons:/usr/share/icons:"
-                                      "/usr/share/pixmaps");
+            if (path != environment.end()) {
+                cursor_path = path->substr(path->find('=') + 1);
+                environment.erase(path);
             } else {
-                path->insert(path->find('=') + 1, cursor_directory + ":");
+                const char *data = std::getenv("XDG_DATA_HOME");
+                cursor_path = std::string(data && *data == '/' ? data : "~/.local/share") +
+                              "/icons:~/.icons:/usr/share/icons:/usr/share/pixmaps";
             }
+            environment.push_back("XCURSOR_PATH=" + cursor_directory + ":" + cursor_path);
         }
-        const auto directory = std::filesystem::path(cursor_directory) / "default";
+        const auto link = std::filesystem::path(cursor_directory) / "default";
         std::error_code error;
-        std::filesystem::remove_all(directory, error);
+        std::filesystem::remove(link, error);
         // The user's own "default" is found without help.
-        if (theme != "default") {
-            std::filesystem::create_directories(directory, error);
-            std::ofstream(directory / "index.theme") << "[Icon Theme]\nInherits=" << theme << "\n";
+        if (const auto target = find_cursor_theme(cursor_path, theme);
+            theme != "default" && !target.empty()) {
+            std::filesystem::create_directory(cursor_directory, error);
+            std::filesystem::create_directory_symlink(target, link, error);
         }
         set_cursor_variables(environment, theme, size);
         index_environment();

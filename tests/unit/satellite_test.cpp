@@ -177,29 +177,33 @@ TEST_F(SatelliteTest, ReservesIndependentDisplaysAndPrivateAuthority) {
 }
 
 TEST_F(SatelliteTest, GivesTheBridgeADefaultCursorThemeWhileItLives) {
+    namespace fs = std::filesystem;
+    const auto data = directory.path() / "data", home = directory.path() / "home";
+    ASSERT_EQ(setenv("XDG_DATA_HOME", data.c_str(), 1), 0);
+    ASSERT_EQ(setenv("HOME", home.c_str(), 1), 0);
+    ASSERT_EQ(unsetenv("XCURSOR_PATH"), 0);
+    fs::create_directories(data / "icons/Two Words/cursors");
+    // Only the icons of this theme are in the first directory.
+    fs::create_directories(data / "icons/Split");
+    std::ofstream(data / "icons/Split/index.theme") << "[Icon Theme]\n";
+    fs::create_directories(home / ".icons/Split/cursors");
     auto created = reserve();
     ASSERT_TRUE(created) << created.error_or(0);
     satellite = std::move(*created);
-    std::string directory(satellite->authority_path());
-    directory.replace(directory.find("xauth"), 5, "cursors");
-    const auto index = directory + "/default/index.theme";
-    const auto inherited = [&] {
-        std::ifstream file(index);
-        std::string header, line;
-        std::getline(file, header);
-        std::getline(file, line);
-        return line;
-    };
-    satellite->set_cursor("Seaside", 24);
-    EXPECT_EQ(inherited(), "Inherits=Seaside");
-    satellite->set_cursor("Adwaita", 32);
-    EXPECT_EQ(inherited(), "Inherits=Adwaita");
-    // The user's own default theme must not inherit itself.
+    std::string cursors(satellite->authority_path());
+    cursors.replace(cursors.rfind("xauth"), 5, "cursors");
+    const auto link = fs::path(cursors) / "default";
+    satellite->set_cursor("Two Words", 24);
+    EXPECT_EQ(fs::read_symlink(link), data / "icons/Two Words");
+    satellite->set_cursor("Split", 32);
+    EXPECT_EQ(fs::read_symlink(link), home / ".icons/Split");
+    // The user's own default theme needs no help, and must not hide itself.
     satellite->set_cursor("default", 32);
-    EXPECT_FALSE(std::filesystem::exists(index));
-    satellite->set_cursor("Seaside", 24);
+    EXPECT_FALSE(fs::is_symlink(link));
+    satellite->set_cursor("Two Words", 24);
     satellite.reset();
-    EXPECT_FALSE(std::filesystem::exists(directory));
+    EXPECT_FALSE(fs::exists(cursors));
+    EXPECT_TRUE(fs::is_directory(data / "icons/Two Words/cursors"));
 }
 
 TEST_F(SatelliteTest, FirstConnectionsActivateOnceAndCanRestartAfterCrash) {
