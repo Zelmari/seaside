@@ -92,26 +92,15 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
 
 Record the relevant case IDs and outcome (`pass`, `fail`, `skip`, or
 `blocked`) and keep any reason for a missing result. Offscreen tests cover
-software and client protocols. The installed TTY fixture covers the real
-guest session. Use the recorded evidence for each environment when describing
+software and client protocols. Use the recorded evidence for each environment when describing
 support. [Verification and support](support.md#tested-environments)
 
-On the dedicated Arch VM, inspect the console and confirm TTY 1 shows an idle
-logged-in shell before each trial. These runners build the checked-out
-revision in the guest and send it input through a separate VM runner, which
-they expect at `../Council/seaside-vm` next to this checkout.
-
-```sh
-python3 tests/session/repair_services_vm.py --console-ready --tty-only --sanitize
-python3 tests/session/part7_vm.py --console-ready
-python3 tests/session/part9_vm.py --console-ready --tty-only
-```
-
-The service trial checks activation, recovery after a killed compositor,
-diagnostics during shutdown and a login with an unavailable integration. The
-`part7` and `part9` trials exercise clipboard transfers, portal video streams,
-monitor sleep and wake, and typing across a VT switch. Each runner prints the
-directory containing its guest log and results.
+To check a real session, install the build on a test machine or VM and run
+[`tools/session-smoke`](#smoke-test-an-installed-session) inside it. Two
+scripts in `tests/session/` also run inside a live session:
+`part12_frame_pacing.py` measures a Wayland client's presentation timing, and
+`part12_browser_vm.py` checks the default-browser handling with isolated
+browser stubs. Run either with `--help` for its options.
 
 ### Benchmarks
 
