@@ -204,8 +204,8 @@ autostart, systemd and D-Bus. It also publishes `cursor-theme` and
 `cursor-size` through the Settings portal. After a live change:
 
 - The pointer over the desktop changes at once, and so does the pointer in apps
-  that ask the compositor for a named shape. Current GTK 4, Qt 6 and `foot`
-  releases do this.
+  that ask the compositor for a named shape, such as current releases of
+  Firefox, `foot`, and GTK 3 and 4 apps on Wayland.
 - Apps that draw their own pointer and follow the Settings portal can update
   while they run.
 - Other running apps, including X11 apps, keep their pointer until you restart
