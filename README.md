@@ -15,7 +15,9 @@ On a text console (TTY), logged in as your normal user, type:
 curl -L zelmari.github.io/seaside/i | bash
 ```
 
-Then type `seaside` to start it. Press **Super+Enter** for a terminal.
+**Restart your PC once after installing**, so audio and screen sharing work.
+Then log in on the text console again and type `seaside` to start it. Press
+**Super+Enter** for a terminal.
 
 This works on x86-64 **Arch Linux**, **CachyOS**, **Ubuntu 26.04 LTS** and
 **Fedora 45**. On Arch and CachyOS, Seaside then updates with the rest of the

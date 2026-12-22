@@ -36,6 +36,10 @@ installer detects your distribution:
   with `apt` or `dnf`. On Ubuntu this includes the release's `grim` and
   `xdg-desktop-portal-wlr` backports. Run the same command again to update.
 
+Restart your PC once after the first install, or log out and back in. Audio
+and screen sharing use services that start when you log in, so they may not
+work before that.
+
 Running the installer again is always safe. After an update, save your work,
 run `seasidectl exit`, and start `seaside` again to use the new version. Your
 configuration in your home directory is kept.
@@ -62,6 +66,8 @@ sudo apt install ./*-ubuntu26.04-x86_64.deb
 # Fedora 45
 sudo dnf install ./seaside-*-fedora45-x86_64.rpm
 ```
+
+After the first install, restart your PC once so audio and screen sharing work.
 
 ### Uninstall
 
