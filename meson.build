@@ -628,7 +628,8 @@ test('part7-satellite', satellite_tests, suite: ['unit', 'part7'], timeout: 20,
 
 executable(
   'seaside-part7-x11-client', 'tests/integration/part7_x11_client.cpp',
-  dependencies: [dependency('xcb', method: 'pkg-config'), dependency('xcb-xfixes', method: 'pkg-config')],
+  dependencies: [dependency('xcb', method: 'pkg-config'), dependency('xcb-xfixes', method: 'pkg-config'),
+                 dependency('xcb-xinput', method: 'pkg-config')],
   install: false,
 )
 

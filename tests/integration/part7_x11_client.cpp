@@ -9,10 +9,18 @@
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
+#include <xcb/xinput.h>
 
 static constexpr uint32_t pointer_events =
     XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_POINTER_MOTION |
     XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE;
+
+struct Probe {
+    xcb_window_t window = XCB_NONE;
+    xcb_window_t popup = XCB_NONE;
+    uint8_t xinput = 0;
+    bool hidden = false;
+};
 
 static xcb_atom_t atom(xcb_connection_t *connection, const char *name) {
     const xcb_intern_atom_cookie_t cookie =
@@ -51,8 +59,39 @@ static bool update_color(xcb_connection_t *connection, const xcb_screen_t *scree
            succeeded(connection, xcb_clear_area_checked(connection, false, window, 0, 0, 0, 0));
 }
 
-static void log_event(const xcb_generic_event_t *event, uint8_t type) {
+static double fixed(xcb_input_fp3232_t value) {
+    return value.integral + value.frac / 4294967296.0;
+}
+
+// The first two valuators are the relative x and y motion.
+static void log_raw_motion(xcb_input_raw_button_press_event_t *event) {
+    const uint32_t *mask = xcb_input_raw_button_press_valuator_mask(event);
+    const xcb_input_fp3232_t *value = xcb_input_raw_button_press_axisvalues_raw(event);
+    double motion[2] = {};
+    for (unsigned i = 0; event->valuators_len && i < 2; ++i) {
+        if (mask[0] & (1U << i)) {
+            motion[i] = fixed(*value++);
+        }
+    }
+    printf("raw-motion %g %g\n", motion[0], motion[1]);
+}
+
+static void log_event(xcb_generic_event_t *event, uint8_t type, const Probe &probe) {
     switch (type) {
+    case XCB_KEY_PRESS:
+    case XCB_KEY_RELEASE: {
+        const auto *key = reinterpret_cast<const xcb_key_press_event_t *>(event);
+        printf("key %u %s state=%u\n", key->detail, type == XCB_KEY_PRESS ? "press" : "release",
+               key->state);
+        break;
+    }
+    case XCB_GE_GENERIC: {
+        const auto *generic = reinterpret_cast<const xcb_ge_generic_event_t *>(event);
+        if (generic->extension == probe.xinput && generic->event_type == XCB_INPUT_RAW_MOTION) {
+            log_raw_motion(reinterpret_cast<xcb_input_raw_button_press_event_t *>(event));
+        }
+        break;
+    }
     case XCB_MAP_NOTIFY:
         puts("map");
         break;
@@ -80,8 +119,9 @@ static void log_event(const xcb_generic_event_t *event, uint8_t type) {
     case XCB_BUTTON_PRESS:
     case XCB_BUTTON_RELEASE: {
         const auto *button = reinterpret_cast<const xcb_button_press_event_t *>(event);
-        printf("pointer-button %u %u %s %d %d\n", button->time, button->detail,
-               type == XCB_BUTTON_PRESS ? "press" : "release", button->event_x, button->event_y);
+        printf("pointer-button %u %u %s %d %d%s\n", button->time, button->detail,
+               type == XCB_BUTTON_PRESS ? "press" : "release", button->event_x, button->event_y,
+               button->event == probe.popup ? " popup" : "");
         break;
     }
     case XCB_CONFIGURE_NOTIFY: {
@@ -96,15 +136,15 @@ static void log_event(const xcb_generic_event_t *event, uint8_t type) {
 }
 
 static bool done(xcb_connection_t *connection, xcb_atom_t protocols, xcb_atom_t close_atom,
-                 bool pointer_probe) {
+                 const Probe *probe) {
     xcb_generic_event_t *event;
     while ((event = xcb_poll_for_event(connection))) {
         const uint8_t type = event->response_type & 0x7f;
         const xcb_client_message_event_t *message = (const xcb_client_message_event_t *)event;
         const bool close_requested = type == XCB_CLIENT_MESSAGE && message->type == protocols &&
                                      message->format == 32 && message->data.data32[0] == close_atom;
-        if (pointer_probe) {
-            log_event(event, type);
+        if (probe) {
+            log_event(event, type, *probe);
         }
         free(event);
         if (close_requested) {
@@ -172,13 +212,113 @@ static void grab_pointer(xcb_connection_t *connection, xcb_window_t window, bool
     }
 }
 
+static bool select_raw_motion(xcb_connection_t *connection, xcb_window_t root, Probe &probe) {
+    const auto *extension = xcb_get_extension_data(connection, &xcb_input_id);
+    // GLFW asks for 2.0. From 2.1 on, the owner of a grab gets each event twice.
+    auto *version = xcb_input_xi_query_version_reply(
+        connection, xcb_input_xi_query_version(connection, 2, 0), nullptr);
+    if (!extension || !extension->present || !version) {
+        free(version);
+        return false;
+    }
+    free(version);
+    probe.xinput = extension->major_opcode;
+    const struct {
+        xcb_input_event_mask_t head;
+        uint32_t mask;
+    } selection{{XCB_INPUT_DEVICE_ALL_MASTER, 1}, XCB_INPUT_XI_EVENT_MASK_RAW_MOTION};
+    return succeeded(connection,
+                     xcb_input_xi_select_events_checked(connection, root, 1, &selection.head));
+}
+
+static bool open_popup(xcb_connection_t *connection, const xcb_screen_t *screen, Probe &probe,
+                       int x, int y, unsigned width, unsigned height) {
+    auto *origin = xcb_translate_coordinates_reply(
+        connection, xcb_translate_coordinates(connection, probe.window, screen->root, 0, 0),
+        nullptr);
+    if (!origin) {
+        return false;
+    }
+    probe.popup = xcb_generate_id(connection);
+    const uint32_t attributes[] = {screen->white_pixel, true, pointer_events};
+    xcb_create_window(connection, XCB_COPY_FROM_PARENT, probe.popup, screen->root,
+                      (int16_t)(origin->dst_x + x), (int16_t)(origin->dst_y + y), (uint16_t)width,
+                      (uint16_t)height, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual,
+                      XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK, attributes);
+    free(origin);
+    return succeeded(connection, xcb_map_window_checked(connection, probe.popup));
+}
+
+// What the client itself can find out about the focus, pointer and keys.
+static void print_state(xcb_connection_t *connection, xcb_window_t window) {
+    auto *focus = xcb_get_input_focus_reply(connection, xcb_get_input_focus(connection), nullptr);
+    auto *pointer =
+        xcb_query_pointer_reply(connection, xcb_query_pointer(connection, window), nullptr);
+    auto *keymap = xcb_query_keymap_reply(connection, xcb_query_keymap(connection), nullptr);
+    if (focus && pointer && keymap) {
+        int keys = 0;
+        for (const uint8_t bits : keymap->keys) {
+            keys += __builtin_popcount(bits);
+        }
+        printf("state focused=%d pointer=%d,%d mask=%u keys=%d\n", focus->focus == window,
+               pointer->win_x, pointer->win_y, pointer->mask, keys);
+    }
+    free(focus);
+    free(pointer);
+    free(keymap);
+}
+
+static int count_devices(xcb_connection_t *connection) {
+    auto *reply = xcb_input_xi_query_device_reply(
+        connection, xcb_input_xi_query_device(connection, XCB_INPUT_DEVICE_ALL), nullptr);
+    const int count = reply ? reply->num_infos : -1;
+    free(reply);
+    return count;
+}
+
+// An empty cursor of the window's own, as GLFW and SDL use. XFixes instead
+// hides the cursor for all windows on the screen.
+static bool set_cursor(xcb_connection_t *connection, xcb_window_t window, bool visible) {
+    xcb_cursor_t cursor = XCB_NONE;
+    if (!visible) {
+        const xcb_pixmap_t empty = xcb_generate_id(connection);
+        const xcb_gcontext_t context = xcb_generate_id(connection);
+        const xcb_rectangle_t whole{0, 0, 1, 1};
+        const uint32_t clear = 0;
+        cursor = xcb_generate_id(connection);
+        xcb_create_pixmap(connection, 1, empty, window, 1, 1);
+        xcb_create_gc(connection, context, empty, XCB_GC_FOREGROUND, &clear);
+        xcb_poly_fill_rectangle(connection, empty, context, 1, &whole);
+        xcb_create_cursor(connection, cursor, empty, empty, 0, 0, 0, 0, 0, 0, 0, 0);
+        xcb_free_gc(connection, context);
+        xcb_free_pixmap(connection, empty);
+    }
+    const bool ok =
+        succeeded(connection,
+                  xcb_change_window_attributes_checked(connection, window, XCB_CW_CURSOR, &cursor));
+    if (cursor) {
+        xcb_free_cursor(connection, cursor);
+    }
+    return ok;
+}
+
 static bool handle_probe_command(xcb_connection_t *connection, const xcb_screen_t *screen,
-                                 xcb_window_t window, const char *line, bool &hidden) {
+                                 Probe &probe, const char *line) {
+    const xcb_window_t window = probe.window;
+    bool &hidden = probe.hidden;
+    int x, y;
+    unsigned width, height;
     if (strcmp(line, "grab\n") == 0 || strcmp(line, "relative\n") == 0) {
         const bool relative = strcmp(line, "relative\n") == 0;
         if (!relative || hidden || (hidden = hide_cursor(connection, window))) {
             grab_pointer(connection, window, relative);
         }
+    } else if (strcmp(line, "capture\n") == 0) {
+        set_cursor(connection, window, false);
+        grab_pointer(connection, window, true);
+    } else if (strcmp(line, "release\n") == 0) {
+        xcb_ungrab_pointer(connection, XCB_CURRENT_TIME);
+        printf("release %s\n", set_cursor(connection, window, true) ? "ok" : "failed");
     } else if (strcmp(line, "ungrab\n") == 0) {
         const bool ok =
             succeeded(connection, xcb_ungrab_pointer_checked(connection, XCB_CURRENT_TIME));
@@ -187,6 +327,19 @@ static bool handle_probe_command(xcb_connection_t *connection, const xcb_screen_
             hidden = false;
             puts("xfixes-show ok");
         }
+    } else if (strcmp(line, "raw\n") == 0) {
+        printf("raw %s\n", select_raw_motion(connection, screen->root, probe) ? "ok" : "failed");
+    } else if (strcmp(line, "state\n") == 0) {
+        print_state(connection, window);
+    } else if (strcmp(line, "devices\n") == 0) {
+        printf("devices %d\n", count_devices(connection));
+    } else if (sscanf(line, "popup %d %d %u %u", &x, &y, &width, &height) == 4) {
+        const bool ok = open_popup(connection, screen, probe, x, y, width, height);
+        printf("popup %s\n", ok ? "ok" : "failed");
+    } else if (strcmp(line, "popdown\n") == 0) {
+        xcb_destroy_window(connection, probe.popup);
+        xcb_flush(connection);
+        puts("popdown ok");
     } else if (strcmp(line, "fullscreen\n") == 0 || strcmp(line, "windowed\n") == 0) {
         set_fullscreen(connection, screen, window, strcmp(line, "fullscreen\n") == 0);
     } else {
@@ -200,9 +353,9 @@ static bool serve(xcb_connection_t *connection, const xcb_screen_t *screen, xcb_
     struct pollfd watched[] = {
         {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0},
         {.fd = xcb_get_file_descriptor(connection), .events = POLLIN, .revents = 0}};
-    bool hidden = false;
+    Probe probe{.window = window};
     while (!xcb_connection_has_error(connection)) {
-        if (done(connection, protocols, close_atom, pointer_probe)) {
+        if (done(connection, protocols, close_atom, pointer_probe ? &probe : nullptr)) {
             return true;
         }
         if (poll(watched, sizeof(watched) / sizeof(watched[0]), -1) < 0) {
@@ -221,7 +374,7 @@ static bool serve(xcb_connection_t *connection, const xcb_screen_t *screen, xcb_
         if (!fgets(line, sizeof(line), stdin) || strcmp(line, "quit\n") == 0) {
             return true;
         }
-        if (pointer_probe && handle_probe_command(connection, screen, window, line, hidden)) {
+        if (pointer_probe && handle_probe_command(connection, screen, probe, line)) {
             continue;
         }
         if (strlen(line) == 13 && line[12] == '\n' && strncmp(line, "color ", 6) == 0 &&
@@ -233,7 +386,9 @@ static bool serve(xcb_connection_t *connection, const xcb_screen_t *screen, xcb_
                 continue;
             }
         }
-        fputs("Expected color RRGGBB, grab, relative, ungrab, fullscreen, windowed or quit\n",
+        fputs("Expected color RRGGBB, grab, relative, ungrab, capture, release, fullscreen, "
+              "windowed, raw, state, "
+              "devices, popup X Y WIDTH HEIGHT, popdown or quit\n",
               stderr);
         return false;
     }
@@ -244,6 +399,7 @@ int main(int argc, char **argv) {
     const char *title = "Seaside Part 7 X11 capture";
     bool pointer_probe = false;
     bool fullscreen = false;
+    unsigned width = 256, height = 144;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--pointer-probe") == 0) {
             pointer_probe = true;
@@ -251,9 +407,11 @@ int main(int argc, char **argv) {
             fullscreen = true;
         } else if (strncmp(argv[i], "--title=", sizeof("--title=") - 1) == 0) {
             title = argv[i] + sizeof("--title=") - 1;
+        } else if (sscanf(argv[i], "--size=%ux%u", &width, &height) == 2) {
+            continue;
         } else {
             fputs("Usage: seaside-part7-x11-client [--pointer-probe] [--fullscreen] "
-                  "[--title=TITLE]\n",
+                  "[--title=TITLE] [--size=WIDTHxHEIGHT]\n",
                   stderr);
             return EXIT_FAILURE;
         }
@@ -286,15 +444,17 @@ int main(int argc, char **argv) {
     const xcb_atom_t close_atom = atom(connection, "WM_DELETE_WINDOW");
     uint32_t events = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
     if (pointer_probe) {
-        events |= pointer_events | XCB_EVENT_MASK_FOCUS_CHANGE;
+        events |= pointer_events | XCB_EVENT_MASK_FOCUS_CHANGE | XCB_EVENT_MASK_KEY_PRESS |
+                  XCB_EVENT_MASK_KEY_RELEASE;
     }
     const uint32_t attributes[] = {screen->black_pixel, events};
     bool ok =
         name && encoding && protocols && close_atom &&
-        succeeded(connection, xcb_create_window_checked(
-                                  connection, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 256,
-                                  144, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual,
-                                  XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, attributes));
+        succeeded(connection,
+                  xcb_create_window_checked(connection, XCB_COPY_FROM_PARENT, window, screen->root,
+                                            0, 0, (uint16_t)width, (uint16_t)height, 0,
+                                            XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual,
+                                            XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, attributes));
     if (ok) {
         xcb_change_property(connection, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME,
                             XCB_ATOM_STRING, 8, strlen(title), title);
