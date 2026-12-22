@@ -238,6 +238,15 @@ void part3_output_damage_whole(struct part3_output *output) {
     pixman_region32_fini(&damage);
 }
 
+bool part3_output_set_mode(struct part3_output *output, int width, int height) {
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_custom_mode(&state, width, height, output->output->refresh);
+    const bool committed = wlr_output_commit_state(output->output, &state);
+    wlr_output_state_finish(&state);
+    return committed;
+}
+
 bool part3_output_set_scale(struct part3_output *output, float scale) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);

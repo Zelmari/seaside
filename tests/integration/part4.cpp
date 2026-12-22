@@ -3,6 +3,7 @@
 #include "desktop.hpp"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+#include "ipc.hpp"
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "live_config.hpp"
 #include "output_capture.hpp"
@@ -60,6 +61,7 @@ extern "C" {
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
+#include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_seat.h>
 }
 
@@ -5170,6 +5172,172 @@ std::optional<seaside::Resolution> read_solid_png(const std::filesystem::path &f
     return seaside::Resolution{static_cast<int>(image.width), static_cast<int>(image.height)};
 }
 
+// Run the installed screenshot script with the real seasidectl and grim against
+// two monitors that differ in size, scale, rotation and colour.
+bool run_monitor_screenshot(const Fixture &fixture, const std::filesystem::path &script,
+                            const std::filesystem::path &seasidectl) try {
+    auto &desktop = fixture.desktop;
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right);
+    REQUIRE(part3_output_set_mode(right.get(), 200, 120) &&
+            part3_output_set_transform(right.get(), WL_OUTPUT_TRANSFORM_90) &&
+            part3_output_set_scale(right.get(), 2));
+    auto *left_output = part3_output_handle(left.get());
+    auto *right_output = part3_output_handle(right.get());
+    REQUIRE(desktop.add_output(left_output, "left", output_bounds));
+    REQUIRE(desktop.add_output(right_output, "right", {160, 0, 60, 100}));
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && capture->add_output(left_output, 0, 0) &&
+            capture->add_output(right_output, 160, 0));
+
+    const seaside::test::Directory home;
+    const auto socket = home.path() / "wayland";
+    REQUIRE(wl_display_add_socket(fixture.display, socket.c_str()) == 0);
+    const auto bin = home.path() / "bin";
+    REQUIRE(std::filesystem::create_directory(bin));
+    // The clipboard needs a session of its own; record what the script offers it.
+    REQUIRE(std::ofstream(bin / "wl-copy") << "#!/bin/sh\ncat > \"$HOME/clipboard\"\n");
+    std::filesystem::permissions(bin / "wl-copy", std::filesystem::perms::owner_all);
+    const char *path = std::getenv("PATH");
+    REQUIRE(path && setenv("XDG_RUNTIME_DIR", home.path().c_str(), 1) == 0 &&
+            setenv("HOME", home.path().c_str(), 1) == 0 &&
+            setenv("WAYLAND_DISPLAY", socket.c_str(), 1) == 0 &&
+            setenv("PATH",
+                   (bin.string() + ":" +
+                    std::filesystem::absolute(seasidectl).parent_path().string() + ":" + path)
+                       .c_str(),
+                   1) == 0);
+
+    std::optional<std::string> reported;
+    const auto connector = [&](wlr_output *output) {
+        return seaside::IpcJson{
+            {"connector", output->name},
+            {"focused", !reported && desktop.focused_output_handle() == output}};
+    };
+    auto ipc = seaside::IpcServer::create(
+        wl_display_get_event_loop(fixture.display), "wayland-0",
+        [&](std::string_view method, const seaside::IpcJson &) -> seaside::IpcResult {
+            if (method != "query.outputs") {
+                return std::unexpected(seaside::IpcError{"unknown_method", "Unexpected query"});
+            }
+            auto rows = seaside::IpcJson::array({connector(left_output), connector(right_output)});
+            if (reported && !reported->empty()) {
+                rows.push_back({{"connector", *reported}, {"focused", true}});
+            }
+            return seaside::IpcJson{{"outputs", std::move(rows)}};
+        },
+        [] {});
+    REQUIRE(ipc && setenv("SEASIDE_SOCKET", (*ipc)->path().c_str(), 1) == 0);
+
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && client.layers && client.outputs[0] && client.outputs[1]);
+    constexpr auto all_edges =
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    Layer wallpapers[2];
+    seat.click(10, 80);
+    wallpapers[0].create(client, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, all_edges, 0, 0,
+                         -1);
+    REQUIRE(map_layer(connection, client, wallpapers[0], 160, 90, red));
+    seat.click(170, 50);
+    wallpapers[1].create(client, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, all_edges, 0, 0,
+                         -1);
+    REQUIRE(map_layer(connection, client, wallpapers[1], 60, 100, blue));
+    REQUIRE(wait_pixel(connection, client, left.get(), 80, 45, red));
+
+    const auto directory = home.path() / "Pictures/Screenshots";
+    const auto files = [&] {
+        std::vector<std::filesystem::path> found;
+        if (std::filesystem::exists(directory)) {
+            for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+                found.push_back(entry.path());
+            }
+        }
+        return found;
+    };
+    // Returns the script's exit status, or -1 if it did not finish.
+    const auto run = [&](const char *mode) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            execl("/bin/sh", "sh", script.c_str(), mode, nullptr);
+            _exit(127);
+        }
+        int status = 0;
+        bool finished = false;
+        if (pid > 0 && !connection.wait(client, [&] {
+                return finished = finished || waitpid(pid, &status, WNOHANG) == pid;
+            })) {
+            kill(pid, SIGKILL);
+            waitpid(pid, nullptr, 0);
+        }
+        return finished && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    };
+    // Takes the only picture in the directory, checks the clipboard and clears it.
+    const auto shoot = [&](const char *mode,
+                           const auto &read) -> std::optional<seaside::Resolution> {
+        if (run(mode) != 0) {
+            return {};
+        }
+        const auto pictures = files();
+        if (pictures.size() != 1) {
+            return {};
+        }
+        const auto contents = [](const std::filesystem::path &file) {
+            std::ifstream stream(file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(stream), {});
+        };
+        const auto size = read(pictures.front());
+        const bool copied = contents(pictures.front()) == contents(home.path() / "clipboard");
+        std::filesystem::remove(pictures.front());
+        return copied ? size : std::nullopt;
+    };
+    const auto shows = [&](std::uint32_t rgb, seaside::Resolution size) {
+        return shoot("screen", [rgb](const std::filesystem::path &file) {
+                   return read_solid_png(file, rgb);
+               }) == size;
+    };
+    constexpr seaside::Resolution left_size{160, 90}, right_size{120, 200};
+
+    REQUIRE(shows(blue, right_size));
+    seat.click(10, 80);
+    REQUIRE(shows(red, left_size));
+    // Crossing to the other monitor moves neither the keyboard nor the target.
+    REQUIRE(seat.place_pointer(170, 50));
+    REQUIRE(shows(red, left_size));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 6), 0));
+    REQUIRE(desktop.focused_output_handle() == right_output && shows(blue, right_size));
+
+    // Both monitors are drawn at the larger of their two scales.
+    REQUIRE(
+        shoot("all", [](const std::filesystem::path &file) -> std::optional<seaside::Resolution> {
+            png_image image{};
+            image.version = PNG_IMAGE_VERSION;
+            if (!png_image_begin_read_from_file(&image, file.c_str())) {
+                return {};
+            }
+            png_image_free(&image);
+            return seaside::Resolution{static_cast<int>(image.width),
+                                       static_cast<int>(image.height)};
+        }) == (seaside::Resolution{440, 200}));
+
+    // No focused monitor, then one grim cannot see. Neither leaves a file behind.
+    for (const auto *name : {"", "HEADLESS-9"}) {
+        reported = name;
+        REQUIRE(run("screen") > 0 && files().empty());
+    }
+    desktop.remove_output(right_output);
+    desktop.remove_output(left_output);
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+} catch (const std::exception &error) {
+    std::fprintf(stderr, "Monitor screenshot fixture: %s\n", error.what());
+    return false;
+}
+
 // Every global on the isolated-workspace allow-list is one Seaside creates.
 bool run_workspace_globals(const Fixture &fixture) {
     auto output = fixture.output();
@@ -6410,6 +6578,14 @@ int main(int argc, char **argv) {
     if (argc == 2 && scenario == "background-acceptance") {
         config.window.tiling = false;
         return run_fixture(config, run_background_acceptance) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4 && scenario == "monitor-screenshot") {
+        return run_fixture(config,
+                           [&](const Fixture &fixture) {
+                               return run_monitor_screenshot(fixture, argv[2], argv[3]);
+                           })
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "background-automation") {
         config.window.tiling = false;

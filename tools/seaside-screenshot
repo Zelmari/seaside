@@ -8,10 +8,17 @@ case "${1:-}" in
         set -- -g "$geometry"
         ;;
     screen)
+        connector=$(seasidectl outputs --focused-connector) || {
+            printf '%s: could not find the active monitor\n' "${0##*/}" >&2
+            exit 1
+        }
+        set -- -o "$connector"
+        ;;
+    all)
         set --
         ;;
     *)
-        printf 'Usage: %s region|screen\n' "${0##*/}" >&2
+        printf 'Usage: %s region|screen|all\n' "${0##*/}" >&2
         exit 2
         ;;
 esac

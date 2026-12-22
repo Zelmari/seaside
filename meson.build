@@ -1053,6 +1053,11 @@ if grim.found()
     suite: ['integration', 'part13'], timeout: 30,
     env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.1,13.5.2,13.5.3'},
   )
+  test('part6-monitor-screenshot', part4_fixture,
+    args: ['monitor-screenshot', files('tools/seaside-screenshot'), seasidectl],
+    suite: ['integration', 'part6'], timeout: 30,
+    env: {'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
+  )
 endif
 test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
   suite: ['integration', 'part4'], timeout: 20,

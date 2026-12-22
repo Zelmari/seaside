@@ -266,7 +266,7 @@ until it observes a completed save.
 | Super+Enter | Open `foot` |
 | Super+Space | Open the Wofi application launcher |
 | Super+S | Drag a rectangle to capture it |
-| Super+Shift+S | Capture the whole desktop across all monitors |
+| Super+Shift+S | Capture the active monitor |
 | Super+Q | Close the focused window |
 | Super+P | Toggle whether the focused window is pinned across workspaces |
 | Super+D | Toggle tiling for the focused window |
@@ -428,6 +428,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl status` | Check readiness, active layout and tiling, and the last error |
 | `seasidectl bindings` | List active shortcuts and actions from the current configuration |
 | `seasidectl outputs` | List displays, selectors, modes, power state, and capabilities |
+| `seasidectl outputs --focused-connector` | Print only the active monitor's connector name, such as `DP-1`, for scripts |
 | `seasidectl workspaces` / `seasidectl windows` | Inspect workspace and window IDs and state |
 | `seasidectl window icon ID` | Read an app-supplied icon name or base64 PNG bitmap |
 | `seasidectl window screenshot ID --output FILE` | Save a mapped window as a PNG using its ID |
@@ -595,7 +596,12 @@ can show an existing mapped window yourself by selecting its workspace.
   desktop audio and microphone selection.
 - **Screenshots.** Both screenshot shortcuts save a PNG in
   `~/Pictures/Screenshots/` and copy it to the clipboard. Press Escape to
-  cancel region selection. If your config already has a `[keybinds]` table,
+  cancel region selection. Super+Shift+S captures the active monitor, which is
+  the one with keyboard focus. Clicking a window or the desktop on a monitor or
+  selecting one of its workspaces makes it active. Moving the pointer across
+  does not. To capture every monitor in one picture, run
+  `seaside-screenshot all` or bind `"exec seaside-screenshot all"` to a
+  shortcut. If your config already has a `[keybinds]` table,
   copy the screenshot bindings from the [example config](config.example.toml).
 - **Panels.** External panels that use Wayland layer-shell can
   run alongside Seaside. Ordinary layers hide while an app is fullscreen on
