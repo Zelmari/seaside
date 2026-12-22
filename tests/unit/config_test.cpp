@@ -55,8 +55,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
 }
 
 TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefaults) {
-    std::ifstream file(std::string(SEASIDE_SOURCE_ROOT) +
-                       "/docs/config.example.toml");
+    std::ifstream file(std::string(SEASIDE_SOURCE_ROOT) + "/docs/config.example.toml");
     ASSERT_TRUE(file);
     std::string reference{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     EXPECT_EQ(seaside::default_template(), reference);
