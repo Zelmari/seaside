@@ -22,6 +22,8 @@ struct IpcError {
 
 using IpcResult = std::expected<IpcJson, IpcError>;
 
+inline constexpr std::string_view ipc_busy = "busy";
+
 // Construction, state callbacks, event publication, and teardown all belong to
 // the Wayland event-loop thread. Destroy after dispatch has stopped.
 class IpcServer final {
@@ -32,6 +34,8 @@ class IpcServer final {
     // event-loop thread when the deferred result is available.
     using DeferredHandler = std::function<std::optional<IpcResult>(
         std::string_view method, const IpcJson &params, Completion)>;
+    // An ipc_busy error holds the request and the ones behind it. It is tried
+    // again shortly, and the peer only gets the error if that goes on.
     using PeerHandler =
         std::function<IpcResult(int peer, std::string_view method, const IpcJson &params)>;
     using PeerClosed = std::function<void(int peer)>;

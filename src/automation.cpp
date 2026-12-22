@@ -3,16 +3,23 @@
 #include "automation_seat_visibility.hpp"
 #include "desktop.hpp"
 #include "scene.hpp"
+#include "tty_input.hpp"
 #include "wlr_compat.hpp"
 
 #include <algorithm>
 #include <bitset>
 #include <chrono>
+#include <limits>
 #include <linux/input-event-codes.h>
+#include <linux/sockios.h>
 #include <span>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 extern "C" {
 #include <wlr/interfaces/wlr_keyboard.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xdg_shell.h>
 }
@@ -64,22 +71,42 @@ bool same_tree(wlr_surface *root, wlr_surface *surface) noexcept {
     return false;
 }
 
+// libwayland disconnects a client that no longer reads its events once the
+// socket is full. Input for a slow client has to wait long before that, also
+// because the bridge handles the user's own input to X11 windows in turn.
+bool backlogged(wl_client *client) noexcept {
+    const int fd = wl_client_get_fd(client);
+    int unread = 0, capacity = 0;
+    socklen_t size = sizeof(capacity);
+    return ioctl(fd, SIOCOUTQ, &unread) == 0 &&
+           getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, &size) == 0 && unread > capacity / 8;
+}
+
+std::unexpected<IpcError> busy() {
+    return error(std::string(ipc_busy), "The app does not keep up with its input");
+}
+
 } // namespace
 
 struct Automation::Connection {
-    Connection(wl_client *peer, WindowId window, WindowId root)
-        : visibility(std::in_place, peer), client(peer), id(window), family(root) {}
+    Connection(wl_client *peer, WindowId window, WindowId root, const TtyInput *physical, bool x11)
+        : visibility(std::in_place, peer), client(peer), id(window), family(root), input(physical),
+          x11(x11) {}
 
     ~Connection() { retire(); }
 
-    bool initialize(wl_display *display) noexcept {
+    bool initialize(wl_display *display, const char *name) noexcept {
         std::unique_ptr<xkb_context, decltype(&xkb_context_unref)> context(
             xkb_context_new(XKB_CONTEXT_NO_FLAGS), xkb_context_unref);
+        // X11 clients look keycodes up in the layout they already have, the user's.
+        const auto *physical = x11 && input ? wlr_seat_get_keyboard(input->seat()) : nullptr;
         std::unique_ptr<xkb_keymap, decltype(&xkb_keymap_unref)> keymap(
-            context ? xkb_keymap_new_from_names(context.get(), nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS)
-                    : nullptr,
+            physical && physical->keymap ? xkb_keymap_ref(physical->keymap)
+            : context
+                ? xkb_keymap_new_from_names(context.get(), nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS)
+                : nullptr,
             xkb_keymap_unref);
-        if (!keymap || !(seat = wlr_seat_create(display, "seaside-automation"))) {
+        if (!keymap || !(seat = wlr_seat_create(display, name))) {
             return false;
         }
         visibility->set_global(seat->global);
@@ -137,6 +164,7 @@ struct Automation::Connection {
         }
         wlr_seat_pointer_notify_clear_focus(seat);
         wlr_seat_keyboard_notify_clear_focus(seat);
+        position.reset();
         pointer_window.reset();
         keyboard_window.reset();
     }
@@ -175,9 +203,21 @@ struct Automation::Connection {
     IpcResult send_pointer(std::string_view method, WindowId window, wlr_surface *root,
                            const IpcJson &params) {
         auto *toplevel = wlr_xdg_toplevel_try_from_wlr_surface(root);
+        double x = params.at("x").get<double>(), y = params.at("y").get<double>();
+        double dx = 0, dy = 0;
+        if (params.value("relative", false)) {
+            // The motion is not limited, but the pointer stays inside the window.
+            const double width = root->current.width, height = root->current.height;
+            const auto last =
+                position && pointer_window == window ? *position : std::pair{width / 2, height / 2};
+            dx = std::exchange(x, std::clamp(last.first + x, 0.0, std::max(width - 1, 0.0)));
+            dy = std::exchange(y, std::clamp(last.second + y, 0.0, std::max(height - 1, 0.0)));
+        } else if (method == "automation.move" && position && pointer_window == window) {
+            dx = x - position->first;
+            dy = y - position->second;
+        }
         double sx = 0, sy = 0;
-        auto *surface = wlr_xdg_surface_surface_at(toplevel->base, params.at("x").get<double>(),
-                                                   params.at("y").get<double>(), &sx, &sy);
+        auto *surface = wlr_xdg_surface_surface_at(toplevel->base, x, y, &sx, &sy);
         if (!surface || !same_tree(root, surface)) {
             return error("outside_target",
                          "The point does not hit an input surface of this window");
@@ -192,14 +232,18 @@ struct Automation::Connection {
             return error("invalid_state", "Pointer presses and releases must alternate");
         }
         // Focus the private keyboard before clicking so a client can take an
-        // XDG popup grab without needing any physical keyboard focus.
-        if (code && !keyboard.num_keycodes && !wlr_seat_keyboard_has_grab(seat)) {
+        // XDG popup grab without needing any physical keyboard focus. X11
+        // games also ignore motion and scrolling until they are focused.
+        if ((code || x11) && !keyboard.num_keycodes && !wlr_seat_keyboard_has_grab(seat)) {
             wlr_seat_keyboard_notify_enter(seat, root, keyboard.keycodes, keyboard.num_keycodes,
                                            &keyboard.modifiers);
             keyboard_window = window;
         }
         wlr_seat_pointer_notify_enter(seat, surface, sx, sy);
-        wlr_seat_pointer_notify_motion(seat, timestamp(), sx, sy);
+        send_motion(surface, sx, sy, dx, dy);
+        // Xwayland moves its pointer at the end of a frame, but presses at once.
+        wlr_seat_pointer_notify_frame(seat);
+        position = std::pair{x, y};
         pointer_window = window;
         if (method == "automation.scroll") {
             const auto axis = params.at("axis") == "vertical" ? WL_POINTER_AXIS_VERTICAL_SCROLL
@@ -220,10 +264,38 @@ struct Automation::Connection {
         return IpcJson{{"sent", true}};
     }
 
+    void send_motion(wlr_surface *surface, double sx, double sy, double dx, double dy) noexcept {
+        auto *constraints = input ? input->pointer_constraints() : nullptr;
+        const auto *constraint =
+            constraints
+                ? wlr_pointer_constraints_v1_constraint_for_surface(constraints, surface, seat)
+                : nullptr;
+        const bool locked = constraint && constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
+        auto *manager = input ? input->relative_pointers() : nullptr;
+        // Xwayland takes absolute coordinates for raw motion unless the same
+        // frame has relative motion as well, even if that is zero.
+        if (manager && (dx != 0 || dy != 0 || (x11 && !locked))) {
+            wlr_relative_pointer_manager_v1_send_relative_motion(
+                manager, seat, std::uint64_t{timestamp()} * 1000, dx, dy, dx, dy);
+        }
+        if (locked) {
+            wlr_seat_pointer_warp(seat, sx, sy);
+            return;
+        }
+        if (x11) {
+            // The client may have moved its pointer, so repeat a known position.
+            constexpr double elsewhere = std::numeric_limits<std::int16_t>::min();
+            wlr_seat_pointer_warp(seat, elsewhere, elsewhere);
+        }
+        wlr_seat_pointer_notify_motion(seat, timestamp(), sx, sy);
+    }
+
     std::optional<AutomationSeatVisibility> visibility;
     wl_client *client;
     WindowId id;
     WindowId family;
+    const TtyInput *input;
+    bool x11;
     Clock::time_point deadline = Clock::now() + device_timeout;
     Availability state = Availability::awaiting_devices;
     bool was_ready = false;
@@ -232,12 +304,15 @@ struct Automation::Connection {
     std::bitset<BTN_TASK - BTN_MOUSE + 1> buttons;
     std::optional<WindowId> keyboard_window;
     std::optional<WindowId> pointer_window;
+    // Where the pointer is in the root surface of its window.
+    std::optional<std::pair<double, double>> position;
 };
 
 Automation::Automation(wl_display *display, Desktop &desktop, Scene &scene, IsXwayland is_xwayland,
-                       wlr_seat *physical_seat)
-    : display_(display), desktop_(desktop), scene_(scene), physical_seat_(physical_seat),
-      is_xwayland_(std::move(is_xwayland)), physical_pointer_{{{}, on_physical_focus}, this},
+                       const TtyInput *input)
+    : display_(display), desktop_(desktop), scene_(scene), input_(input),
+      physical_seat_(input ? input->seat() : nullptr), is_xwayland_(std::move(is_xwayland)),
+      physical_pointer_{{{}, on_physical_focus}, this},
       physical_keyboard_{{{}, on_physical_focus}, this},
       physical_destroy_{{{}, on_physical_seat_destroy}, this} {
     if (physical_seat_) {
@@ -272,9 +347,11 @@ void Automation::on_physical_seat_destroy(wl_listener *listener, void *) noexcep
     watch->owner->unwatch_physical_seat();
 }
 
-bool Automation::in_use(WindowId family, const wl_client *client) const {
-    // A toolkit can share input focus across seats on a single connection.
-    if (physical_seat_) {
+bool Automation::in_use(WindowId family, const wl_client *client, bool x11) const {
+    // A toolkit can share input focus across seats on a single connection. The
+    // bridge keeps X11 clients apart, except for raw pointer motion: X11 sends
+    // it to every client that asks, so two games cannot both capture a pointer.
+    if (physical_seat_ && (!x11 || (input_ && input_->pointer_constrained()))) {
         const auto *keyboard = physical_seat_->keyboard_state.focused_client;
         const auto *pointer = physical_seat_->pointer_state.focused_client;
         if ((keyboard && keyboard->client == client) || (pointer && pointer->client == client)) {
@@ -317,13 +394,18 @@ void Automation::recheck(Connection &connection) const noexcept {
         connection.retire();
         return;
     }
-    if (in_use(connection.family, connection.client)) {
+    if (in_use(connection.family, connection.client, connection.x11)) {
         connection.state = Availability::paused;
         connection.release();
         return;
     }
     if (!connection.devices_bound()) {
-        if (connection.was_ready || Clock::now() >= connection.deadline) {
+        if (connection.x11 && connection.was_ready) {
+            // The bridge took the keyboard back because the user is in
+            // another window of the same X11 client.
+            connection.state = Availability::paused;
+            connection.release();
+        } else if (connection.was_ready || Clock::now() >= connection.deadline) {
             connection.state = Availability::unsupported_client;
             connection.retire();
         } else {
@@ -353,21 +435,30 @@ IpcResult Automation::open(int owner, WindowId id) {
     auto *client = wl_resource_get_client(surface->resource);
     pid_t pid = 0;
     wl_client_get_credentials(client, &pid, nullptr, nullptr);
-    if (!wlr_xdg_toplevel_try_from_wlr_surface(surface) || (is_xwayland_ && is_xwayland_(pid))) {
-        return error("unsupported_client", "Automation requires a native Wayland toplevel");
+    if (!wlr_xdg_toplevel_try_from_wlr_surface(surface)) {
+        return error("unsupported_client", "Automation requires a toplevel window");
     }
+    const bool x11 = is_xwayland_ && is_xwayland_(pid);
     const auto family = desktop_.windows().transient_root(id);
-    if (in_use(family, client)) {
+    if (in_use(family, client, x11)) {
         return error("paused",
                      "Automation requires a hidden family and an unfocused Wayland client");
     }
     for (const auto &[peer, connection] : connections_) {
         if (connection->seat && connection->client == client) {
-            return error("already_open", "This Wayland connection already has an automation seat");
+            return error("already_open",
+                         x11 ? "Another X11 window already has an automation seat"
+                             : "This Wayland connection already has an automation seat");
         }
     }
-    auto connection = std::make_unique<Connection>(client, id, family);
-    if (!connection->initialize(display_)) {
+    if (backlogged(client)) {
+        return busy();
+    }
+    auto connection = std::make_unique<Connection>(client, id, family, input_, x11);
+    // The bridge finds the X11 devices of the seat by its name.
+    const auto name = x11 ? "seaside-automation-" + std::to_string(++x11_seats_)
+                          : std::string("seaside-automation");
+    if (!connection->initialize(display_, name.c_str())) {
         return error("internal_error", "Could not create the private automation seat");
     }
     connections_.emplace(owner, std::move(connection));
@@ -403,6 +494,9 @@ IpcResult Automation::request(int owner, std::string_view method, const IpcJson 
     if (!frame || *frame != params.at("frame_id").get<std::uint64_t>()) {
         return error("stale_frame",
                      "Capture a fresh frame of the target window before sending input");
+    }
+    if (backlogged(connection.client)) {
+        return busy();
     }
     if (method == "automation.key") {
         return connection.send_key(id, surface, params.at("keycode").get<std::uint32_t>(),

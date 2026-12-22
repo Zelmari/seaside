@@ -35,6 +35,8 @@ constexpr std::size_t records_per_turn = 4;
 constexpr auto request_slice = std::chrono::microseconds(200);
 constexpr std::size_t write_budget = 64 * 1024;
 constexpr int exit_deadline_ms = 250;
+constexpr int retry_ms = 2;
+constexpr auto busy_limit = std::chrono::seconds(2);
 
 class Fd {
   public:
@@ -111,7 +113,8 @@ struct IpcServer::Impl {
         bool has_record() const noexcept;
         void consume();
         void release_buffered_ids(std::uint64_t position);
-        void request(std::string_view wire);
+        // Returns false if the request has to be tried again later.
+        bool request(std::string_view wire);
         void defer(std::uint64_t id, std::string_view method, const IpcJson &params);
         bool queue(Pending next);
         void respond(std::optional<std::uint64_t> id, bool reservation, IpcResult result,
@@ -139,6 +142,9 @@ struct IpcServer::Impl {
         bool subscribed = false;
         bool input_closed = false;
         bool resume_armed = false;
+        // The first request in the input waits for the retry timer.
+        bool held = false;
+        std::optional<std::chrono::steady_clock::time_point> busy_since;
         bool closed = false;
     };
 
@@ -151,6 +157,7 @@ struct IpcServer::Impl {
     std::expected<void, std::string> bind_socket(const sockaddr_un &socket_address);
     static int listen_ready(int fd, std::uint32_t mask, void *data) noexcept;
     static int resume_ready(int fd, std::uint32_t mask, void *data) noexcept;
+    static int retry_ready(void *data) noexcept;
     bool schedule(Peer &peer);
     static int exit_ready(void *data) noexcept;
     void accept_peers();
@@ -177,6 +184,7 @@ struct IpcServer::Impl {
     Source listener_source;
     Source wake_source;
     Source exit_timer;
+    Source retry_timer;
     std::deque<Peer *> runnable;
     std::map<int, std::shared_ptr<Peer>> peers;
     std::uint64_t seq = 0;
@@ -254,6 +262,7 @@ std::expected<void, std::string> IpcServer::Impl::listen(std::string_view displa
     }
 
     exit_timer.reset(wl_event_loop_add_timer(loop, exit_ready, this));
+    retry_timer.reset(wl_event_loop_add_timer(loop, retry_ready, this));
     wake = Fd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     if (!wake) {
         return std::unexpected(system_error("Create Seaside IPC continuation fd"));
@@ -262,7 +271,7 @@ std::expected<void, std::string> IpcServer::Impl::listen(std::string_view displa
         wl_event_loop_add_fd(loop, wake.get(), WL_EVENT_READABLE, resume_ready, this));
     listener_source.reset(
         wl_event_loop_add_fd(loop, listener.get(), WL_EVENT_READABLE, listen_ready, this));
-    if (!exit_timer || !listener_source || !wake_source) {
+    if (!exit_timer || !retry_timer || !listener_source || !wake_source) {
         return std::unexpected("Register Seaside IPC with the Wayland event loop");
     }
     return {};
@@ -382,7 +391,7 @@ void IpcServer::Impl::Peer::ready(std::uint32_t mask) {
             disconnect();
         }
     }
-    if (!resume_armed) {
+    if (!resume_armed && !held) {
         consume();
     }
     if ((mask & WL_EVENT_HANGUP) && output.empty()) {
@@ -428,6 +437,24 @@ int IpcServer::Impl::resume_ready(int fd, std::uint32_t, void *data) noexcept {
     return 0;
 }
 
+int IpcServer::Impl::retry_ready(void *data) noexcept {
+    auto &server = *static_cast<Impl *>(data);
+    for (auto next = server.peers.begin(); next != server.peers.end();) {
+        const auto peer = (next++)->second;
+        if (peer->held) {
+            peer->held = false;
+            try {
+                peer->resume_armed = server.schedule(*peer);
+            } catch (...) {
+            }
+            if (!peer->resume_armed) {
+                peer->disconnect();
+            }
+        }
+    }
+    return 0;
+}
+
 void IpcServer::Impl::Peer::release_buffered_ids(std::uint64_t position) {
     while (!buffered_ids.empty() && buffered_ids.front().end <= position) {
         ids.erase(buffered_ids.front().id);
@@ -457,8 +484,9 @@ void IpcServer::Impl::Peer::consume() {
         if (newline - begin >= ipc::request_limit) {
             respond(oversized_id(std::string_view(input).substr(begin, newline - begin)), false,
                     std::unexpected(IpcError{"invalid_request", "Request exceeds 64 KiB"}));
-        } else {
-            request(std::string_view(input).substr(begin, newline - begin));
+        } else if (!request(std::string_view(input).substr(begin, newline - begin))) {
+            held = true;
+            break;
         }
         begin = newline + 1;
         release_buffered_ids(input_start + begin);
@@ -468,6 +496,12 @@ void IpcServer::Impl::Peer::consume() {
     }
     input.erase(0, begin);
     input_start = buffered_ids.empty() ? 0 : input_start + begin;
+    if (held) {
+        if (closed || wl_event_source_timer_update(server.retry_timer.get(), retry_ms) < 0) {
+            disconnect();
+        }
+        return;
+    }
     if (!closed && !input_closed && requests < pending_limit && has_record()) {
         // The whole burst may already be in userspace, with every reply deferred.
         // Resume on a later loop turn even if neither socket direction is ready.
@@ -478,36 +512,46 @@ void IpcServer::Impl::Peer::consume() {
     }
 }
 
-void IpcServer::Impl::Peer::request(std::string_view wire) {
+bool IpcServer::Impl::Peer::request(std::string_view wire) {
     auto record = ipc::parse_record(wire);
     const auto id = record.id;
     if (id && !ids.insert(*id).second) {
         respond(id, false,
                 std::unexpected(IpcError{"invalid_request", "Request ID is still in flight"}));
-        return;
+        return true;
     }
     if (auto error = ipc::validate_request(record)) {
         respond(id, id.has_value(), std::unexpected(std::move(*error)));
-        return;
+        return true;
     }
 
     const auto &method = record.object["method"].get_ref<const std::string &>();
     if (method == "events.subscribe") {
         respond(id, true, IpcJson{{"subscribed", true}});
         subscribed = !closed;
-        return;
+        return true;
     }
     if (server.deferred &&
         (method == "trace.export" || method == "action.settings_update" ||
          method == "action.night_light_set" || method == "action.launch_workspace")) {
         defer(*id, method, record.object["params"]);
-        return;
+        return true;
     }
 
     IpcResult result = std::unexpected(IpcError{"internal_error", "IPC command did not complete"});
     try {
         if (method.starts_with("automation.") && server.automation) {
             result = server.automation(fd.get(), method, record.object["params"]);
+            if (result || result.error().code != ipc_busy) {
+                busy_since.reset();
+            } else {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - busy_since.value_or(now) < busy_limit) {
+                    busy_since = busy_since.value_or(now);
+                    ids.erase(*id);
+                    return false;
+                }
+            }
         } else {
             result = server.handler(method, record.object["params"]);
         }
@@ -519,6 +563,7 @@ void IpcServer::Impl::Peer::request(std::string_view wire) {
     if (exit) {
         server.request_exit();
     }
+    return true;
 }
 
 void IpcServer::Impl::Peer::defer(std::uint64_t id, std::string_view method,
@@ -651,7 +696,7 @@ void IpcServer::Impl::Peer::update_mask() noexcept {
         return;
     }
     std::uint32_t mask = 0;
-    if (!resume_armed && !input_closed && requests < pending_limit) {
+    if (!resume_armed && !held && !input_closed && requests < pending_limit) {
         mask |= WL_EVENT_READABLE;
     }
     if (!output.empty()) {
@@ -659,7 +704,7 @@ void IpcServer::Impl::Peer::update_mask() noexcept {
     }
     // A full deferred pipeline or a client that only shut down its writing
     // half can have no readiness interests until a completion queues a reply.
-    if ((!mask && !resume_armed && !requests && !subscribed) ||
+    if ((!mask && !resume_armed && !held && !requests && !subscribed) ||
         wl_event_source_fd_update(source.get(), mask) < 0) {
         disconnect();
     }

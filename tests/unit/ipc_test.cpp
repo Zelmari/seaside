@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -655,7 +656,24 @@ TEST_F(IpcFixture, AutomationRequestsAreValidatedAndScopedToTheirConnectionLifet
     EXPECT_EQ(receive(first)["error"]["code"], "invalid_args");
     send_all(second, request(1, "automation.status"));
     EXPECT_EQ(receive(second)["result"]["method"], "automation.status");
-    ASSERT_EQ(owners.size(), 3U);
+    // Only a move can be relative.
+    IpcJson turn{{"frame_id", 8}, {"x", -500}, {"y", 0}, {"relative", true}};
+    send_all(second, request(2, "automation.move", turn));
+    EXPECT_EQ(receive(second)["result"]["params"], turn);
+    turn["button"] = 272;
+    send_all(second, request(3, "automation.click", turn));
+    EXPECT_EQ(receive(second)["error"]["code"], "invalid_args");
+    turn.erase("button");
+    turn["relative"] = 1;
+    send_all(second, request(4, "automation.move", turn));
+    EXPECT_EQ(receive(second)["error"]["code"], "invalid_args");
+    turn = {{"frame_id", 8}, {"x", 0}, {"y", -100000}, {"relative", true}};
+    send_all(second, request(5, "automation.move", turn));
+    EXPECT_EQ(receive(second)["result"]["params"], turn);
+    turn["y"] = -100000.5;
+    send_all(second, request(6, "automation.move", turn));
+    EXPECT_EQ(receive(second)["error"]["code"], "invalid_args");
+    ASSERT_EQ(owners.size(), 5U);
     EXPECT_EQ(owners[0], owners[1]);
     EXPECT_NE(owners[0], owners[2]);
     close(first);
@@ -665,6 +683,49 @@ TEST_F(IpcFixture, AutomationRequestsAreValidatedAndScopedToTheirConnectionLifet
     }
     ASSERT_EQ(closed.size(), 1U);
     EXPECT_EQ(closed[0], owners[0]);
+}
+
+TEST_F(IpcFixture, BusyAutomationHoldsItsPeerInOrderAndEventuallyFails) {
+    struct ResetAutomation {
+        IpcServer &server;
+        ~ResetAutomation() { server.on_automation({}, {}); }
+    } reset{*server};
+    int refusals = 3;
+    std::vector<std::string> handled;
+    server->on_automation(
+        [&](int, std::string_view method, const IpcJson &) -> IpcResult {
+            if (method == "automation.key" && refusals) {
+                --refusals;
+                return std::unexpected(IpcError{std::string(ipc_busy), "Later"});
+            }
+            handled.emplace_back(method);
+            return IpcJson::object();
+        },
+        {});
+    const int fd = connect_to();
+    const int other = connect_to();
+    ASSERT_GE(fd, 0);
+    ASSERT_GE(other, 0);
+    const IpcJson key{{"frame_id", 8}, {"keycode", 30}, {"pressed", false}};
+    send_all(fd, request(1, "automation.key", key) + request(2, "automation.status"));
+    EXPECT_EQ(receive(fd)["result"], IpcJson::object());
+    EXPECT_EQ(receive(fd)["id"], 2);
+    EXPECT_EQ(handled, (std::vector<std::string>{"automation.key", "automation.status"}));
+
+    // Nobody else waits, and the peer does not wait forever.
+    refusals = std::numeric_limits<int>::max();
+    const auto start = std::chrono::steady_clock::now();
+    send_all(fd, request(3, "automation.key", key) + request(4, "automation.key", key) +
+                     request(5, "automation.status"));
+    send_all(other, request(1, "automation.status"));
+    EXPECT_EQ(receive(other)["id"], 1);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+    while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(2100)) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 10), 0);
+    }
+    EXPECT_EQ(receive(fd)["error"]["code"], "busy");
+    EXPECT_EQ(receive(fd)["error"]["code"], "busy");
+    EXPECT_EQ(receive(fd)["id"], 5);
 }
 
 TEST_F(IpcFixture, DeferredPipelineStaysBoundedWithoutDisconnectingOrStarvingOtherPeers) {

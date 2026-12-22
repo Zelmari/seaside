@@ -14,6 +14,8 @@ struct wlr_box;
 struct wlr_drag_icon;
 struct wlr_input_popup_surface_v2;
 struct wlr_output;
+struct wlr_pointer_constraints_v1;
+struct wlr_relative_pointer_manager_v1;
 struct wlr_seat;
 struct wlr_seat_client;
 struct wlr_surface;
@@ -69,6 +71,8 @@ class TtyInputObserver {
         return false;
     }
     virtual void pointer_locked(bool) noexcept {}
+    // A client locked or confined the pointer, or stopped doing so.
+    virtual void pointer_constraint_changed() noexcept {}
     // A null shape restores the desktop arrow. A null cursor surface hides it.
     virtual void cursor_shape(const char *) noexcept {}
     virtual void cursor_surface(wlr_surface *, std::int32_t, std::int32_t) noexcept {}
@@ -109,6 +113,10 @@ class TtyInput final {
     void set_focus(wlr_surface *surface) noexcept;
     wlr_seat *seat() const noexcept;
     bool has_focus_grab() const noexcept;
+    // Whether the focused client locked or confined the user's pointer.
+    bool pointer_constrained() const noexcept;
+    wlr_pointer_constraints_v1 *pointer_constraints() const noexcept;
+    wlr_relative_pointer_manager_v1 *relative_pointers() const noexcept;
     void refresh_pointer() noexcept;
     void refresh_pointer_after_commit(wlr_surface *surface) noexcept;
     void cursor_presented(wlr_output *output, const timespec *when) noexcept;
