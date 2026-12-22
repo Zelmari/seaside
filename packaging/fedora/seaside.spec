@@ -41,6 +41,7 @@ tar -xf %{SOURCE0} -C %{buildroot}
 %{_libdir}/seaside
 %{_libexecdir}/seaside
 %{_datadir}/seaside
+%{_datadir}/icons/Seaside
 %{_datadir}/xdg-desktop-portal/seaside-portals.conf
 %{_datadir}/xdg-desktop-portal/portals/seaside.portal
 %{_docdir}/seaside
