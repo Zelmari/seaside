@@ -13,6 +13,7 @@ Requires: mesa-dri-drivers
 Requires: pipewire
 Requires: pipewire-pulseaudio
 Requires: polkit
+Requires: procps-ng
 Requires: rtkit
 Requires: slurp
 Requires: wireplumber
