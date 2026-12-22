@@ -44,6 +44,7 @@ class Scene final {
     // False when the output is disabled and cannot deliver the frame.
     bool schedule_frame(wlr_output *output) noexcept;
     void set_input_flush(wlr_seat *seat, seaside_scene_input_flush_fn flush, void *data) noexcept;
+    void set_xwayland(seaside_scene_is_xwayland_fn is_xwayland, void *data) noexcept;
     void set_adaptive_sync_handler(seaside_scene_adaptive_sync_fn callback, void *data) noexcept;
     bool request_adaptive_sync(wlr_output *output, bool enabled) noexcept;
     void cancel_adaptive_sync(wlr_output *output) noexcept;

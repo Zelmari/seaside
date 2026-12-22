@@ -140,6 +140,8 @@ struct seaside_scene_bridge {
     seaside_scene_adaptive_sync_fn adaptive_sync_done;
     void *adaptive_sync_data;
     struct wl_event_source *parting_frames;
+    seaside_scene_is_xwayland_fn is_xwayland;
+    void *is_xwayland_data;
 };
 
 struct window_projection {
@@ -187,6 +189,7 @@ struct scene_view {
     uint32_t restore_serial, size_configure_serial;
     unsigned parting_frames;
     bool mapped;
+    bool suspendable;
 };
 static_assert(std::is_standard_layout_v<scene_view>);
 
@@ -1826,6 +1829,13 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     }
     view->owner = scene;
     view->toplevel = toplevel;
+    if (scene->is_xwayland &&
+        toplevel->base->client->shell->version >= XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION) {
+        pid_t pid = 0;
+        wl_client_get_credentials(wl_resource_get_client(toplevel->resource), &pid, nullptr,
+                                  nullptr);
+        view->suspendable = scene->is_xwayland(scene->is_xwayland_data, pid);
+    }
     wl_list_init(&view->projected_surfaces);
     wl_list_init(&view->popups);
     view->tree = wlr_scene_tree_create(scene->windows);
@@ -3390,6 +3400,12 @@ void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
     scene->frame_observer_data = data;
 }
 
+void seaside_scene_set_xwayland(struct seaside_scene_bridge *scene,
+                                seaside_scene_is_xwayland_fn is_xwayland, void *data) {
+    scene->is_xwayland = is_xwayland;
+    scene->is_xwayland_data = data;
+}
+
 void seaside_scene_set_adaptive_sync_handler(struct seaside_scene_bridge *scene,
                                              seaside_scene_adaptive_sync_fn callback, void *data) {
     scene->adaptive_sync_done = callback;
@@ -3930,6 +3946,9 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
     }
     if (toplevel->scheduled.activated != placement->activated) {
         wlr_xdg_toplevel_set_activated(toplevel, placement->activated);
+    }
+    if (view->suspendable && toplevel->scheduled.suspended == placement->visible) {
+        wlr_xdg_toplevel_set_suspended(toplevel, !placement->visible);
     }
     const bool was_configured_tiled = toplevel->scheduled.tiled != 0;
     const uint32_t tiled =

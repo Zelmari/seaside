@@ -127,6 +127,7 @@ struct Configure {
     int width = 0;
     int height = 0;
     bool activated = false;
+    bool suspended = false;
     bool maximized = false;
     bool fullscreen = false;
     bool resizing = false;
@@ -555,6 +556,7 @@ void toplevel_configure(void *data, xdg_toplevel *, std::int32_t width, std::int
     auto *state = static_cast<const std::uint32_t *>(states->data);
     for (std::size_t i = 0; i < states->size / sizeof(*state); ++i) {
         client.pending.activated |= state[i] == XDG_TOPLEVEL_STATE_ACTIVATED;
+        client.pending.suspended |= state[i] == XDG_TOPLEVEL_STATE_SUSPENDED;
         client.pending.maximized |= state[i] == XDG_TOPLEVEL_STATE_MAXIMIZED;
         client.pending.fullscreen |= state[i] == XDG_TOPLEVEL_STATE_FULLSCREEN;
         client.pending.resizing |= state[i] == XDG_TOPLEVEL_STATE_RESIZING;
@@ -5396,6 +5398,52 @@ bool run_parting_frames(const Fixture &fixture) {
     return connection.roundtrip(game) && play(50ms);
 }
 
+// The X11 bridge learns which of its windows are hidden. Native apps do not.
+bool run_suspended_xwayland(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    auto &desktop = fixture.desktop;
+    REQUIRE(desktop.add_output(part3_output_handle(output.get()), "output", output_bounds));
+    bool bridge = true;
+    desktop.scene().set_xwayland(
+        [](void *data, pid_t pid) { return *static_cast<bool *>(data) && pid == getpid(); },
+        &bridge);
+    Connection connection(fixture.display);
+    Client game;
+    REQUIRE(connection.connect(game) && connection.open(game));
+    REQUIRE(connection.attach(game, ordinary_width, ordinary_height, true, green));
+    REQUIRE(connection.wait(game, [&] { return game.configured.activated; }));
+    REQUIRE(!game.configured.suspended);
+    const auto hidden = [&](bool yes) {
+        return connection.wait(game, [&, yes] {
+            return game.configured.suspended == yes && game.configured.activated != yes;
+        });
+    };
+    const auto workspace = [&](int id) {
+        return desktop.action(action(ActionKind::workspace, id)) && connection.roundtrip(game);
+    };
+    REQUIRE(workspace(2) && hidden(true));
+    REQUIRE(workspace(1) && hidden(false));
+    REQUIRE(desktop.action(action(ActionKind::toggle_window_pin)));
+    REQUIRE(workspace(2) && !game.configured.suspended);
+    REQUIRE(workspace(1) && desktop.action(action(ActionKind::toggle_window_pin)) && hidden(false));
+    REQUIRE(desktop.action(action(ActionKind::move_to_scratchpad)) && hidden(true));
+    REQUIRE(desktop.action(action(ActionKind::toggle_scratchpad)) && hidden(false));
+
+    bridge = false;
+    Client app;
+    REQUIRE(connection.connect(app) && connection.open(app));
+    REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
+    REQUIRE(connection.wait(app, [&] { return app.configured.activated; }));
+    // Another window taking the focus does not hide the first.
+    REQUIRE(connection.roundtrip(game) && !game.configured.activated && !game.configured.suspended);
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    REQUIRE(connection.wait(app, [&] { return !app.configured.activated; }));
+    REQUIRE(connection.roundtrip(app) && !app.configured.suspended);
+    desktop.scene().set_xwayland(nullptr, nullptr);
+    return true;
+}
+
 bool run_workspace_globals(const Fixture &fixture) {
     auto output = fixture.output();
     REQUIRE(output);
@@ -6665,6 +6713,7 @@ int main(int argc, char **argv) {
         return run_fixture(config, run_workspace_launch) &&
                        run_fixture(config, run_workspace_globals) &&
                        run_fixture(config, run_parting_frames) &&
+                       run_fixture(config, run_suspended_xwayland) &&
                        run_fixture(tiled, run_hidden_tile_configures)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
