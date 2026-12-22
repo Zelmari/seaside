@@ -176,6 +176,32 @@ TEST_F(SatelliteTest, ReservesIndependentDisplaysAndPrivateAuthority) {
     EXPECT_TRUE(std::filesystem::exists(directory.path() / ".X11-unix/X2"));
 }
 
+TEST_F(SatelliteTest, GivesTheBridgeADefaultCursorThemeWhileItLives) {
+    auto created = reserve();
+    ASSERT_TRUE(created) << created.error_or(0);
+    satellite = std::move(*created);
+    std::string directory(satellite->authority_path());
+    directory.replace(directory.find("xauth"), 5, "cursors");
+    const auto index = directory + "/default/index.theme";
+    const auto inherited = [&] {
+        std::ifstream file(index);
+        std::string header, line;
+        std::getline(file, header);
+        std::getline(file, line);
+        return line;
+    };
+    satellite->set_cursor("Seaside", 24);
+    EXPECT_EQ(inherited(), "Inherits=Seaside");
+    satellite->set_cursor("Adwaita", 32);
+    EXPECT_EQ(inherited(), "Inherits=Adwaita");
+    // The user's own default theme must not inherit itself.
+    satellite->set_cursor("default", 32);
+    EXPECT_FALSE(std::filesystem::exists(index));
+    satellite->set_cursor("Seaside", 24);
+    satellite.reset();
+    EXPECT_FALSE(std::filesystem::exists(directory));
+}
+
 TEST_F(SatelliteTest, FirstConnectionsActivateOnceAndCanRestartAfterCrash) {
     auto created = reserve();
     ASSERT_TRUE(created) << created.error_or(0);

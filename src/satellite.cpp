@@ -1,9 +1,10 @@
 #include "satellite.hpp"
-#include "cursor_environment.hpp"
 
 #include "bridge_paths.hpp"
+#include "cursor_environment.hpp"
 
 #include <X11/Xauth.h>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <limits.h>
 #include <poll.h>
 #include <spawn.h>
@@ -38,6 +40,7 @@ constexpr int retry_delay_ms = 250;
 constexpr int backlog = 32;
 constexpr int first_child_fd = STDERR_FILENO + 1;
 constexpr int child_listener_count = 2;
+constexpr std::string_view authority_prefix = "seaside-xauth-";
 
 class Fd {
   public:
@@ -130,7 +133,7 @@ int write_authority(OwnedPath &authority, std::string_view runtime_dir,
     if (gethostname(hostname, sizeof(hostname)) < 0) {
         return errno;
     }
-    authority.path = std::string(runtime_dir) + "/seaside-xauth-XXXXXX";
+    authority.path = std::string(runtime_dir) + "/" + std::string(authority_prefix) + "XXXXXX";
     Fd fd(mkostemp(authority.path.data(), O_CLOEXEC));
     if (!fd || fstat(fd.get(), &authority.identity) < 0) {
         return errno;
@@ -194,6 +197,8 @@ struct Satellite::Impl {
     OwnedPath lock;
     OwnedPath file_socket;
     OwnedPath authority;
+    // Holds only the "default" theme that the bridge reads.
+    std::string cursor_directory;
     Fd lock_file;
     Fd local;
     Fd abstract;
@@ -221,6 +226,10 @@ struct Satellite::Impl {
                 poll(&exited, 1, retry_delay_ms);
             }
             reap();
+        }
+        if (!cursor_directory.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove_all(cursor_directory, ignored);
         }
     }
 
@@ -291,6 +300,37 @@ struct Satellite::Impl {
             envp.push_back(value.data());
         }
         envp.push_back(nullptr);
+    }
+
+    // The bridge draws the pointer over the X11 root and over windows without
+    // their own. Its cursor library ignores XCURSOR_THEME and loads "default",
+    // so put a default that inherits the chosen theme first in its search path.
+    void set_cursor(std::string_view theme, int size) {
+        if (cursor_directory.empty()) {
+            const std::filesystem::path file(authority.path);
+            std::string name = file.filename().string();
+            name.replace(0, authority_prefix.size(), "seaside-cursors-");
+            cursor_directory = file.parent_path() / name;
+            const auto path = std::ranges::find_if(
+                environment, [](const auto &item) { return item.starts_with("XCURSOR_PATH="); });
+            if (path == environment.end()) {
+                environment.push_back("XCURSOR_PATH=" + cursor_directory +
+                                      ":~/.local/share/icons:~/.icons:/usr/share/icons:"
+                                      "/usr/share/pixmaps");
+            } else {
+                path->insert(path->find('=') + 1, cursor_directory + ":");
+            }
+        }
+        const auto directory = std::filesystem::path(cursor_directory) / "default";
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+        // The user's own "default" is found without help.
+        if (theme != "default") {
+            std::filesystem::create_directories(directory, error);
+            std::ofstream(directory / "index.theme") << "[Icon Theme]\nInherits=" << theme << "\n";
+        }
+        set_cursor_variables(environment, theme, size);
+        index_environment();
     }
 
     bool set_watch(bool enabled) noexcept {
@@ -484,8 +524,7 @@ Satellite::Satellite(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl
 Satellite::~Satellite() noexcept = default;
 
 void Satellite::set_cursor(std::string_view theme, int size) {
-    set_cursor_variables(impl_->environment, theme, size);
-    impl_->index_environment();
+    impl_->set_cursor(theme, size);
 }
 
 std::string_view Satellite::display_name() const noexcept {

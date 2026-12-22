@@ -209,9 +209,9 @@ autostart, systemd and D-Bus. It also publishes `cursor-theme` and
 - Apps that draw their own pointer and follow the Settings portal can update
   while they run.
 - Other running apps, including X11 apps, keep their pointer until you restart
-  them. The pointer over X11 windows that do not set one, and over the X11 root,
-  changes at the next Seaside start. A shell in an open terminal still passes
-  the old values to the apps you start from it.
+  them. The pointer over X11 windows that do not set their own changes at the
+  next Seaside start. A shell in an open terminal still passes the old values
+  to the apps you start from it.
 
 GTK 3 apps that draw their own pointer can prefer the GNOME setting over the
 environment. Set it once with
