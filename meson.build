@@ -509,7 +509,7 @@ endif
 bridge_program = find_program(bridge_path)
 bridge_version = run_command(bridge_program, '-version', check: false)
 bridge_patches = files('packaging/xwayland-bridge/data-control.patch',
-  'packaging/xwayland-bridge/tearing-control.patch')
+  'packaging/xwayland-bridge/tearing-control.patch', 'packaging/xwayland-bridge/background-input.patch')
 # Track each input so Meson rechecks even a user-supplied helper when a patch changes.
 patch_hashes = []
 foreach patch : bridge_patches

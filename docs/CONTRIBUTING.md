@@ -7,7 +7,8 @@ The [package build instructions](user-guide.md#build-and-install-from-source)
 prepare those dependencies on Arch. A development build also uses the
 private X11 bridge. The preparation command below downloads the
 pinned upstream source and locked Rust dependencies, applies Seaside’s
-clipboard and tearing-control patches, and caches the executable for use across build directories.
+clipboard, tearing-control and background-input patches, and caches the executable for use
+across build directories.
 On Arch, install `rust`, `clang`, `patch`, `libxcb` and `xcb-util-cursor` to
 build it. GDB is useful for interactive debugging.
 

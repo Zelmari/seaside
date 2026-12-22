@@ -20,7 +20,8 @@ REVISION = "b83eab900644e4c7c77982ce3d44cb490f0c5e1d"
 URL = f"https://codeload.github.com/Supreeeme/xwayland-satellite/tar.gz/{REVISION}"
 SHA256 = "45f06d0c7017d793fa20c85a6fa7e8b26ad3c681c579d455f697faddf3c57bdf"
 PATCH_DIR = Path(__file__).resolve().parents[1] / "packaging/xwayland-bridge"
-PATCHES = (PATCH_DIR / "data-control.patch", PATCH_DIR / "tearing-control.patch")
+PATCHES = (PATCH_DIR / "data-control.patch", PATCH_DIR / "tearing-control.patch",
+           PATCH_DIR / "background-input.patch")
 BINARY = "seaside-xwayland-satellite"
 
 
