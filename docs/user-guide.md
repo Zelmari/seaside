@@ -1,7 +1,7 @@
 # Use Seaside
 
 Start with the [project README](../README.md) for a short first-session guide
-and the [verification and support status](PUBLIC_DOCUMENTATION.md) for the
+and the [verification and support status](support.md) for the
 currently tested environments.
 
 ## Install on Arch
@@ -113,7 +113,7 @@ also installs it at `/usr/share/doc/seaside/config.example.toml`. Change one
 existing value, such as `gaps_inner` in `[window]`, and save. A valid live
 change applies to the running session. Most settings take effect this way.
 The autostart command list takes effect on the next start.
-[Canonical TOML](SEASIDE_CONFIG_EXAMPLE.toml)
+[Canonical TOML](config.example.toml)
 
 If an edit is invalid, Seaside keeps the active settings and displays an error
 banner. It reserves space above panels and ordinary windows, and the top outer
@@ -243,7 +243,7 @@ to remap the action or remove its line to disable it.
 ```
 
 Run `seasidectl bindings` to see the shortcuts the running session is using.
-[Binding examples and action names](SEASIDE_CONFIG_EXAMPLE.toml)
+[Binding examples and action names](config.example.toml)
 
 The default pointer is a 16-pixel black arrow with a white outline. Seaside
 passes that size to apps that read `XCURSOR_SIZE` unless the session already
@@ -322,7 +322,7 @@ which defaults to 15 minutes. A visible fullscreen app or client idle
 inhibitor keeps both awake. Dwindle
 splits space around a window as new windows open. Scrolling places windows in
 horizontal columns. Set `layout = "scrolling"` in `[window]` to switch the
-layout. [Monitor settings](SEASIDE_CONFIG_EXAMPLE.toml)
+layout. [Monitor settings](config.example.toml)
 
 ### Tearing in fullscreen games
 
@@ -528,12 +528,12 @@ can show an existing mapped window yourself by selecting its workspace.
 - **Screenshots.** Both screenshot shortcuts save a PNG in
   `~/Pictures/Screenshots/` and copy it to the clipboard. Press Escape to
   cancel region selection. If your config already has a `[keybinds]` table,
-  copy the screenshot bindings from the [example config](SEASIDE_CONFIG_EXAMPLE.toml).
+  copy the screenshot bindings from the [example config](config.example.toml).
 - **Panels.** External panels that use Wayland layer-shell can
   run alongside Seaside. Ordinary layers hide while an app is fullscreen on
   that display and return afterward.
 
-[Verified app and hardware coverage](PUBLIC_DOCUMENTATION.md#verification-and-support)
+[Verified app and hardware coverage](support.md#tested-environments)
 
 ## Troubleshoot
 

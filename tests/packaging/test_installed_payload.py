@@ -35,7 +35,7 @@ def installed_payload(source, build, stage):
         destination("datadir", "doc/seaside/xwayland-bridge/tearing-control.patch"):
             "packaging/xwayland-bridge/tearing-control.patch",
         destination("datadir", "doc/seaside/config.example.toml"):
-            "Specification/SEASIDE_CONFIG_EXAMPLE.toml",
+            "docs/config.example.toml",
         destination("datadir", "licenses/seaside/LICENSE"): "LICENSE",
         destination("datadir", "licenses/seaside/wlroots/LICENSE"):
             "subprojects/wlroots-0.20.2/LICENSE",

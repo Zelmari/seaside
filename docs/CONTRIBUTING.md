@@ -3,7 +3,7 @@
 Use a Linux development environment with GCC C++23, Meson and Ninja. Work
 from the root of a Git checkout. The Arch package recipe declares the
 runtime libraries and commands, build dependencies, and test dependencies.
-The [package build instructions](USER_GUIDE.md#build-and-install-from-source)
+The [package build instructions](user-guide.md#build-and-install-from-source)
 prepare those dependencies on Arch. A development build also uses the
 private X11 bridge. The preparation command below downloads the
 pinned upstream source and locked Rust dependencies, applies Seaside’s
@@ -29,7 +29,7 @@ Use `meson setup --reconfigure build` when changing
 options in an existing build directory. Meson resolves system dependencies
 locally and uses `wrap_mode=nodownload`. The Arch package and the Ubuntu
 source installation below install the default wallpaper and portal
-configuration. [Install and run on Arch](USER_GUIDE.md#install-on-arch)
+configuration. [Install and run on Arch](user-guide.md#install-on-arch)
 
 The compositor and its fixtures link a private wlroots 0.20.2 with the scene
 transform-feedback patch in `subprojects/packagefiles`. Meson verifies and
@@ -94,11 +94,12 @@ Record the relevant case IDs and outcome (`pass`, `fail`, `skip`, or
 `blocked`) and keep any reason for a missing result. Offscreen tests cover
 software and client protocols. The installed TTY fixture covers the real
 guest session. Use the recorded evidence for each environment when describing
-support. [Verification and support](PUBLIC_DOCUMENTATION.md#verification-and-support)
+support. [Verification and support](support.md#tested-environments)
 
 On the dedicated Arch VM, inspect the console and confirm TTY 1 shows an idle
-logged-in shell before each trial. These repository runners use the Council VM
-transport to build the checked-out revision and send input to the guest.
+logged-in shell before each trial. These runners build the checked-out
+revision in the guest and send it input through a separate VM runner, which
+they expect at `../Council/seaside-vm` next to this checkout.
 
 ```sh
 python3 tests/session/repair_services_vm.py --console-ready --tty-only --sanitize
@@ -108,7 +109,7 @@ python3 tests/session/part9_vm.py --console-ready --tty-only
 
 The service trial checks activation, recovery after a killed compositor,
 diagnostics during shutdown and a login with an unavailable integration. The
-Part 7 and Part 9 trials exercise clipboard transfers, portal video streams,
+`part7` and `part9` trials exercise clipboard transfers, portal video streams,
 monitor sleep and wake, and typing across a VT switch. Each runner prints the
 directory containing its guest log and results.
 
@@ -176,7 +177,7 @@ sudo meson install -C build --no-rebuild
 
 Sign in on the active local virtual console and start
 `kmscon-launch-gui seaside` in the foreground on Fedora's default KMS
-console. Follow the [session instructions](USER_GUIDE.md#start-and-exit)
+console. Follow the [session instructions](user-guide.md#start-and-exit)
 for display and renderer setup.
 
 To create a Fedora RPM from the compiled release tree, install `rpm-build`
@@ -345,14 +346,13 @@ pacman -Qoq /usr/bin/seaside /usr/bin/seasidectl
 ```
 
 Use a test account on the guest's logged-in local console and follow the
-[user guide](USER_GUIDE.md#start-and-exit). Verify first launch, `foot`,
+[user guide](user-guide.md#start-and-exit). Verify first launch, `foot`,
 return to the same terminal across a VT switch, and a clean exit. Use the
-[sharing steps](USER_GUIDE.md#use-applications-and-sharing) to exercise the
+[sharing steps](user-guide.md#use-applications-and-sharing) to exercise the
 portal. For package lifecycle tests, record the generated config's checksum
 and compare it after reinstall and removal in the disposable environment.
 Record the exact package revision, guest driver and renderer with the results.
-The test plan covers further acceptance cases.
-[Part 10 test plan](Parts/Part-10/PLAN.md#harness-and-arch-vm-acceptance) · [Native desktop checklist](Research/NATIVE_ARCH_CHECKLIST.md)
+[Native hardware checks](support.md#native-hardware-checks)
 
 ## Share changes and evidence
 
@@ -365,12 +365,12 @@ remains open. Include the revision, package version when installed, exact
 commands, relevant test case names and results, and the versions of the dependencies
 or apps involved. For display issues also include the output mode, kernel,
 renderer, backend, and GPU. Use a short local trace only for a relevant
-problem. [Troubleshooting and trace export](USER_GUIDE.md#troubleshoot)
+problem. [Troubleshooting and trace export](user-guide.md#troubleshoot)
 
 | Destination | What belongs there |
 |---|---|
-| Git | Source, tests and intentional fixtures, the package recipe, project assets, canonical configuration, guides, dated handoffs, and concise evidence with reproduction steps |
-| Package handoff or release assets | The built archive, checksum, exact source revision, and build provenance needed to check or reproduce that candidate |
+| Git | Source, tests and intentional fixtures, the package recipe, project assets, canonical configuration, guides, and concise evidence with reproduction steps |
+| Release assets | The built archive, checksum, exact source revision, and build provenance needed to check or reproduce that candidate |
 | Local or approved test storage | Build trees, generated archives, test reports and captures, working traces and logs, maintainer-specific instructions, machine inventories, user config, and state |
 
 Use `git status --short` and `git check-ignore -v PATH` to check which paths
@@ -381,3 +381,29 @@ and keep the excerpt relevant to the issue. Remove tokens,
 user or device identifiers, machine-specific paths, and unrelated desktop
 content. Keep credentials out of documentation and shared test evidence.
 Keep reusable anonymized inputs as intentional test fixtures.
+
+## Keep the documentation current
+
+| Document | Purpose |
+|---|---|
+| [README](../README.md) | Starting point, short first session and qualification status |
+| [User guide](user-guide.md) | Install, use, configure and troubleshoot the actual workflow |
+| [Verification and support](support.md) | Tested environments, feature boundaries and open native checks |
+| [Contributing](CONTRIBUTING.md) | Build and regression commands, package reproduction and publication policy |
+| [Example configuration](config.example.toml) | Complete example and defaults for the user configuration, installed as `config.example.toml` |
+
+Update examples and reader-facing instructions when a supported workflow
+changes. Close a release gate only after the required test passes in its
+intended environment, and update the support status to match.
+
+When you run a native hardware check, record the date, Seaside revision,
+kernel, Mesa and renderer, monitor modes, keyboard and audio devices, and app,
+portal, PipeWire, and WirePlumber versions. For each failure, include the
+steps, expected and observed result, and any relevant log or test recording.
+Mark checks as passed, failed, or pending so the record reflects what actually
+ran. Inside a running session, the read-only display collector records display
+and presentation state around a labelled trial:
+
+```sh
+python3 tests/hardware/part8_display.py 'fullscreen before sharing' --seconds 5
+```

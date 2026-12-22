@@ -208,7 +208,7 @@ class InstalledSession(helpers["Session"]):
 
 
 def first_use(session, temporary, state):
-    expected_config = session.repo / "Specification/SEASIDE_CONFIG_EXAMPLE.toml"
+    expected_config = session.repo / "docs/config.example.toml"
     generated = session.config.read_bytes()
     require(generated.rstrip(b"\n") == expected_config.read_bytes().rstrip(b"\n"),
             "First-use configuration differs from the committed example")

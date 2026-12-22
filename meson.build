@@ -44,7 +44,7 @@ wlroots_tree = 'subprojects/wlroots-0.20.2'
 applied_patch = wlroots_tree / 'scanout-transform.patch'
 current_patch = fs.read('subprojects/packagefiles/wlroots/scanout-transform.patch')
 if fs.exists(wlroots_tree) and (not fs.is_file(applied_patch) or fs.read(applied_patch) != current_patch)
-  error('Stale private wlroots extraction: move subprojects/wlroots-0.20.2 aside, then rerun Meson. See Specification/CONTRIBUTING.md for the non-destructive refresh.')
+  error('Stale private wlroots extraction: move subprojects/wlroots-0.20.2 aside, then rerun Meson. See docs/CONTRIBUTING.md for the non-destructive refresh.')
 endif
 private_wlroots = subproject('wlroots', default_options: [
   'examples=false', 'backends=drm,libinput,x11', 'renderers=gles2,vulkan',
@@ -727,7 +727,7 @@ configure_file(
 )
 install_data('packaging/wlroots/HWDATA.txt', 'packaging/wlroots/LGPL-2.1.txt',
   install_dir: wlroots_license_dir)
-install_data('Specification/SEASIDE_CONFIG_EXAMPLE.toml',
+install_data('docs/config.example.toml',
   rename: 'config.example.toml', install_dir: get_option('datadir') / 'doc' / 'seaside',
 )
 test('part3-session-entry-guard', python,
