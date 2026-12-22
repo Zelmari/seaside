@@ -263,6 +263,19 @@ TEST_F(CursorChoiceTest, UsesTheUsersOwnDefaultThemeDirectory) {
     EXPECT_EQ(choice.theme_source, "user-default");
 }
 
+TEST_F(CursorChoiceTest, UsesTheFirstInstalledThemeThatTheUsersDefaultInherits) {
+    write_default(home.path() / ".icons", "Missing, Distribution");
+    // Left by a tool that writes only the index.
+    fs::create_directories(home.path() / ".icons/default/cursors");
+    auto choice = seaside::choose_cursor({}, {}, {});
+    EXPECT_EQ(choice.theme, "Distribution");
+    EXPECT_EQ(choice.theme_source, "user-default");
+    write_default(home.path() / ".icons", "Missing;Gone");
+    choice = seaside::choose_cursor({}, {}, {});
+    EXPECT_EQ(choice.theme, "Seaside");
+    EXPECT_NE(choice.message.find("'Missing'"), std::string::npos) << choice.message;
+}
+
 TEST_F(CursorChoiceTest, FallsBackToTheBuiltInSetAndSaysWhy) {
     fs::create_directories(system.path() / "Icons only");
     for (const char *name : {"Missing", "Icons only"}) {

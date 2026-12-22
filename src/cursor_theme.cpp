@@ -52,14 +52,26 @@ std::string_view trimmed(std::string_view text) {
                               : text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
 }
 
-std::string first_inherited(const fs::path &index) {
+// The first installed theme that the file inherits, or the first name if none is.
+std::string inherited_theme(const fs::path &index) {
     std::ifstream file(index);
     for (std::string line; std::getline(file, line);) {
         const std::string_view text(line);
         const auto separator = text.find('=');
         if (separator != text.npos && trimmed(text.substr(0, separator)) == "Inherits") {
-            const auto names = text.substr(separator + 1);
-            return std::string(trimmed(names.substr(0, names.find_first_of(",;"))));
+            std::string first;
+            for (auto names = text.substr(separator + 1); !names.empty();) {
+                const auto end = std::min(names.find_first_of(",;"), names.size());
+                const std::string name(trimmed(names.substr(0, end)));
+                names.remove_prefix(std::min(end + 1, names.size()));
+                if (!name.empty() && theme_usable(name)) {
+                    return name;
+                }
+                if (first.empty()) {
+                    first = name;
+                }
+            }
+            return first;
         }
     }
     return {};
@@ -81,10 +93,11 @@ std::string user_default_theme() {
     }
     for (const auto &root : roots) {
         std::error_code error;
-        if (fs::is_directory(root / "default/cursors", error)) {
+        const auto cursors = root / "default/cursors";
+        if (fs::is_directory(cursors, error) && !fs::is_empty(cursors, error)) {
             return "default";
         }
-        if (auto name = first_inherited(root / "default/index.theme"); !name.empty()) {
+        if (auto name = inherited_theme(root / "default/index.theme"); !name.empty()) {
             return name;
         }
     }
@@ -254,7 +267,7 @@ int round_trip(int length, float scale) {
 }
 
 int next_exact(int length, float scale) {
-    // Scales just above 1 have the longest runs without an exact length.
+    // Enough for every scale in the tests. A longer run keeps the length.
     const int last = length + 24;
     for (int candidate = length; candidate <= last; ++candidate) {
         if (round_trip(candidate, scale) == candidate) {
