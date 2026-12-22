@@ -42,7 +42,32 @@
  }
  
  pub trait X11Selection {
-@@ -244,7 +259,11 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+@@ -156,6 +171,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+         }
+     };
+ 
++    let xwayland_socket = connection.try_clone().unwrap();
+     let mut server_state = EarlyServerState::new(dh, data.server(), connection);
+     server_state.run();
+ 
+@@ -229,7 +245,15 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+         xstate.handle_events(&mut server_state);
+ 
+         display.dispatch_clients(&mut *server_state).unwrap();
+-        server_state.run();
++        // Xwayland is disconnected once its socket is full, so leave further input with the
++        // compositor until it catches up. A socket that is more than a quarter full is not ready.
++        let mut xwayland_ready = [PollFd::new(&xwayland_socket, PollFlags::OUT)];
++        let keeps_up = poll(&mut xwayland_ready, Some(&timespec_from_millis(0))) != Ok(0);
++        if keeps_up {
++            server_state.run();
++        } else {
++            server_state.handle_clientside_events();
++        }
+         display.flush_clients().unwrap();
+ 
+         if let Some(sel) = server_state.take_selection_update::<Clipboard>() {
+@@ -244,7 +268,16 @@ pub fn main(mut data: impl RunData) -> Option<()> {
              xstate.update_global_scale(scale);
          }
  
@@ -51,13 +76,18 @@
 +            continue;
 +        }
 +
++        fds[0] = if keeps_up {
++            PollFd::from_borrowed_fd(server_fd, PollFlags::IN)
++        } else {
++            PollFd::new(&xwayland_socket, PollFlags::OUT)
++        };
 +        match poll(&mut fds, server_state.automation_timeout().as_ref()) {
              Ok(_) => {
                  if !fds[3].revents().is_empty() {
                      let status = xwayland_exit_code(&mut quit_rx);
 --- /dev/null
 +++ b/src/server/automation.rs
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,890 @@
 +//! Seats that Seaside creates to send input to an X11 window in the background.
 +//!
 +//! Xwayland gives every seat after the first its own pair of master devices, so such a seat has
@@ -115,6 +145,10 @@
 +    pointer: Option<x::Window>,
 +    /// The pixels of `pointer` that accept input.
 +    points: Vec<Point>,
++    /// The pixel that the pointer is at.
++    position: Option<Point>,
++    /// Where the motions that are still to be handled go.
++    upcoming: Vec<Point>,
 +    keyboard: Option<x::Window>,
 +    /// The last enter from the compositor, to repeat after the user blocked the seat.
 +    entered: Option<(u32, client::wl_surface::WlSurface)>,
@@ -382,9 +416,12 @@
 +            .filter_map(|(w, p)| self.root_pixel(*w, *p))
 +            .collect();
 +        (0..=taken.len() as i32)
-+            .map(|step| if point.0 > step { -step } else { step })
-+            .find(|dx| !taken.contains(&(root.0 + dx, root.1)))
-+            .map_or(point, |dx| (point.0 + dx, point.1))
++            .flat_map(|step| {
++                let away = |from| if from > step { -step } else { step };
++                [(away(point.0), 0), (0, away(point.1))]
++            })
++            .find(|(dx, dy)| !taken.contains(&(root.0 + dx, root.1 + dy)))
++            .map_or(point, |(dx, dy)| (point.0 + dx, point.1 + dy))
 +    }
 +
 +    /// Notes the user's pointer position and returns the position to report to Xwayland.
@@ -621,6 +658,31 @@
 +        }
 +    }
 +
++    /// Looks through a batch of events before they are handled. Each change of the pixels that
++    /// accept input makes Xwayland commit the surface, so make one change for all motions.
++    pub(super) fn expect_motion(&mut self, events: &[(Entity, ObjectEvent)]) {
++        let seats: Vec<_> = self.automation.seats.keys().copied().collect();
++        for entity in seats {
++            let mut upcoming = Vec::new();
++            if let Some(window) = self.automation.seats[&entity].pointer {
++                for (_, event) in events.iter().filter(|(target, _)| *target == entity) {
++                    if let ObjectEvent::Pointer(client::wl_pointer::Event::Motion {
++                        surface_x,
++                        surface_y,
++                        ..
++                    }) = event
++                    {
++                        let point = self.private_position(window, *surface_x, *surface_y);
++                        if !upcoming.contains(&point) {
++                            upcoming.push(point);
++                        }
++                    }
++                }
++            }
++            self.automation.seats.get_mut(&entity).unwrap().upcoming = upcoming;
++        }
++    }
++
 +    fn private_position(&self, window: x::Window, x: f64, y: f64) -> Point {
 +        let scale = self
 +            .windows
@@ -652,7 +714,9 @@
 +        let point = self.private_position(window, x, y);
 +        let previous = self.automation.seats[&entity].pointer;
 +        self.admit(entity, window, vec![point]);
-+        self.automation.seats.get_mut(&entity).unwrap().pointer = Some(window);
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        seat.pointer = Some(window);
++        seat.position = Some(point);
 +        if let Ok(pointer) = self.world.get::<&WlPointer>(entity) {
 +            pointer.enter(serial, &server, center(point.0), center(point.1));
 +        }
@@ -705,6 +769,7 @@
 +    fn leave_pointer(&mut self, entity: Entity, serial: u32) {
 +        let seat = self.automation.seats.get_mut(&entity).unwrap();
 +        seat.points.clear();
++        seat.position = None;
 +        let Some(window) = seat.pointer.take() else {
 +            return self.disengage(entity);
 +        };
@@ -799,11 +864,18 @@
 +                    }
 +                    return;
 +                };
-+                let last = seat.points.last().copied();
 +                let point = self.private_position(window, surface_x, surface_y);
-+                // The pointer is still at the last position until Xwayland handles the motion.
-+                let points = last.into_iter().filter(|p| *p != point).chain([point]);
-+                self.admit(entity, window, points.collect());
++                if !seat.points.contains(&point) {
++                    // The pointer is at the last position until Xwayland handles the motion.
++                    let mut points: Vec<_> = seat.position.into_iter().collect();
++                    for p in seat.upcoming.iter().chain([&point]) {
++                        if !points.contains(p) {
++                            points.push(*p);
++                        }
++                    }
++                    self.admit(entity, window, points);
++                }
++                self.automation.seats.get_mut(&entity).unwrap().position = Some(point);
 +                if let Ok(pointer) = self.world.get::<&WlPointer>(entity) {
 +                    pointer.motion(time, center(point.0), center(point.1));
 +                }
@@ -1423,7 +1495,18 @@
      pub fn run(&mut self) {
          if let Some(r) = self.queue.prepare_read() {
              let fd = r.connection_fd();
-@@ -770,6 +780,7 @@ impl<C: XConnection> ServerState<C> {
+@@ -645,7 +655,9 @@ impl<C: XConnection> ServerState<C> {
+     pub fn handle_clientside_events(&mut self) {
+         self.handle_globals();
+ 
+-        for (target, event) in self.world.read_events() {
++        let events = self.world.read_events();
++        self.expect_motion(&events);
++        for (target, event) in events {
+             if !self.world.contains(target) {
+                 warn!("could not handle clientside event: stale object");
+                 continue;
+@@ -770,6 +782,7 @@ impl<C: XConnection> ServerState<C> {
              self.unfocus = false;
          }
  
@@ -1431,7 +1514,7 @@
          self.handle_selection_events();
          self.handle_activations();
          if let Err(e) = self.queue.flush() {
-@@ -831,6 +842,16 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -831,6 +844,16 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
          let globals = std::mem::take(&mut self.world.removed_globals);
          for global in globals {
              let (global_struct, global_id) = self.globals_map.remove(&global).unwrap();
@@ -1448,7 +1531,7 @@
              self.dh.disable_global::<InnerServerState<S>>(global_id);
              if global_struct.interface == <WlOutput>::interface().name {
                  self.remove_output(global);
-@@ -1064,7 +1085,42 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1064,7 +1087,42 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              return;
          };
  
@@ -1492,7 +1575,7 @@
      }
  
      pub fn can_change_position(&self, window: x::Window) -> bool {
-@@ -1181,6 +1237,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1181,6 +1239,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              if self.last_hovered == Some(window) {
                  self.last_hovered.take();
              }
@@ -1500,7 +1583,7 @@
              win.mapped = false;
          }
  
-@@ -1245,6 +1302,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1245,6 +1304,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
      }
  
      pub fn activate_window(&mut self, window: x::Window) {
@@ -1511,7 +1594,7 @@
          let Some(activation_state) = self.activation_state.as_ref() else {
              return;
          };
-@@ -1282,6 +1343,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1282,6 +1345,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
      }
  
      pub fn move_window(&mut self, window: x::Window) {
@@ -1521,7 +1604,7 @@
          let Some(data) = self
              .windows
              .get(&window)
-@@ -1307,6 +1371,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1307,6 +1373,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
      }
  
      pub fn resize_window(&mut self, window: x::Window, direction: MoveResizeDirection) {
@@ -1531,7 +1614,7 @@
          let Some(data) = self
              .windows
              .get(&window)
-@@ -1354,6 +1421,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1354,6 +1423,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                  self.world.despawn(id).unwrap();
              }
          }
@@ -1539,7 +1622,7 @@
      }
  
      pub fn new_global_scale(&mut self) -> Option<f64> {
-@@ -1416,7 +1484,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1416,7 +1486,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
  
              let window_data = data.get::<&WindowData>().unwrap();
              if window_data.attrs.role.is_popup() {
@@ -1552,7 +1635,7 @@
              }
              splash = window_data.attrs.role == WindowRole::Splash;
  
-@@ -1452,6 +1524,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1452,6 +1526,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              );
          }
  
@@ -1823,7 +1906,7 @@
 +}
 --- /dev/null
 +++ b/src/xstate/automation.rs
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,298 @@
 +//! X server side of the seats Seaside creates for background input.
 +
 +use super::{MaybeBadWindow, RealConnection, XResult};
@@ -1930,7 +2013,12 @@
 +                },
 +            );
 +        }
-+        self.isolated.0.get_mut(&window).unwrap().applied = rectangles;
++        let isolated = self.isolated.0.get_mut(&window).unwrap();
++        let applied = isolated.applied.iter().map(|r| (r.x, r.y));
++        if !points.is_empty() && applied.eq(points.iter().copied()) {
++            return Ok(());
++        }
++        isolated.applied = rectangles;
 +        self.apply_input_shape(window, &self.isolated.0[&window].applied)
 +    }
 +

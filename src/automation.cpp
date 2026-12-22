@@ -11,7 +11,10 @@
 #include <chrono>
 #include <limits>
 #include <linux/input-event-codes.h>
+#include <linux/sockios.h>
 #include <span>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 extern "C" {
 #include <wlr/interfaces/wlr_keyboard.h>
@@ -66,6 +69,21 @@ bool same_tree(wlr_surface *root, wlr_surface *surface) noexcept {
         surface = popup ? popup->parent : nullptr;
     }
     return false;
+}
+
+// libwayland disconnects a client that no longer reads its events once the
+// socket is full. Input for a slow client has to wait long before that, also
+// because the bridge handles the user's own input to X11 windows in turn.
+bool backlogged(wl_client *client) noexcept {
+    const int fd = wl_client_get_fd(client);
+    int unread = 0, capacity = 0;
+    socklen_t size = sizeof(capacity);
+    return ioctl(fd, SIOCOUTQ, &unread) == 0 &&
+           getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, &size) == 0 && unread > capacity / 8;
+}
+
+std::unexpected<IpcError> busy() {
+    return error(std::string(ipc_busy), "The app does not keep up with its input");
 }
 
 } // namespace
@@ -433,6 +451,9 @@ IpcResult Automation::open(int owner, WindowId id) {
                              : "This Wayland connection already has an automation seat");
         }
     }
+    if (backlogged(client)) {
+        return busy();
+    }
     auto connection = std::make_unique<Connection>(client, id, family, input_, x11);
     // The bridge finds the X11 devices of the seat by its name.
     const auto name = x11 ? "seaside-automation-" + std::to_string(++x11_seats_)
@@ -473,6 +494,9 @@ IpcResult Automation::request(int owner, std::string_view method, const IpcJson 
     if (!frame || *frame != params.at("frame_id").get<std::uint64_t>()) {
         return error("stale_frame",
                      "Capture a fresh frame of the target window before sending input");
+    }
+    if (backlogged(connection.client)) {
+        return busy();
     }
     if (method == "automation.key") {
         return connection.send_key(id, surface, params.at("keycode").get<std::uint32_t>(),

@@ -5646,6 +5646,19 @@ bool run_background_automation(const Fixture &fixture) {
     REQUIRE(connection.roundtrip(automated) && automated.axis_events &&
             automated.depressed_modifiers != 0);
 
+    // A client that stops reading for a while must not lose its connection.
+    IpcJson move = pointer;
+    move.erase("button");
+    move.erase("pressed");
+    auto moved = request("automation.move", move);
+    for (int i = 0; i < 100000 && moved; ++i) {
+        move["x"] = 7 + i % 2;
+        moved = request("automation.move", move);
+        wl_display_flush_clients(fixture.display);
+    }
+    REQUIRE(failed(moved, seaside::ipc_busy) && status("ready"));
+    REQUIRE(connection.roundtrip(automated) && request("automation.move", move));
+
     seat.key(KEY_A);
     REQUIRE(connection.roundtrip(foreground) && foreground.keys == 1 &&
             foreground.depressed_modifiers == 0 && desktop.keyboard_window() == foreground_id);
@@ -6091,6 +6104,35 @@ bool run_x11_automation(const Fixture &fixture, const char *bridge, const char *
     REQUIRE(wait([&] { return reply(target, "devices", "devices") == devices; },
                  std::chrono::seconds(8)));
     REQUIRE(reply(target, "state", "state").contains("focused=0"));
+
+    // Requests in a tight loop. A refused one is repeated, as the IPC server does.
+    ++owner;
+    REQUIRE(request("automation.open", open));
+    REQUIRE(wait([&] { return status("ready"); }));
+    clear();
+    unsigned refused = 0;
+    const auto insist = [&](std::string_view method, const IpcJson &params) {
+        auto result = automation.request(owner, method, params);
+        while (!result && result.error().code == seaside::ipc_busy && ++refused &&
+               connection.pump(typist)) {
+            target.read_lines();
+            result = automation.request(owner, method, params);
+        }
+        wl_display_flush_clients(fixture.display);
+        return result.has_value();
+    };
+    auto step = pointer(1, 0);
+    step["relative"] = true;
+    auto press = pointer(5, 5);
+    press["button"] = BTN_LEFT;
+    for (int i = 0; i < 3000; ++i) {
+        REQUIRE(insist("automation.move", step));
+        REQUIRE(i % 6 || insist("automation.click", press));
+    }
+    REQUIRE(wait([&] { return raw_sum() >= 3000; }, std::chrono::seconds(20)));
+    REQUIRE(refused && raw_sum() == 3000);
+    REQUIRE(target.having("pointer-button").size() == 1000);
+    automation.disconnect(owner);
 
     // Connections that close while Xwayland still sets up their devices.
     for (int i = 0; i < 40; ++i) {

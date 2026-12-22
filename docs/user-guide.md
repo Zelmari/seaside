@@ -589,6 +589,10 @@ when a target is lost. Poll `automation.status` through `awaiting_devices`
 to `ready`. A client that cannot bind both devices reports `unsupported_client`.
 Capture again after a `stale_frame` error.
 
+If an app does not keep up with its input, Seaside holds the reply until it does,
+so wait for each reply before you send more. After two seconds the call fails with
+`busy` and has no effect.
+
 An app may ignore a click that arrives together with the focus. Send an
 `automation.move` first if the first click has no effect.
 
