@@ -87,7 +87,7 @@
                      let status = xwayland_exit_code(&mut quit_rx);
 --- /dev/null
 +++ b/src/server/automation.rs
-@@ -0,0 +1,890 @@
+@@ -0,0 +1,897 @@
 +//! Seats that Seaside creates to send input to an X11 window in the background.
 +//!
 +//! Xwayland gives every seat after the first its own pair of master devices, so such a seat has
@@ -149,6 +149,8 @@
 +    position: Option<Point>,
 +    /// Where the motions that are still to be handled go.
 +    upcoming: Vec<Point>,
++    /// The window was raised since the last batch of events arrived.
++    raised: bool,
 +    keyboard: Option<x::Window>,
 +    /// The last enter from the compositor, to repeat after the user blocked the seat.
 +    entered: Option<(u32, client::wl_surface::WlSurface)>,
@@ -638,7 +640,9 @@
 +        let pixels: Vec<_> = points.iter().map(|p| (p.0 as i16, p.1 as i16)).collect();
 +        self.connection.isolate_input(window, &pixels);
 +        self.connection.raise_to_top(window);
-+        self.automation.seats.get_mut(&entity).unwrap().points = points;
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        seat.points = points;
++        seat.raised = true;
 +    }
 +
 +    /// The center of a window, unless the user's pointer is there.
@@ -659,7 +663,8 @@
 +    }
 +
 +    /// Looks through a batch of events before they are handled. Each change of the pixels that
-+    /// accept input makes Xwayland commit the surface, so make one change for all motions.
++    /// accept input makes Xwayland commit the surface, and raising a window waits for Xwayland,
++    /// so do both once for the whole batch.
 +    pub(super) fn expect_motion(&mut self, events: &[(Entity, ObjectEvent)]) {
 +        let seats: Vec<_> = self.automation.seats.keys().copied().collect();
 +        for entity in seats {
@@ -679,7 +684,9 @@
 +                    }
 +                }
 +            }
-+            self.automation.seats.get_mut(&entity).unwrap().upcoming = upcoming;
++            let seat = self.automation.seats.get_mut(&entity).unwrap();
++            seat.upcoming = upcoming;
++            seat.raised = false;
 +        }
 +    }
 +
@@ -895,7 +902,7 @@
 +                let grabbed = !seat.buttons.is_empty();
 +                if pressed {
 +                    seat.buttons.push(button);
-+                    if !grabbed {
++                    if !grabbed && !seat.raised {
 +                        let points = seat.points.clone();
 +                        self.admit(entity, window, points);
 +                    }
