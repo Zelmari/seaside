@@ -182,6 +182,14 @@ def check_external_changes(desktop):
     assert desktop.defaults()[PDF] == f"vendor.desktop;{READER};"
     desktop.apply({}, browser="missing.desktop")
     assert desktop.defaults()[PDF] == f"{READER};"
+
+    # Releasing a type keeps a newer external choice, not the value from before.
+    desktop.mime.write_text(f"{INITIAL}{PDF}={READER};\n")
+    expect(desktop.apply({PDF: "firefox"}), PDF, "applied", FIREFOX)
+    desktop.mime.write_text(desktop.mime.read_text().replace(
+        f"{PDF}={FIREFOX};{READER};\n", f"{PDF}={EDITOR};\n", 1))
+    desktop.apply({}, browser="missing.desktop")
+    assert desktop.defaults()[PDF] == f"{EDITOR};", desktop.defaults()
     desktop.mime.write_text(INITIAL)
 
 
