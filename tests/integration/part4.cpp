@@ -6987,11 +6987,16 @@ int main(int argc, char **argv) {
         config.window.titlebars = false;
         return run_fixture(config,
                            [&](const Fixture &fixture) {
-                               // Meson passes paths relative to the build directory.
-                               std::error_code error;
-                               const auto bridge = std::filesystem::absolute(argv[2], error);
-                               const auto client = std::filesystem::absolute(argv[3], error);
-                               return run_x11_automation(fixture, bridge.c_str(), client.c_str());
+                               try {
+                                   // Meson passes paths relative to the build directory.
+                                   const auto bridge = std::filesystem::absolute(argv[2]);
+                                   const auto client = std::filesystem::absolute(argv[3]);
+                                   return run_x11_automation(fixture, bridge.c_str(),
+                                                             client.c_str());
+                               } catch (const std::exception &exception) {
+                                   std::fprintf(stderr, "%s\n", exception.what());
+                                   return false;
+                               }
                            })
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
