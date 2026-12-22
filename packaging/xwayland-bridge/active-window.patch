@@ -256,22 +256,21 @@
      let (mut f, comp) = TestFixture::new_with_compositor();
 --- a/src/xstate/mod.rs
 +++ b/src/xstate/mod.rs
-@@ -599,6 +599,14 @@ impl XState {
+@@ -599,6 +599,13 @@ impl XState {
              x if x == self.atoms.active_win => {
                  server_state.activate_window(e.window());
              }
 +            x if x == self.atoms.wm_change_state => {
-+                let x::ClientMessageData::Data32(data) = e.data() else {
-+                    unreachable!();
-+                };
-+                if data[0] == WmState::Iconic as u32 {
++                if matches!(e.data(), x::ClientMessageData::Data32([state, ..])
++                    if state == WmState::Iconic as u32)
++                {
 +                    server_state.refuse_minimize(e.window());
 +                }
 +            }
              x if x == self.atoms.moveresize => {
                  let x::ClientMessageData::Data32(data) = e.data() else {
                      unreachable!();
-@@ -934,6 +942,7 @@ xcb::atoms_struct! {
+@@ -934,6 +941,7 @@ xcb::atoms_struct! {
          wm_delete_window => b"WM_DELETE_WINDOW" only_if_exists = false,
          wm_transient_for => b"WM_TRANSIENT_FOR" only_if_exists = false,
          wm_state => b"WM_STATE" only_if_exists = false,
@@ -279,7 +278,7 @@
          wm_s0 => b"WM_S0" only_if_exists = false,
          net_wm_cm_s0 => b"_NET_WM_CM_S0" only_if_exists = false,
          wm_check => b"_NET_SUPPORTING_WM_CHECK" only_if_exists = false,
-@@ -1435,15 +1444,7 @@ impl XConnection for RealConnection {
+@@ -1435,15 +1443,7 @@ impl XConnection for RealConnection {
          }) {
              debug!("ChangeProperty failed ({window:?}: {e:?})");
          }
@@ -296,7 +295,7 @@
  
          if let Some(name) = output_name {
              let Some(output) = self.outputs.get(&name).copied() else {
-@@ -1491,6 +1492,33 @@ impl XConnection for RealConnection {
+@@ -1491,6 +1491,33 @@ impl XConnection for RealConnection {
          }));
      }
  
