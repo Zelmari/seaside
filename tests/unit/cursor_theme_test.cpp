@@ -103,6 +103,40 @@ TEST(CursorArt, KeepsTheArrowTipAtTheHotspot) {
     }
 }
 
+TEST(CursorArt, ListsLegacyNamesUnderTheirShapes) {
+    for (const auto &[alias, shape] : {std::pair{"left_ptr", "default"},
+                                       {"hand2", "pointer"},
+                                       {"left_ptr_watch", "progress"},
+                                       {"watch", "wait"},
+                                       {"xterm", "text"},
+                                       {"fleur", "move"},
+                                       {"crossed_circle", "not-allowed"},
+                                       {"openhand", "grab"},
+                                       {"closedhand", "grabbing"},
+                                       {"right_side", "e-resize"},
+                                       {"top_side", "n-resize"},
+                                       {"top_left_corner", "nw-resize"},
+                                       {"bottom_left_corner", "sw-resize"},
+                                       {"size_hor", "ew-resize"},
+                                       {"size_ver", "ns-resize"},
+                                       {"sb_h_double_arrow", "ew-resize"},
+                                       {"sb_v_double_arrow", "ns-resize"},
+                                       {"size_bdiag", "nesw-resize"},
+                                       {"size-bdiag", "nesw-resize"},
+                                       {"fd_double_arrow", "nesw-resize"},
+                                       {"size_fdiag", "nwse-resize"},
+                                       {"size-fdiag", "nwse-resize"},
+                                       {"bd_double_arrow", "nwse-resize"},
+                                       {"split_h", "col-resize"},
+                                       {"split_v", "row-resize"}}) {
+        SCOPED_TRACE(alias);
+        const auto *found = seaside::find_cursor_shape(shape);
+        ASSERT_TRUE(found);
+        EXPECT_NE((" " + std::string(found->aliases) + " ").find(" " + std::string(alias) + " "),
+                  std::string::npos);
+    }
+}
+
 TEST(CursorThemeFiles, ResolveEveryNameToTheBuiltInArtwork) {
     const char *tool = std::getenv("SEASIDE_CURSOR_THEME_TOOL");
     ASSERT_TRUE(tool);

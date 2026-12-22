@@ -467,8 +467,7 @@ void pencil(CursorCanvas &c) {
 }
 
 constexpr std::array shapes{
-    CursorShape{"default", arrow, 0, 0,
-                "left_ptr arrow top_left_arrow left_arrow right_ptr size-bdiag"},
+    CursorShape{"default", arrow, 0, 0, "left_ptr arrow top_left_arrow left_arrow right_ptr"},
     CursorShape{"context-menu", context_menu, 0, 0, "08ffe1e65f80fcfdf9fff11263e74c48", "default"},
     CursorShape{"help", help, 0, 0,
                 "question_arrow whats_this left_ptr_help gumby "
@@ -517,7 +516,7 @@ constexpr std::array shapes{
                 "sb_v_double_arrow v_double_arrow double_arrow size_ver size-ver sb_down_arrow "
                 "00008160000006810000408080010102"},
     CursorShape{"nesw-resize", rising, 12, 12,
-                "50585d75b494802d0151028115016902 fd_double_arrow size_bdiag "
+                "50585d75b494802d0151028115016902 fd_double_arrow size_bdiag size-bdiag "
                 "fcf1c3c7cd4491d801f1e1c78f100000"},
     CursorShape{"nwse-resize", falling, 12, 12,
                 "38c5dff7c7b8962045400281044508d2 bd_double_arrow size_fdiag size-fdiag "
