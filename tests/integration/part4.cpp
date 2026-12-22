@@ -6985,8 +6985,9 @@ int main(int argc, char **argv) {
         return run_fixture(config,
                            [&](const Fixture &fixture) {
                                // Meson passes paths relative to the build directory.
-                               const auto bridge = std::filesystem::absolute(argv[2]);
-                               const auto client = std::filesystem::absolute(argv[3]);
+                               std::error_code error;
+                               const auto bridge = std::filesystem::absolute(argv[2], error);
+                               const auto client = std::filesystem::absolute(argv[3], error);
                                return run_x11_automation(fixture, bridge.c_str(), client.c_str());
                            })
                    ? EXIT_SUCCESS
