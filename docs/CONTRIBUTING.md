@@ -313,8 +313,10 @@ window lifecycle events, a stalled event subscriber, and frame presentation
 and tracing.
 
 `--input` needs passwordless `sudo` for `/dev/uinput`. It presses
-Super+Return, Super+F and Super+Shift+F, moves a 500 Hz mouse, and presses the
-volume and mute keys when there is a default audio output. `--disruptive`
+Super+Return, Super+F and Super+Shift+F, takes and removes a Super+Shift+S
+screenshot of each monitor, which clears the clipboard, moves a 500 Hz mouse,
+and presses the volume and mute keys when there is a default audio output.
+`--disruptive`
 also needs passwordless `sudo`. It kills the screen-sharing portal and the
 Xwayland bridge and expects both to come back, switches to another console and
 back, and waits for the display to sleep after a one-minute idle timeout.

@@ -708,7 +708,7 @@ fcntl.ioctl(mouse, DESTROY); fcntl.ioctl(kbd, DESTROY)
 '''
 
 
-SUPER, SHIFT, RETURN, KEY_F, MUTE, VOL_DOWN, VOL_UP = 125, 42, 28, 33, 113, 114, 115
+SUPER, SHIFT, RETURN, KEY_F, KEY_S, MUTE, VOL_DOWN, VOL_UP = 125, 42, 28, 33, 31, 113, 114, 115
 
 
 def chord(*codes):
@@ -748,6 +748,40 @@ def exercise_new_terminal(wid, app_id):
     ctl("window", "close")  # the new terminal has focus
     wait_for(lambda: not window(wid), "the terminal to close")
     return f"window {wid} ({app_id}) opened, maximized, fullscreened and closed"
+
+
+@check("input: Super+Shift+S saves and copies a picture of the active monitor only")
+def check_monitor_screenshot():
+    if not any(b["chord"] == "Super+Shift+S" and b["action"] == "exec seaside-screenshot screen"
+               for b in ctl("bindings")["bindings"]):
+        raise Skip("Super+Shift+S has another binding")
+    pattern = os.path.expanduser("~/Pictures/Screenshots/Screenshot-*.png")
+    sizes = []
+    for output in [o for o in ctl("outputs")["outputs"] if o["enabled"]]:
+        ctl("workspace", str(output["workspace_id"]))  # makes its monitor the active one
+        wait_for(lambda: ctl("focus")["output_id"] == output["id"], f"{output['connector']} to be active")
+        before = set(glob.glob(pattern))
+        uinput("keys", chord(SUPER, SHIFT, KEY_S))
+        saved = None
+        try:
+            saved = wait_for(lambda: set(glob.glob(pattern)) - before, "a new screenshot").pop()
+            with open(saved, "rb") as f:
+                # The script copies the picture once it is complete.
+                wait_for(lambda: f.seek(0) == 0 and f.read() == subprocess.run(
+                    ["wl-paste", "--type", "image/png"], capture_output=True, timeout=5).stdout,
+                    "the clipboard to hold the screenshot")
+            width, height = png_size(saved)
+        finally:
+            if saved:
+                os.unlink(saved)
+        mode = output["mode"]["width"], output["mode"]["height"]
+        want = mode[::-1] if output["rotation"] in (90, 270) else mode
+        # grim rounds fractional scales by a pixel or two and enlarges scales below 1.
+        if output["scale"] >= 1 and max(abs(width - want[0]), abs(height - want[1])) > 2:
+            raise AssertionError(f"{output['connector']} is {want}, the picture is {(width, height)}")
+        sizes.append(f"{output['connector']} {width}x{height}")
+    subprocess.run(["wl-copy", "--clear"], timeout=5)
+    return ", ".join(sizes)
 
 
 def volume():
@@ -954,7 +988,7 @@ def main():
             check_clipboard(); check_display_settings(); check_keybind(); check_events()
             check_slow_subscriber(); check_frames(state)
             if args.input:
-                check_keyboard(state); check_pointer(); check_media_keys()
+                check_keyboard(state); check_monitor_screenshot(); check_pointer(); check_media_keys()
             if args.disruptive:
                 check_portal_recovery(); check_satellite_restart(); check_vt_switch(); check_idle_sleep()
         finally:
