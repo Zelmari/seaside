@@ -6092,6 +6092,18 @@ bool run_x11_automation(const Fixture &fixture, const char *bridge, const char *
                  std::chrono::seconds(8)));
     REQUIRE(reply(target, "state", "state").contains("focused=0"));
 
+    // Connections that close while Xwayland still sets up their devices.
+    for (int i = 0; i < 40; ++i) {
+        ++owner;
+        REQUIRE(request("automation.open", open));
+        for (int turns = 0; turns < i % 8; ++turns) {
+            REQUIRE(connection.pump(typist));
+        }
+        automation.disconnect(owner);
+    }
+    REQUIRE(wait([&] { return reply(target, "devices", "devices") == devices; },
+                 std::chrono::seconds(8)));
+
     // The target goes away while a key is held.
     ++owner;
     REQUIRE(request("automation.open", open));

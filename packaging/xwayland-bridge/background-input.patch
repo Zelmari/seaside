@@ -57,7 +57,7 @@
                      let status = xwayland_exit_code(&mut quit_rx);
 --- /dev/null
 +++ b/src/server/automation.rs
-@@ -0,0 +1,809 @@
+@@ -0,0 +1,842 @@
 +//! Seats that Seaside creates to send input to an X11 window in the background.
 +//!
 +//! Xwayland gives every seat after the first its own pair of master devices, so such a seat has
@@ -88,6 +88,9 @@
 +/// Clients in hidden windows can take about a second to get there.
 +const LINGER: Duration = Duration::from_secs(3);
 +
++/// How many closed seats may keep their devices. Each has eight, and X11 only has 256.
++const MAX_LINGERING: usize = 4;
++
 +#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 +pub struct AutomationDevices {
 +    pub pointer: u16,
@@ -101,6 +104,8 @@
 +    name: String,
 +    devices: Option<AutomationDevices>,
 +    keyboard_wanted: bool,
++    /// Whether Xwayland knows what the seat can do. It asks for all devices once it does.
++    announced: bool,
 +    /// Any window of the client that this seat was last in. It may be gone by now.
 +    client: Option<x::Window>,
 +    /// The mapped windows that this seat was in, the most recent one last.
@@ -284,6 +289,23 @@
 +            Duration::ZERO
 +        };
 +        seat.removed = Some((now + linger, global));
++
++        let mut lingering: Vec<_> = self
++            .seats
++            .values_mut()
++            .filter_map(|s| s.removed.as_mut())
++            .map(|(deadline, _)| deadline)
++            .collect();
++        lingering.sort_by(|a, b| b.cmp(a));
++        for deadline in lingering.into_iter().skip(MAX_LINGERING) {
++            *deadline = now;
++        }
++    }
++
++    pub fn announced(&mut self, seat: Entity) {
++        if let Some(seat) = self.seats.get_mut(&seat) {
++            seat.announced = true;
++        }
 +    }
 +}
 +
@@ -317,6 +339,16 @@
 +        let client = (*self.world.get::<&client::wl_seat::WlSeat>(seat).unwrap()).clone();
 +        self.selection_states
 +            .seat_created(&self.qh, &client, &mut self.world);
++    }
++
++    /// Forgets a seat that Xwayland has no devices for, or no longer.
++    pub(super) fn drop_seat(&mut self, seat: Entity) {
++        if let Ok(client) = self.world.get::<&client::wl_seat::WlSeat>(seat) {
++            if client.version() >= client::wl_seat::REQ_RELEASE_SINCE {
++                client.release();
++            }
++        }
++        self.world.despawn(seat).unwrap();
 +    }
 +
 +    /// Pixel of the root window at a position in a window.
@@ -471,12 +503,13 @@
 +    fn remove_seat(&mut self, entity: Entity) {
 +        let seat = self.automation.seats.remove(&entity).unwrap();
 +        debug!("removing {}", seat.name);
-+        if let Ok(client) = self.world.get::<&client::wl_seat::WlSeat>(entity) {
-+            if client.version() >= client::wl_seat::REQ_RELEASE_SINCE {
-+                client.release();
-+            }
++        if seat.announced {
++            // Xwayland may still be about to ask this seat for its devices. It releases the
++            // keyboard last, once it has seen that the seat is gone.
++            self.automation.released.insert(entity);
++        } else {
++            self.drop_seat(entity);
 +        }
-+        self.automation.released.insert(entity);
 +        let (_, global) = seat.removed.unwrap();
 +        self.dh
 +            .disable_global::<InnerServerState<C::X11Selection>>(global);
@@ -922,7 +955,7 @@
 +                    client.release();
 +                }
 +                if state.automation.keyboard_released(*entity) {
-+                    state.world.despawn(*entity).unwrap();
++                    state.drop_seat(*entity);
 +                }
              }
              _ => unreachable!(),
@@ -1041,17 +1074,19 @@
              Request::Destroy => {}
 --- a/src/server/event.rs
 +++ b/src/server/event.rs
-@@ -542,6 +542,9 @@ impl Event for client::wl_buffer::Event {
+@@ -542,6 +542,11 @@ impl Event for client::wl_buffer::Event {
  
  impl Event for client::wl_seat::Event {
      fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
-+        if let Self::Name { name } = &self {
-+            state.seat_named(target, name);
++        match &self {
++            Self::Name { name } => state.seat_named(target, name),
++            Self::Capabilities { .. } => state.automation.announced(target),
++            _ => {}
 +        }
          let server = state.world.get::<&WlSeat>(target).unwrap();
          simple_event_shunt! {
              server, self => [
-@@ -565,8 +568,76 @@ impl CurrentSurface {
+@@ -565,8 +570,76 @@ impl CurrentSurface {
  }
  pub struct LastClickSerial(pub client::wl_seat::WlSeat, pub u32);
  
@@ -1128,7 +1163,7 @@
          // Workaround GTK (stupidly) autoclosing popups if it receives an wl_pointer.enter
          // event shortly after creation.
          // When Niri creates a popup, it immediately sends wl_pointer.enter on the new surface,
-@@ -620,9 +691,9 @@ impl Event for client::wl_pointer::Event {
+@@ -620,9 +693,9 @@ impl Event for client::wl_pointer::Event {
              Self::Enter {
                  serial,
                  ref surface,
@@ -1140,7 +1175,7 @@
                  let connection = &mut state.connection;
                  let state = &mut state.inner;
                  let mut cmd = CommandBuffer::new();
-@@ -655,8 +726,8 @@ impl Event for client::wl_pointer::Event {
+@@ -655,8 +728,8 @@ impl Event for client::wl_pointer::Event {
                  let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
                  let mut do_enter = || {
                      debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
@@ -1151,7 +1186,7 @@
                      if !surface_is_popup {
                          state.last_hovered = Some(*window);
                      }
-@@ -691,6 +762,7 @@ impl Event for client::wl_pointer::Event {
+@@ -691,6 +764,7 @@ impl Event for client::wl_pointer::Event {
                  cmd.run_on(&mut state.world);
              }
              Self::Leave { serial, surface } => {
@@ -1159,7 +1194,7 @@
                  let _ = state.world.remove_one::<PendingEnter>(target);
                  if !surface.is_alive() {
                      return;
-@@ -735,17 +807,13 @@ impl Event for client::wl_pointer::Event {
+@@ -735,17 +809,13 @@ impl Event for client::wl_pointer::Event {
                          return;
                      }
                  }
@@ -1184,7 +1219,7 @@
              }
              Self::Button {
                  serial,
-@@ -806,42 +874,50 @@ impl Event for client::wl_pointer::Event {
+@@ -806,42 +876,50 @@ impl Event for client::wl_pointer::Event {
                  if current_surface.is_some_and(CurrentSurface::is_decoration) {
                      return;
                  }
@@ -1264,7 +1299,7 @@
          let state = state.deref_mut();
          let data = state.world.entity(target).unwrap();
          let keyboard = data.get::<&WlKeyboard>().unwrap();
-@@ -911,26 +987,7 @@ impl Event for client::wl_keyboard::Event {
+@@ -911,26 +989,7 @@ impl Event for client::wl_keyboard::Event {
                  ));
                  keyboard.key(serial, time, key, convert_wenum(key_state));
              }
@@ -1292,7 +1327,7 @@
          }
      }
  }
-@@ -949,6 +1006,7 @@ impl Event for client::wl_touch::Event {
+@@ -949,6 +1008,7 @@ impl Event for client::wl_touch::Event {
                  let mut cmd = CommandBuffer::new();
                  {
                      let connection = &mut state.connection;
@@ -1300,7 +1335,7 @@
                      let world = &mut state.inner.world;
                      let s_entity = surface.data().copied();
                      let mut s_query = s_entity.and_then(|key| {
-@@ -960,7 +1018,7 @@ impl Event for client::wl_touch::Event {
+@@ -960,7 +1020,7 @@ impl Event for client::wl_touch::Event {
                          s_query.as_mut().and_then(|q| q.get())
                      {
                          cmd.insert_one(target, *s_factor);
@@ -1309,7 +1344,7 @@
                          let touch = world.get::<&WlTouch>(target).unwrap();
                          touch.down(serial, time, s_surface, id, x * s_factor.0, y * s_factor.0);
                      } else if let Some(&DecorationMarker { parent }) = surface.data() {
-@@ -1452,6 +1510,10 @@ impl Event for c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event {
+@@ -1452,6 +1512,10 @@ impl Event for c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event {
  impl Event for zwp_relative_pointer_v1::Event {
      fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
          let server = state.world.get::<&RelativePointerServer>(target).unwrap();
@@ -1557,7 +1592,7 @@
  }
  
  type EarlyTestFixture = TestFixture<NoConnection<FakeX11Selection>>;
-@@ -3493,3 +3518,156 @@ fn decorations_max_height_int_max() {
+@@ -3493,3 +3518,200 @@ fn decorations_max_height_int_max() {
  /// See Pointer::handle_event for an explanation.
  #[test]
  fn popup_pointer_motion_workaround() {}
@@ -1616,6 +1651,66 @@
 +    assert!(f.testwl.get_surface_data(id).unwrap().buffer.is_some());
 +}
 +
++fn bind_private_seat(f: &mut TestFixture<FakeXConnection>) -> TestObject<WlSeat> {
++    f.testwl.new_private_seat("seaside-automation-1");
++    f.run();
++    f.run();
++    let mut events = std::mem::take(&mut *f.registry.data.events.lock().unwrap());
++    events.retain(
++        |e| matches!(e, Ev::<WlRegistry>::Global { interface, .. } if interface == "wl_seat"),
++    );
++    let Some(Ev::<WlRegistry>::Global { name, version, .. }) = events.pop() else {
++        panic!("The seat was not advertised");
++    };
++    TestObject::<WlSeat>::from_request(
++        &f.registry.obj,
++        Req::<WlRegistry>::Bind {
++            name,
++            id: (WlSeat::interface(), version),
++        },
++    )
++}
++
++/// How many seats the satellite keeps, including the user's own.
++fn kept_seats(f: &TestFixture<FakeXConnection>) -> usize {
++    f.satellite
++        .world
++        .query::<&wayland_server::protocol::wl_seat::WlSeat>()
++        .iter()
++        .count()
++}
++
++#[test]
++fn private_seat_removed_during_setup() {
++    let (mut f, _comp) = TestFixture::new_with_compositor();
++    let seat = bind_private_seat(&mut f);
++    f.run();
++    f.run();
++    assert_eq!(kept_seats(&f), 2);
++    f.testwl.remove_private_seat();
++    f.run();
++    f.run();
++
++    // Xwayland had already been told what the seat can do.
++    let pointer = TestObject::<WlPointer>::from_request(&seat.obj, wl_seat::Request::GetPointer {});
++    let keyboard =
++        TestObject::<WlKeyboard>::from_request(&seat.obj, wl_seat::Request::GetKeyboard {});
++    f.run();
++    // A pointer from a released seat would be a dead object, and crash on its next use.
++    assert!(f.testwl.private_seat().pointer.is_some());
++    assert!(!f.testwl.private_seat().released);
++
++    pointer.obj.send_request(Req::<WlPointer>::Release).unwrap();
++    keyboard
++        .obj
++        .send_request(Req::<WlKeyboard>::Release)
++        .unwrap();
++    f.run();
++    f.run();
++    assert!(f.testwl.private_seat().released);
++    assert_eq!(kept_seats(&f), 1);
++}
++
 +#[test]
 +fn private_seat() {
 +    let (mut f, comp) = TestFixture::new_with_compositor();
@@ -1629,23 +1724,7 @@
 +    f.testwl.move_pointer_to(other_id, 3.0, 3.0);
 +    f.run();
 +
-+    f.testwl.new_private_seat("seaside-automation-1");
-+    f.run();
-+    f.run();
-+    let mut events = std::mem::take(&mut *f.registry.data.events.lock().unwrap());
-+    events.retain(
-+        |e| matches!(e, Ev::<WlRegistry>::Global { interface, .. } if interface == "wl_seat"),
-+    );
-+    let Some(Ev::<WlRegistry>::Global { name, version, .. }) = events.pop() else {
-+        panic!("The seat was not advertised");
-+    };
-+    let seat = TestObject::<WlSeat>::from_request(
-+        &f.registry.obj,
-+        Req::<WlRegistry>::Bind {
-+            name,
-+            id: (WlSeat::interface(), version),
-+        },
-+    );
++    let seat = bind_private_seat(&mut f);
 +    f.run();
 +    f.run();
 +    let pointer = TestObject::<WlPointer>::from_request(&seat.obj, wl_seat::Request::GetPointer {});
@@ -2207,13 +2286,21 @@
              tablet: None,
              tablet_tool: None,
              configure_serial: 0,
-@@ -877,6 +879,16 @@ impl Server {
+@@ -877,6 +879,24 @@ impl Server {
          self.display.flush_clients().unwrap();
      }
  
 +    pub fn new_private_seat(&mut self, name: &str) {
-+        self.dh
-+            .create_global::<State, WlSeat, _>(5, name.to_string());
++        self.state.private_seat.global = Some(
++            self.dh
++                .create_global::<State, WlSeat, _>(5, name.to_string()),
++        );
++        self.display.flush_clients().unwrap();
++    }
++
++    pub fn remove_private_seat(&mut self) {
++        let global = self.state.private_seat.global.take().unwrap();
++        self.dh.disable_global::<State>(global);
 +        self.display.flush_clients().unwrap();
 +    }
 +
@@ -2224,7 +2311,7 @@
      pub fn new_output(&mut self) {
          self.state.last_output_global = Some(self.dh.create_global::<State, WlOutput, _>(4, ()));
          self.display.flush_clients().unwrap();
-@@ -1413,11 +1425,57 @@ impl GlobalDispatch<WlSeat, ()> for State {
+@@ -1413,11 +1433,59 @@ impl GlobalDispatch<WlSeat, ()> for State {
          data_init: &mut wayland_server::DataInit<'_, Self>,
      ) {
          let seat = data_init.init(resource, ());
@@ -2237,6 +2324,8 @@
 +/// A second seat, with the name in its global data.
 +#[derive(Default)]
 +pub struct PrivateSeat {
++    global: Option<GlobalId>,
++    pub released: bool,
 +    pub pointer: Option<WlPointer>,
 +    pub keyboard: Option<WlKeyboard>,
 +}
@@ -2273,7 +2362,7 @@
 +            wl_seat::Request::GetKeyboard { id } => {
 +                state.private_seat.keyboard = Some(data_init.init(id, ()));
 +            }
-+            wl_seat::Request::Release => {}
++            wl_seat::Request::Release => state.private_seat.released = true,
 +            other => todo!("unhandled request {other:?}"),
 +        }
 +    }
