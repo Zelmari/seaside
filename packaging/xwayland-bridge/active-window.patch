@@ -24,7 +24,7 @@
                              *data.get::<&x::Window>().unwrap(),
 --- a/src/server/mod.rs
 +++ b/src/server/mod.rs
-@@ -241,6 +241,8 @@ struct ToplevelData {
+@@ -244,6 +244,8 @@ struct ToplevelData {
      toplevel: XdgToplevel,
      xdg: XdgSurfaceData,
      fullscreen: bool,
@@ -33,7 +33,7 @@
      decoration: decoration::DecorationsData,
  }
  
-@@ -429,6 +431,12 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
+@@ -432,6 +434,12 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
      fn send_take_focus(&mut self, _: x::Window) {
          debug!("could not send take focus without XWayland initialized");
      }
@@ -46,7 +46,7 @@
      fn close_window(&mut self, _: x::Window) {
          debug!("could not close window without XWayland initialized");
      }
-@@ -476,6 +484,10 @@ pub struct InnerServerState<S: X11Selection> {
+@@ -479,6 +487,10 @@ pub struct InnerServerState<S: X11Selection> {
      to_focus: Option<FocusData>,
      unfocus: bool,
      last_focused_toplevel: Option<x::Window>,
@@ -57,7 +57,7 @@
      last_hovered: Option<x::Window>,
  
      xdg_wm_base: XdgWmBase,
-@@ -578,6 +590,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -582,6 +594,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
              to_focus: None,
              unfocus: false,
              last_focused_toplevel: None,
@@ -66,7 +66,7 @@
              last_hovered: None,
              xdg_wm_base,
              compositor,
-@@ -756,6 +770,10 @@ impl<C: XConnection> ServerState<C> {
+@@ -768,6 +782,10 @@ impl<C: XConnection> ServerState<C> {
                      "focusing (take_focus={has_take_focus:?}) {} {window:?}",
                      if is_popup { "popup" } else { "window" }
                  );
@@ -77,7 +77,7 @@
                  if has_take_focus {
                      self.connection.send_take_focus(window);
                  } else {
-@@ -766,8 +784,18 @@ impl<C: XConnection> ServerState<C> {
+@@ -778,8 +796,18 @@ impl<C: XConnection> ServerState<C> {
                  }
              } else if self.unfocus {
                  self.connection.focus_window(x::WINDOW_NONE, None);
@@ -95,8 +95,8 @@
 +            }
          }
  
-         self.handle_selection_events();
-@@ -807,6 +835,14 @@ impl<C: XConnection> ServerState<C> {
+         self.update_automation();
+@@ -820,6 +848,14 @@ impl<C: XConnection> ServerState<C> {
          }
      }
  
@@ -111,7 +111,7 @@
      fn close_x_window(&mut self, window: x::Window) {
          debug!("sending close request to {window:?}");
          self.connection.close_window(window);
-@@ -824,6 +860,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -837,6 +873,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
          self.queue.as_fd()
      }
  
@@ -125,7 +125,7 @@
      fn handle_globals(&mut self) {
          let globals = std::mem::take(&mut self.world.new_globals);
          handle_new_globals::<S>(&mut self.globals_map, &self.dh, &globals);
-@@ -1178,6 +1221,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1236,6 +1279,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              if matches!(self.last_focused_toplevel, Some(x) if x == window) {
                  self.last_focused_toplevel.take();
              }
@@ -135,7 +135,7 @@
              if self.last_hovered == Some(window) {
                  self.last_hovered.take();
              }
-@@ -1591,6 +1637,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1668,6 +1714,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              },
              toplevel,
              fullscreen: false,
@@ -153,8 +153,8 @@
 +    normal_state_window: Option<Window>,
      windows: HashMap<Window, WindowData>,
      set_window_dims_counter: usize,
- }
-@@ -229,7 +231,7 @@ impl super::XConnection for FakeXConnection {
+     automation_devices: Option<super::AutomationDevices>,
+@@ -233,7 +235,7 @@ impl super::XConnection for FakeXConnection {
      #[track_caller]
      fn focus_window(&mut self, window: Window, _output_name: Option<String>) {
          assert!(
@@ -163,7 +163,7 @@
              "Unknown window: {window:?}"
          );
          self.focused_window = window.into();
-@@ -244,6 +246,14 @@ impl super::XConnection for FakeXConnection {
+@@ -248,6 +250,14 @@ impl super::XConnection for FakeXConnection {
          self.send_take_focus_window = window.into();
      }
  
@@ -178,7 +178,7 @@
      fn raise_to_top(&mut self, window: Window) {
          assert!(
              self.windows.contains_key(&window),
-@@ -1888,6 +1898,75 @@ fn popup_send_take_focus_when_advertised() {
+@@ -1913,6 +1923,75 @@ fn popup_send_take_focus_when_advertised() {
      }
  }
  
@@ -256,7 +256,7 @@
      let (mut f, comp) = TestFixture::new_with_compositor();
 --- a/src/xstate/mod.rs
 +++ b/src/xstate/mod.rs
-@@ -563,6 +563,14 @@ impl XState {
+@@ -599,6 +599,14 @@ impl XState {
              x if x == self.atoms.active_win => {
                  server_state.activate_window(e.window());
              }
@@ -271,7 +271,7 @@
              x if x == self.atoms.moveresize => {
                  let x::ClientMessageData::Data32(data) = e.data() else {
                      unreachable!();
-@@ -898,6 +906,7 @@ xcb::atoms_struct! {
+@@ -934,6 +942,7 @@ xcb::atoms_struct! {
          wm_delete_window => b"WM_DELETE_WINDOW" only_if_exists = false,
          wm_transient_for => b"WM_TRANSIENT_FOR" only_if_exists = false,
          wm_state => b"WM_STATE" only_if_exists = false,
@@ -279,7 +279,7 @@
          wm_s0 => b"WM_S0" only_if_exists = false,
          net_wm_cm_s0 => b"_NET_WM_CM_S0" only_if_exists = false,
          wm_check => b"_NET_SUPPORTING_WM_CHECK" only_if_exists = false,
-@@ -1397,15 +1406,7 @@ impl XConnection for RealConnection {
+@@ -1435,15 +1444,7 @@ impl XConnection for RealConnection {
          }) {
              debug!("ChangeProperty failed ({window:?}: {e:?})");
          }
@@ -296,7 +296,7 @@
  
          if let Some(name) = output_name {
              let Some(output) = self.outputs.get(&name).copied() else {
-@@ -1453,6 +1454,33 @@ impl XConnection for RealConnection {
+@@ -1491,6 +1492,33 @@ impl XConnection for RealConnection {
          }));
      }
  

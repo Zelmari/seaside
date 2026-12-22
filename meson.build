@@ -509,7 +509,8 @@ endif
 bridge_program = find_program(bridge_path)
 bridge_version = run_command(bridge_program, '-version', check: false)
 bridge_patches = files('packaging/xwayland-bridge/data-control.patch',
-  'packaging/xwayland-bridge/tearing-control.patch', 'packaging/xwayland-bridge/active-window.patch')
+  'packaging/xwayland-bridge/tearing-control.patch', 'packaging/xwayland-bridge/background-input.patch',
+  'packaging/xwayland-bridge/active-window.patch')
 # Track each input so Meson rechecks even a user-supplied helper when a patch changes.
 patch_hashes = []
 foreach patch : bridge_patches
@@ -626,9 +627,10 @@ test('part7-satellite', satellite_tests, suite: ['unit', 'part7'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '7', 'SEASIDE_REQUIREMENTS': '3,11,12.2b'},
 )
 
-executable(
+x11_client = executable(
   'seaside-part7-x11-client', 'tests/integration/part7_x11_client.cpp',
-  dependencies: [dependency('xcb', method: 'pkg-config'), dependency('xcb-xfixes', method: 'pkg-config')],
+  dependencies: [dependency('xcb', method: 'pkg-config'), dependency('xcb-xfixes', method: 'pkg-config'),
+                 dependency('xcb-xinput', method: 'pkg-config')],
   install: false,
 )
 
@@ -1009,7 +1011,7 @@ part4_fixture = executable(
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
               '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
-              automation_foundation, ipc_foundation], install: false,
+              automation_foundation, ipc_foundation, session_foundation], install: false,
 )
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
@@ -1042,7 +1044,7 @@ pointer_path_bench = executable(
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
               '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
-              automation_foundation, ipc_foundation], install: false,
+              automation_foundation, ipc_foundation, session_foundation], install: false,
 )
 benchmark('pointer-path', pointer_path_bench, timeout: 60)
 projection_sync_model = shared_library('seaside-projection-sync-model',
@@ -1071,6 +1073,12 @@ test('part13-workspace-runtime', workspace_runtime_tests, suite: ['unit', 'part1
 )
 test('part13-background-automation', part4_fixture, args: ['background-automation'],
   suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.3'},
+)
+# Starts the prepared bridge and the installed Xwayland.
+test('part13-x11-automation', part4_fixture,
+  args: ['x11-automation', bridge_binary, x11_client],
+  suite: ['integration', 'part13'], timeout: 60,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '13.5.3'},
 )
 if grim.found()

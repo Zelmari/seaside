@@ -10,6 +10,7 @@
 #include "part3_bridge.hpp"
 #include "pointer-constraints-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
+#include "satellite.hpp"
 #include "server.hpp"
 #include "storage_fd.hpp"
 #include "test_directory.hpp"
@@ -44,6 +45,7 @@
 #include <png.h>
 #include <poll.h>
 #include <span>
+#include <spawn.h>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -2296,6 +2298,12 @@ struct LayerSeat : seaside::TtyInputObserver {
 
     void pointer_locked(bool value) noexcept override { locked = value; }
 
+    void pointer_constraint_changed() noexcept override {
+        if (automation) {
+            automation->projection_changed();
+        }
+    }
+
     bool pointer_button(std::uint64_t window, std::uint32_t button, bool pressed,
                         std::uint8_t mods) noexcept override {
         return fixture.desktop.button(window, button, pressed, mods, x, y);
@@ -2343,6 +2351,7 @@ struct LayerSeat : seaside::TtyInputObserver {
     unsigned shortcuts = 0;
     unsigned placements = 0;
     bool locked = false;
+    seaside::Automation *automation = nullptr;
 };
 
 bool run_cross_output_cycle(const Fixture &fixture) {
@@ -5688,7 +5697,7 @@ bool run_background_automation(const Fixture &fixture) {
     REQUIRE(foreground_id && foreground_id != background_id);
     const auto foreground_geometry = desktop.windows().view(*foreground_id).geometry;
 
-    seaside::Automation automation(fixture.display, desktop, scene, {}, seat.input->seat());
+    seaside::Automation automation(fixture.display, desktop, scene, {}, seat.input.get());
     desktop.on_projection([&] { automation.projection_changed(); });
     struct ResetProjection {
         seaside::Desktop &desktop;
@@ -5741,6 +5750,19 @@ bool run_background_automation(const Fixture &fixture) {
     REQUIRE(request("automation.key", shift));
     REQUIRE(connection.roundtrip(automated) && automated.axis_events &&
             automated.depressed_modifiers != 0);
+
+    // A client that stops reading for a while must not lose its connection.
+    IpcJson move = pointer;
+    move.erase("button");
+    move.erase("pressed");
+    auto moved = request("automation.move", move);
+    for (int i = 0; i < 100000 && moved; ++i) {
+        move["x"] = 7 + i % 2;
+        moved = request("automation.move", move);
+        wl_display_flush_clients(fixture.display);
+    }
+    REQUIRE(failed(moved, seaside::ipc_busy) && status("ready"));
+    REQUIRE(connection.roundtrip(automated) && request("automation.move", move));
 
     seat.key(KEY_A);
     REQUIRE(connection.roundtrip(foreground) && foreground.keys == 1 &&
@@ -5818,6 +5840,435 @@ bool run_background_automation(const Fixture &fixture) {
     seat.key(KEY_B);
     REQUIRE(connection.roundtrip(foreground) && foreground.keys == 2 &&
             desktop.keyboard_window() == foreground_id);
+    desktop.remove_output(right_output);
+    desktop.remove_output(left_output);
+    REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
+// Runs seaside-part7-x11-client and collects the lines it prints.
+class X11Client {
+  public:
+    ~X11Client() {
+        if (pid_ > 0) {
+            kill(pid_, SIGKILL);
+            waitpid(pid_, nullptr, 0);
+        }
+        close(input_);
+        close(output_);
+    }
+
+    bool start(const char *executable, const char *title, const char *size,
+               const std::string &display, std::string_view authority) {
+        int in[2], out[2];
+        if (pipe2(in, O_CLOEXEC) < 0) {
+            return false;
+        }
+        input_ = in[1];
+        if (pipe2(out, O_CLOEXEC) < 0) {
+            close(in[0]);
+            return false;
+        }
+        output_ = out[0];
+        std::vector<std::string> environment{"DISPLAY=" + display,
+                                             "XAUTHORITY=" + std::string(authority)};
+        std::vector<std::string> arguments{executable, "--pointer-probe",
+                                           std::string("--title=") + title,
+                                           std::string("--size=") + size};
+        std::vector<char *> argv, envp;
+        for (auto &value : arguments) {
+            argv.push_back(value.data());
+        }
+        for (auto &value : environment) {
+            envp.push_back(value.data());
+        }
+        argv.push_back(nullptr);
+        envp.push_back(nullptr);
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+        const int failed =
+            posix_spawn(&pid_, executable, &actions, nullptr, argv.data(), envp.data());
+        posix_spawn_file_actions_destroy(&actions);
+        close(in[0]);
+        close(out[1]);
+        if (failed) {
+            pid_ = 0;
+        }
+        return !failed && fcntl(output_, F_SETFL, O_NONBLOCK) == 0;
+    }
+
+    bool send(std::string line) const {
+        line += '\n';
+        return write(input_, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+    }
+
+    void read_lines() {
+        char buffer[4096];
+        for (ssize_t length; (length = read(output_, buffer, sizeof(buffer))) > 0;) {
+            pending_.append(buffer, static_cast<std::size_t>(length));
+        }
+        for (std::size_t end; (end = pending_.find('\n')) != std::string::npos;) {
+            lines.push_back(pending_.substr(0, end));
+            pending_.erase(0, end + 1);
+        }
+    }
+
+    // Lines with this prefix, without event times, which differ on each run.
+    std::vector<std::string> having(std::string_view prefix) const {
+        std::vector<std::string> found;
+        for (const auto &line : lines) {
+            if (line.starts_with(prefix)) {
+                auto text = line;
+                if (line.starts_with("pointer-")) {
+                    const auto time = text.find(' ');
+                    text.erase(time, text.find(' ', time + 1) - time);
+                }
+                found.push_back(std::move(text));
+            }
+        }
+        return found;
+    }
+
+    std::string last(std::string_view prefix) const {
+        const auto found = having(prefix);
+        return found.empty() ? std::string() : found.back();
+    }
+
+    std::vector<std::string> lines;
+
+  private:
+    pid_t pid_ = 0;
+    int input_ = -1;
+    int output_ = -1;
+    std::string pending_;
+};
+
+// Background input for X11 windows, through the real bridge and Xwayland. The
+// user works in a Wayland window or in an X11 window on the same X server.
+bool run_x11_automation(const Fixture &fixture, const char *bridge, const char *x11_client) {
+    using Lines = std::vector<std::string>;
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    const seaside::test::Directory runtime;
+    REQUIRE(setenv("XDG_RUNTIME_DIR", runtime.path().c_str(), true) == 0);
+    const char *socket = wl_display_add_socket_auto(fixture.display);
+    REQUIRE(socket);
+    // A private root for the X11 sockets needs no access to the shared one.
+    const auto root = runtime.path().string();
+    auto created = seaside::Satellite::reserve(wl_display_get_event_loop(fixture.display), socket,
+                                               root, bridge, root);
+    REQUIRE(created && (*created)->enable());
+    const auto &satellite = **created;
+    const auto display = root + "/.X11-unix/X" + std::string(satellite.display_name().substr(1));
+
+    auto left = fixture.output();
+    auto right = fixture.output();
+    REQUIRE(left && right && wlr_data_device_manager_create(fixture.display));
+    auto *left_output = part3_output_handle(left.get());
+    auto *right_output = part3_output_handle(right.get());
+    REQUIRE(desktop.add_output(left_output, "left", output_bounds));
+    REQUIRE(desktop.add_output(right_output, "right", {160, 0, 160, 90}));
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                   capture->copy_manager()));
+    REQUIRE(capture->add_output(left_output, 0, 0) && capture->add_output(right_output, 160, 0));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    seaside::Automation automation(
+        fixture.display, desktop, scene, [&](pid_t pid) { return satellite.is_peer(pid); },
+        seat.input.get());
+    seat.automation = &automation;
+    desktop.on_projection([&] { automation.projection_changed(); });
+    struct Reset {
+        seaside::Desktop &desktop;
+        LayerSeat &seat;
+        ~Reset() {
+            desktop.on_projection({});
+            seat.automation = nullptr;
+        }
+    } reset{desktop, seat};
+
+    Connection connection(fixture.display);
+    Client typist;
+    REQUIRE(connection.connect(typist));
+    X11Client user, target;
+    const auto wait = [&](auto ready, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        for (;;) {
+            user.read_lines();
+            target.read_lines();
+            if (ready()) {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline || !connection.pump(typist)) {
+                for (const auto &line : target.lines) {
+                    std::fprintf(stderr, "target: %s\n", line.c_str());
+                }
+                for (const auto &line : user.lines) {
+                    std::fprintf(stderr, "user: %s\n", line.c_str());
+                }
+                return false;
+            }
+        }
+    };
+    const auto reply = [&](X11Client &client, const char *command, std::string_view prefix) {
+        const auto before = client.having(prefix).size();
+        client.send(command);
+        wait([&] { return client.having(prefix).size() > before; });
+        return client.last(prefix);
+    };
+    const auto clear = [&] {
+        user.lines.clear();
+        target.lines.clear();
+    };
+
+    // The target maps on a workspace that is hidden again afterwards.
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    REQUIRE(target.start(x11_client, "target", "60x40", display, satellite.authority_path()));
+    REQUIRE(wait([&] { return desktop.keyboard_window().has_value(); }));
+    const auto target_id = *desktop.keyboard_window();
+    REQUIRE(wait([&] { return target.last("focus") == "focus-in"; }));
+    seat.click(165, 30);
+    REQUIRE(user.start(x11_client, "user", "60x40", display, satellite.authority_path()));
+    REQUIRE(wait([&] { return desktop.keyboard_window().value_or(target_id) != target_id; }));
+    const auto user_id = *desktop.keyboard_window();
+    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(connection.open(typist) && connection.attach(typist, 56, 44, true, red));
+    const auto typist_id = desktop.keyboard_window();
+    REQUIRE(typist_id && *typist_id != target_id && *typist_id != user_id);
+    REQUIRE(wait([&] { return target.last("focus") == "focus-out"; }));
+    const auto devices = reply(target, "devices", "devices");
+    REQUIRE(reply(target, "raw", "raw ") == "raw ok");
+
+    using seaside::IpcJson;
+    int owner = 42;
+    const auto request = [&](std::string_view method, const IpcJson &params = IpcJson::object()) {
+        const auto result = automation.request(owner, method, params);
+        if (!result) {
+            std::fprintf(stderr, "%.*s: %s\n", static_cast<int>(method.size()), method.data(),
+                         result.error().code.c_str());
+        }
+        return result.has_value();
+    };
+    const auto status = [&](std::string_view expected) {
+        const auto result = automation.request(owner, "automation.status", IpcJson::object());
+        return result && result->at("state") == expected;
+    };
+    const auto pointer = [&](int x, int y) {
+        return IpcJson{
+            {"frame_id", scene.window_capture_frame_id(target_id).value_or(0)}, {"x", x}, {"y", y}};
+    };
+    const auto click = [&](int x, int y) {
+        auto params = pointer(x, y);
+        params["button"] = BTN_LEFT;
+        return request("automation.click", params);
+    };
+    const auto turn = [&](int x, int y) {
+        auto params = pointer(x, y);
+        params["relative"] = true;
+        return request("automation.move", params);
+    };
+    const auto key = [&](unsigned code, bool pressed) {
+        auto params = pointer(0, 0);
+        params.erase("x");
+        params.erase("y");
+        params["keycode"] = code;
+        params["pressed"] = pressed;
+        return request("automation.key", params);
+    };
+    const IpcJson open{{"window_id", target_id}};
+
+    // The user types in a Wayland window.
+    clear();
+    REQUIRE(request("automation.open", open) && status("awaiting_devices"));
+    REQUIRE(wait([&] { return status("ready"); }));
+    REQUIRE(click(14, 16) && key(KEY_W, true));
+    REQUIRE(wait([&] { return target.last("key") == "key 25 press state=0"; }));
+    REQUIRE((target.having("pointer-button") ==
+             Lines{"pointer-button 1 press 14 16", "pointer-button 1 release 14 16"}));
+    REQUIRE((target.having("focus") == Lines{"focus-in"}));
+    REQUIRE(reply(target, "state", "state") == "state focused=1 pointer=14,16 mask=0 keys=1");
+    REQUIRE(reply(user, "state", "state").contains("focused=0") &&
+            user.last("state").ends_with("mask=0 keys=0"));
+    seat.key(KEY_A);
+    REQUIRE(connection.roundtrip(typist) && typist.keys == 1 &&
+            desktop.keyboard_window() == typist_id);
+
+    // The user types and clicks in another X11 window. The two windows are at
+    // the same place in the X11 screen, and even the pointers can be.
+    const auto box = desktop.windows().view(user_id).geometry;
+    clear();
+    seat.click(box.x + 14, box.y + 16);
+    REQUIRE(wait([&] { return user.last("focus") == "focus-in"; }));
+    REQUIRE(status("ready"));
+    REQUIRE(wait([&] { return user.having("pointer-button").size() == 2; }));
+    clear();
+    seat.key_state(KEY_LEFTSHIFT, true);
+    for (int i = 0; i < 20; ++i) {
+        REQUIRE(click(10 + i, 16));
+        seat.click(box.x + 29 - i, box.y + 16);
+        REQUIRE(key(KEY_D, true));
+        seat.key(KEY_B);
+        REQUIRE(key(KEY_D, false));
+    }
+    seat.key_state(KEY_LEFTSHIFT, false);
+    REQUIRE(wait([&] {
+        return user.last("key") == "key 50 release state=1" && target.having("key").size() == 40;
+    }));
+    REQUIRE(user.having("key").size() == 42 && user.having("pointer-button").size() == 40);
+    REQUIRE(target.having("pointer-button").size() == 40);
+    for (const auto &line : target.having("key")) {
+        REQUIRE(line == "key 40 press state=0" || line == "key 40 release state=0");
+    }
+    for (const auto &line : user.having("key")) {
+        REQUIRE(line.starts_with("key 56 ") || line.starts_with("key 50 "));
+    }
+    for (int i = 0; i < 20; ++i) {
+        const auto at = std::to_string(10 + i) + " 16";
+        REQUIRE(target.having("pointer-button")[i * 2] == "pointer-button 1 press " + at);
+    }
+    REQUIRE(user.having("focus").empty() && target.having("focus").empty());
+    REQUIRE(desktop.keyboard_window() == user_id);
+
+    // A game captures the pointer. Motion is no longer bound to the window.
+    const auto raw_sum = [&] {
+        double sum = 0;
+        for (const auto &line : target.having("raw-motion")) {
+            sum += std::atof(line.c_str() + sizeof("raw-motion"));
+        }
+        return sum;
+    };
+    clear();
+    REQUIRE(reply(target, "capture", "grab") == "grab confine status=0 error=0");
+    REQUIRE(target.having("warp") == std::vector<std::string>{"warp ok 30 20"});
+    // The client would take another enter for motion.
+    REQUIRE(target.having("pointer-enter").empty() && raw_sum() == 0);
+    for (int i = 0; i < 10; ++i) {
+        REQUIRE(turn(500, 0));
+        part3_input_relative(seat.devices.get(), i % 2 ? 3 : -3, 0, i % 2 ? 3 : -3, 0);
+    }
+    REQUIRE(wait([&] { return raw_sum() >= 5000; }));
+    seat.click(box.x + 20, box.y + 20);
+    REQUIRE(wait([&] { return user.last("pointer-button") == "pointer-button 1 release 20 20"; }));
+    REQUIRE(raw_sum() == 5000);
+    REQUIRE(target.having("pointer-button").empty() && target.having("focus").empty());
+    REQUIRE(click(5, 5));
+    REQUIRE(wait([&] { return target.having("pointer-button").size() == 2; }));
+    REQUIRE(raw_sum() == 5000);
+
+    // Raw motion cannot be kept apart once the user captures the pointer too.
+    REQUIRE(status("ready") && !seat.input->pointer_constrained());
+    clear();
+    REQUIRE(reply(user, "grab", "grab") == "grab confine status=0 error=0");
+    REQUIRE(wait([&] { return status("paused"); }));
+    REQUIRE(wait([&] { return target.last("key") == "key 25 release state=0"; }));
+    REQUIRE(wait([&] { return target.last("focus") == "focus-out"; }));
+    REQUIRE(reply(user, "ungrab", "ungrab") == "ungrab ok");
+    REQUIRE(wait([&] { return status("ready"); }));
+    REQUIRE(reply(target, "release", "release") == "release ok");
+    REQUIRE(user.having("focus").empty() && desktop.keyboard_window() == user_id);
+
+    // A menu of the target takes private clicks and none of the user's.
+    REQUIRE(click(5, 5));
+    clear();
+    REQUIRE(reply(target, "popup 10 10 30 20", "popup") == "popup ok");
+    REQUIRE(wait([&] { return scene.window_capture_frame_id(target_id).has_value(); }));
+    REQUIRE(wait([&] {
+        if (target.last("pointer-button") == "pointer-button 1 release 5 6 popup") {
+            return true;
+        }
+        target.lines.clear();
+        click(15, 16);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < deadline) {
+            connection.pump(typist);
+        }
+        return false;
+    }));
+    seat.click(box.x + 20, box.y + 20);
+    REQUIRE(wait([&] { return user.last("pointer-button") == "pointer-button 1 release 20 20"; }));
+    REQUIRE(reply(target, "popdown", "popdown") == "popdown ok");
+
+    // The devices go away with the seat, and the target learns its real state.
+    REQUIRE(key(KEY_W, true));
+    REQUIRE(wait([&] { return target.last("key").starts_with("key 25 press"); }));
+    automation.disconnect(owner);
+    REQUIRE(wait([&] { return target.last("focus") == "focus-out"; }));
+    REQUIRE(target.last("key") == "key 25 release state=0");
+    for (int i = 0; i < 5; ++i) {
+        ++owner;
+        REQUIRE(request("automation.open", open));
+        REQUIRE(wait([&] { return status("ready"); }));
+        REQUIRE(click(6 + i, 7));
+        const auto expected = "pointer-button 1 release " + std::to_string(6 + i) + " 7";
+        REQUIRE(wait([&] { return target.last("pointer-button") == expected; }));
+        // The seats closed before this one still exist, but must leave the window alone.
+        for (int step = 0; step < 30; ++step) {
+            REQUIRE(connection.pump(typist));
+            REQUIRE(request("automation.move", pointer(20 + step, 10 + i)));
+            REQUIRE(connection.pump(typist));
+        }
+        automation.disconnect(owner);
+    }
+    REQUIRE(wait([&] { return reply(target, "devices", "devices") == devices; },
+                 std::chrono::seconds(8)));
+    REQUIRE(reply(target, "state", "state").contains("focused=0"));
+
+    // Requests in a tight loop. A refused one is repeated, as the IPC server does.
+    ++owner;
+    REQUIRE(request("automation.open", open));
+    REQUIRE(wait([&] { return status("ready"); }));
+    clear();
+    unsigned refused = 0;
+    const auto insist = [&](std::string_view method, const IpcJson &params) {
+        auto result = automation.request(owner, method, params);
+        while (!result && result.error().code == seaside::ipc_busy && ++refused &&
+               connection.pump(typist)) {
+            target.read_lines();
+            result = automation.request(owner, method, params);
+        }
+        wl_display_flush_clients(fixture.display);
+        return result.has_value();
+    };
+    auto step = pointer(1, 0);
+    step["relative"] = true;
+    auto press = pointer(5, 5);
+    press["button"] = BTN_LEFT;
+    for (int i = 0; i < 3000; ++i) {
+        REQUIRE(insist("automation.move", step));
+        REQUIRE(i % 6 || insist("automation.click", press));
+    }
+    REQUIRE(wait([&] { return raw_sum() >= 3000; }, std::chrono::seconds(20)));
+    REQUIRE(refused && raw_sum() == 3000);
+    REQUIRE(target.having("pointer-button").size() == 1000);
+    automation.disconnect(owner);
+
+    // Connections that close while Xwayland still sets up their devices.
+    for (int i = 0; i < 40; ++i) {
+        ++owner;
+        REQUIRE(request("automation.open", open));
+        for (int turns = 0; turns < i % 8; ++turns) {
+            REQUIRE(connection.pump(typist));
+        }
+        automation.disconnect(owner);
+    }
+    REQUIRE(wait([&] { return reply(target, "devices", "devices") == devices; },
+                 std::chrono::seconds(8)));
+
+    // The target goes away while a key is held.
+    ++owner;
+    REQUIRE(request("automation.open", open));
+    REQUIRE(wait([&] { return status("ready"); }));
+    REQUIRE(key(KEY_W, true));
+    REQUIRE(target.send("quit"));
+    REQUIRE(wait([&] { return status("target_lost"); }));
+    clear();
+    seat.key(KEY_C);
+    REQUIRE(wait([&] { return user.last("key") == "key 54 release state=0"; }));
+    REQUIRE(user.having("key").size() == 2);
+    automation.disconnect(owner);
     desktop.remove_output(right_output);
     desktop.remove_output(left_output);
     REQUIRE(!desktop.failed() && !scene.snapshot().failed);
@@ -6695,6 +7146,25 @@ int main(int argc, char **argv) {
     if (argc == 2 && scenario == "background-automation") {
         config.window.tiling = false;
         return run_fixture(config, run_background_automation) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4 && scenario == "x11-automation") {
+        config.window.tiling = false;
+        config.window.titlebars = false;
+        return run_fixture(config,
+                           [&](const Fixture &fixture) {
+                               try {
+                                   // Meson passes paths relative to the build directory.
+                                   const auto bridge = std::filesystem::absolute(argv[2]);
+                                   const auto client = std::filesystem::absolute(argv[3]);
+                                   return run_x11_automation(fixture, bridge.c_str(),
+                                                             client.c_str());
+                               } catch (const std::exception &exception) {
+                                   std::fprintf(stderr, "%s\n", exception.what());
+                                   return false;
+                               }
+                           })
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 3 && scenario == "wayland-input") {
         config.window.tiling = false;

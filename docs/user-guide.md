@@ -544,16 +544,18 @@ leaves the destination file alone.
 ### Background input
 
 Open one persistent connection to the local JSONL socket at
-`$XDG_RUNTIME_DIR/seaside/$WAYLAND_DISPLAY.sock` to automate a hidden native
-Wayland window. The connection gets a private keyboard and pointer that only
-the selected app can bind. Select the window by ID and wait for its app to bind
-both devices. A client may only have one automation seat at a time.
+`$XDG_RUNTIME_DIR/seaside/$WAYLAND_DISPLAY.sock` to automate a hidden
+window, whether it is a native Wayland or an X11 one. The connection gets a
+private keyboard and pointer that only the selected app can use. Your own
+keyboard, pointer, focus and clipboard stay as they are. Select the window by ID
+and wait for its app to get both devices. A Wayland client may only have one
+automation seat at a time, and only one X11 window can be automated at a time.
 
 | IPC method | Parameters |
 |---|---|
 | `automation.open` | `window_id` |
 | `automation.status` | Empty object |
-| `automation.move` | `frame_id`, `x`, `y` |
+| `automation.move` | `frame_id`, `x`, `y`, optional `relative` |
 | `automation.click` | `frame_id`, `x`, `y`, `button` |
 | `automation.button` | `frame_id`, `x`, `y`, `button`, `pressed` |
 | `automation.scroll` | `frame_id`, `x`, `y`, `axis`, `steps` |
@@ -572,13 +574,48 @@ For example, send an atomic click using the frame ID returned by your capture.
 {"v":1,"id":3,"method":"automation.click","params":{"frame_id":27,"x":18.5,"y":42.5,"button":272}}
 ```
 
+A game that captures the pointer to turn its camera needs a distance rather than
+a position. Set `relative` to `true` and `x` and `y` are how far to move, in
+logical units and without a limit at the edges of the window. Each may be at most
+100000 in either direction.
+
+```json
+{"v":1,"id":4,"method":"automation.move","params":{"frame_id":27,"x":120,"y":-15,"relative":true}}
+```
+
 Input pauses when the family is visible or the physical keyboard or pointer
-focuses another window on the same Wayland connection. The seat
-releases held keys and buttons when paused, cancelled, disconnected, or
+focuses another window on the same Wayland connection or of the same X11 app.
+The seat releases held keys and buttons when paused, cancelled, disconnected, or
 when a target is lost. Poll `automation.status` through `awaiting_devices`
 to `ready`. A client that cannot bind both devices reports `unsupported_client`.
-XWayland targets also report `unsupported_client`. Capture again after a
-`stale_frame` error.
+Capture again after a `stale_frame` error.
+
+If an app does not keep up with its input, Seaside holds the reply until it does,
+so wait for each reply before you send more. After two seconds the call fails with
+`busy` and has no effect.
+
+An app may ignore a click that arrives together with the focus. Send an
+`automation.move` first if the first click has no effect.
+
+#### X11 windows
+
+An X11 app sees its window as focused from the first input until automation
+pauses or ends. These limits come from sharing one X server:
+
+- Input also pauses while a focused X11 window captures the pointer, such as a
+  second game. X11 reports the raw motion of every mouse to every app that asks
+  for it, so the two could not be kept apart.
+- While input is being sent, X11 apps that read raw mouse motion do not see
+  yours. Ordinary pointer events are not affected.
+- X11 apps that listen to all keys or buttons, such as global hotkey tools, also
+  see the private ones.
+- A target that hides the pointer with `XFixesHideCursor` hides yours over X11
+  windows too. GLFW and SDL do not do this.
+- An X11 app may draw a hidden window only about once a second, and react to
+  input as slowly, if it waits for the display.
+- The title bar that Seaside adds to an X11 window takes no background input.
+- If you bring a game into view while automation has its pointer captured, the
+  game may move your pointer to where it wants it when it lets go.
 
 Headless Wayland probes received clicks and keys in Qt 6.12.1 and Foot 1.28.0.
 The SDL 3.4.20 probe received keys and required
@@ -586,6 +623,14 @@ The SDL 3.4.20 probe received keys and required
 The GTK 3.24.52 and 4.24.2 probes left the additional seat unbound after mapping
 and returned `unsupported_client`.
 [SDL Wayland input handling](https://github.com/libsdl-org/SDL/blob/release-3.4.20/src/video/wayland/SDL_waylandevents.c#L926-L934)
+
+X11 test clients received clicks, scrolling, held keys and relative motion in
+GLFW 3.5.1, SDL 3.4.22 and SDL 2 (sdl2-compat 2.32.76) with Xwayland 26.1.0,
+with the pointer free and captured. In GTK 3.24.52 on X11, typing, a button, a
+menu and a dialog worked at scales 1, 1.5 and 2. SDL ignores a click within
+10 ms of the focus. Minecraft itself was not tested. The Xwayland server must
+give every seat its own devices, otherwise X11 windows report
+`unsupported_client`.
 
 Shells such as Quickshell and Conch can use `query.settings`,
 `action.settings_update`, and the `settings.changed` event over the same local

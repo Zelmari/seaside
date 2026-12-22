@@ -229,6 +229,7 @@ static bool leave_constraint(TtyInputState *input, bool notify_client, bool hono
     if (locked) {
         input->observer->pointer_locked(false);
     }
+    input->observer->pointer_constraint_changed();
     return warped;
 }
 
@@ -525,6 +526,7 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
             input->restore_fullscreen_lock = nullptr;
             input->observer->pointer_locked(true);
         }
+        input->observer->pointer_constraint_changed();
     }
     return window;
 }
@@ -823,6 +825,18 @@ static void handle_focus_destroy(struct wl_listener *listener, void *data) noexc
 
 wlr_seat *TtyInput::seat() const noexcept {
     return state_->seat;
+}
+
+bool TtyInput::pointer_constrained() const noexcept {
+    return state_->constraint;
+}
+
+wlr_pointer_constraints_v1 *TtyInput::pointer_constraints() const noexcept {
+    return state_->constraints;
+}
+
+wlr_relative_pointer_manager_v1 *TtyInput::relative_pointers() const noexcept {
+    return state_->relative_pointer;
 }
 
 bool TtyInput::has_focus_grab() const noexcept {

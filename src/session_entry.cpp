@@ -330,8 +330,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             this);
         automation_.emplace(
             server_.display(), desktop_, scene_,
-            [this](pid_t pid) { return satellite_ && satellite_->is_peer(pid); },
-            input_ ? input_->seat() : nullptr);
+            [this](pid_t pid) { return satellite_ && satellite_->is_peer(pid); }, input_);
         ipc_->on_automation(
             [this](int owner, std::string_view method, const IpcJson &params) -> IpcResult {
                 if (!ready_ || stopping_ || ipc_exiting_ || !automation_) {
@@ -527,6 +526,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     void pointer_locked(bool locked) noexcept override {
         drm_.set_cursor_visible(!locked);
         cursor_changed();
+    }
+
+    void pointer_constraint_changed() noexcept override {
+        if (automation_) {
+            automation_->projection_changed();
+        }
     }
 
     void cursor_changed() noexcept {

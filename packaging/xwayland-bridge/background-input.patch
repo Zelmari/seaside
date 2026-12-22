@@ -1,0 +1,2498 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -36,7 +36,7 @@ rustix = { workspace = true, features = ["event", "pipe"] }
+ wayland-client.workspace = true
+ wayland-protocols = { workspace = true, features = ["client", "server", "staging", "unstable"] }
+ wayland-server.workspace = true
+-xcb = { version = "1.7.0", features = ["composite", "randr", "res"] }
++xcb = { version = "1.7.0", features = ["composite", "randr", "res", "shape", "xinput"] }
+ wl_drm = { path = "wl_drm" }
+ log = "0.4.21"
+ pretty_env_logger = "0.5.0"
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,7 +1,7 @@
+ mod server;
+ pub mod xstate;
+ 
+-use crate::server::{NoConnection, PendingSurfaceState, ServerState};
++use crate::server::{AutomationDevices, NoConnection, PendingSurfaceState, ServerState};
+ use crate::xstate::{RealConnection, XState};
+ use log::{error, info};
+ use rustix::event::{PollFd, PollFlags, Timespec, poll};
+@@ -24,6 +24,21 @@ pub trait XConnection: Sized + 'static {
+     fn close_window(&mut self, window: x::Window);
+     fn unmap_window(&mut self, window: x::Window);
+     fn raise_to_top(&mut self, window: x::Window);
++
++    // Background input, see server/automation.rs.
++    /// The master devices that belong to the named seat alone.
++    fn automation_devices(&mut self, _seat: &str) -> Option<AutomationDevices> {
++        None
++    }
++    fn focus_device(&mut self, _keyboard: u16, _window: x::Window) {}
++    /// Chooses the pointer, or the core pointer, for core requests of the window's client.
++    fn set_client_pointer(&mut self, _window: x::Window, _pointer: Option<u16>) {}
++    /// Lets the window accept input at the given pixels only.
++    fn isolate_input(&mut self, _window: x::Window, _pixels: &[(i16, i16)]) {}
++    fn restore_input(&mut self, _window: x::Window) {}
++    fn stack_below(&mut self, _window: x::Window, _sibling: x::Window) {}
++    fn lower(&mut self, _window: x::Window) {}
++    fn unconfine_core_pointer(&mut self) {}
+ }
+ 
+ pub trait X11Selection {
+@@ -156,6 +171,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+         }
+     };
+ 
++    let xwayland_socket = connection.try_clone().unwrap();
+     let mut server_state = EarlyServerState::new(dh, data.server(), connection);
+     server_state.run();
+ 
+@@ -229,7 +245,15 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+         xstate.handle_events(&mut server_state);
+ 
+         display.dispatch_clients(&mut *server_state).unwrap();
+-        server_state.run();
++        // Xwayland is disconnected once its socket is full, so leave further input with the
++        // compositor until it catches up. A socket that is more than a quarter full is not ready.
++        let mut xwayland_ready = [PollFd::new(&xwayland_socket, PollFlags::OUT)];
++        let keeps_up = poll(&mut xwayland_ready, Some(&timespec_from_millis(0))) != Ok(0);
++        if keeps_up {
++            server_state.run();
++        } else {
++            server_state.handle_clientside_events();
++        }
+         display.flush_clients().unwrap();
+ 
+         if let Some(sel) = server_state.take_selection_update::<Clipboard>() {
+@@ -244,7 +268,16 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+             xstate.update_global_scale(scale);
+         }
+ 
+-        match poll(&mut fds, None) {
++        if xstate.has_queued_events() {
++            continue;
++        }
++
++        fds[0] = if keeps_up {
++            PollFd::from_borrowed_fd(server_fd, PollFlags::IN)
++        } else {
++            PollFd::new(&xwayland_socket, PollFlags::OUT)
++        };
++        match poll(&mut fds, server_state.automation_timeout().as_ref()) {
+             Ok(_) => {
+                 if !fds[3].revents().is_empty() {
+                     let status = xwayland_exit_code(&mut quit_rx);
+--- /dev/null
++++ b/src/server/automation.rs
+@@ -0,0 +1,899 @@
++//! Seats that Seaside creates to send input to an X11 window in the background.
++//!
++//! Xwayland gives every seat after the first its own pair of master devices, so such a seat has
++//! its own pointer position, buttons, held keys and focus. Three things are still shared, and are
++//! handled here while a private seat is in a window:
++//!
++//! - Core requests such as `XGrabPointer` and `XWarpPointer` act on the client pointer. The
++//!   window's client gets the private one.
++//! - One stacking order decides which window a pointer position hits. Windows with a private
++//!   pointer are stacked on top, but only accept input at the pixel that pointer is at.
++//! - Raw motion reaches every client that asks for it. The user's motion is reported as zero,
++//!   so that it cannot turn the camera of a game in the background.
++//!
++//! X11 clients can only tell the devices apart if they use XInput 2, so a client never gets input
++//! from both sides: the private seat gives way while the user is in another of its windows.
++
++use super::*;
++use std::time::Instant;
++use wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as RelativePointerServer;
++use wayland_server::protocol::{wl_keyboard::WlKeyboard, wl_pointer::WlPointer};
++use xcb::Xid;
++
++/// Name prefix of the private seats. Only this process can see them.
++const SEAT_PREFIX: &str = "seaside-automation-";
++
++/// How long the devices of a closed seat outlive it. A client that notices that it lost focus
++/// usually releases its grab and moves the pointer back, which must not reach the user's pointer.
++/// Clients in hidden windows can take about a second to get there.
++const LINGER: Duration = Duration::from_secs(3);
++
++/// How many closed seats may keep their devices. Each has eight, and X11 only has 256.
++const MAX_LINGERING: usize = 4;
++
++#[derive(Debug, Copy, Clone, PartialEq, Eq)]
++pub struct AutomationDevices {
++    pub pointer: u16,
++    pub keyboard: u16,
++}
++
++type Point = (i32, i32);
++
++#[derive(Default)]
++struct Seat {
++    name: String,
++    devices: Option<AutomationDevices>,
++    keyboard_wanted: bool,
++    /// Whether Xwayland knows what the seat can do. It asks for all devices once it does.
++    announced: bool,
++    /// Any window of the client that this seat was last in. It may be gone by now.
++    client: Option<x::Window>,
++    /// The mapped windows that this seat was in, the most recent one last.
++    windows: Vec<x::Window>,
++    /// Whether the core requests of that client act on this seat.
++    assigned: bool,
++    pointer: Option<x::Window>,
++    /// The pixels of `pointer` that accept input.
++    points: Vec<Point>,
++    /// The pixel that the pointer is at.
++    position: Option<Point>,
++    /// Where the motions that are still to be handled go.
++    upcoming: Vec<Point>,
++    /// The window was raised since the last batch of events arrived.
++    raised: bool,
++    keyboard: Option<x::Window>,
++    /// The last enter from the compositor, to repeat after the user blocked the seat.
++    entered: Option<(u32, client::wl_surface::WlSurface)>,
++    keys: Vec<u32>,
++    buttons: Vec<u32>,
++    blocked: bool,
++    removed: Option<(Instant, GlobalId)>,
++}
++
++/// Marks the relative pointer of a private seat.
++pub(super) struct PrivateSeat;
++
++pub(super) struct Automation {
++    seats: HashMap<Entity, Seat>,
++    /// Entities of removed seats that Xwayland has not released yet.
++    released: HashSet<Entity>,
++    isolated: HashSet<x::Window>,
++    user_pointer: Option<(x::Window, Point)>,
++    user_keyboard: Option<x::Window>,
++    pub unconfine: bool,
++    /// The part of an X11 resource ID that numbers the resources of one client.
++    pub resource_mask: u32,
++}
++
++impl Default for Automation {
++    fn default() -> Self {
++        Self {
++            seats: HashMap::new(),
++            released: HashSet::new(),
++            isolated: HashSet::new(),
++            user_pointer: None,
++            user_keyboard: None,
++            unconfine: false,
++            resource_mask: 0x1f_ffff,
++        }
++    }
++}
++
++fn pixel(position: f64, scale: f64) -> i32 {
++    // Xwayland truncates the fixed point value it receives.
++    ((position * scale * 256.) as i32) / 256
++}
++
++/// A position that Xwayland maps to exactly this pixel.
++fn center(pixel: i32) -> f64 {
++    f64::from(pixel) + 0.5
++}
++
++impl Automation {
++    fn same_client(&self, a: x::Window, b: x::Window) -> bool {
++        a.resource_id() & !self.resource_mask == b.resource_id() & !self.resource_mask
++    }
++
++    pub fn is_private(&self, seat: Entity) -> bool {
++        self.seats.contains_key(&seat) || self.released.contains(&seat)
++    }
++
++    /// The seats that are, or last were, in windows of this window's client.
++    fn seats_in(&self, window: x::Window) -> impl Iterator<Item = Entity> + '_ {
++        self.seats
++            .iter()
++            .filter(move |(_, s)| s.client.is_some_and(|c| self.same_client(c, window)))
++            .map(|(entity, _)| *entity)
++    }
++
++    /// The seat that is in a window right now.
++    fn active(&self) -> Option<&Seat> {
++        self.seats
++            .values()
++            .find(|s| s.pointer.is_some() || s.keyboard.is_some())
++    }
++
++    pub fn is_active(&self) -> bool {
++        self.active().is_some()
++    }
++
++    /// Whether requests from the window's client are a result of input from a private seat.
++    pub fn drives(&self, window: x::Window) -> bool {
++        self.seats
++            .values()
++            .filter(|s| s.assigned)
++            .filter_map(|s| s.client)
++            .any(|client| self.same_client(client, window))
++    }
++
++    /// The window that private input was last in, as the parent of a popup from the same client.
++    pub fn popup_parent(&self, popup: x::Window) -> Option<x::Window> {
++        self.seats
++            .values()
++            .filter(|s| s.assigned)
++            .filter_map(|s| s.windows.last().copied())
++            .find(|parent| self.same_client(*parent, popup))
++    }
++
++    /// Raises a window for the user, but leaves the window of a private pointer above it.
++    pub fn raise_for_user(&self, connection: &mut impl XConnection, window: x::Window) {
++        let top = self.seats.values().find_map(|s| s.pointer);
++        match top.filter(|top| *top != window) {
++            Some(top) => connection.stack_below(window, top),
++            None => connection.raise_to_top(window),
++        }
++    }
++
++    pub fn is_isolated(&self, window: x::Window) -> bool {
++        self.isolated.contains(&window)
++    }
++
++    fn user_uses(&self, window: x::Window) -> bool {
++        self.user_pointer
++            .map(|(w, _)| w)
++            .into_iter()
++            .chain(self.user_keyboard)
++            .any(|w| self.same_client(w, window))
++    }
++
++    pub fn unmap_window(&mut self, window: x::Window) {
++        for seat in self.seats.values_mut() {
++            seat.windows.retain(|w| *w != window);
++        }
++    }
++
++    pub fn forget_window<'a>(
++        &mut self,
++        window: x::Window,
++        mut left: impl Iterator<Item = &'a x::Window>,
++    ) {
++        // A new client could get the same resource IDs as one that is gone.
++        if !left.any(|w| self.same_client(*w, window)) {
++            let seats: Vec<_> = self.seats_in(window).collect();
++            for seat in seats {
++                self.seats.get_mut(&seat).unwrap().assigned = false;
++            }
++        }
++        self.unmap_window(window);
++        self.isolated.remove(&window);
++        for seat in self.seats.values_mut() {
++            if seat.pointer == Some(window) {
++                seat.pointer = None;
++            }
++            if seat.keyboard == Some(window) {
++                seat.keyboard = None;
++            }
++        }
++        if self.user_pointer.is_some_and(|(w, _)| w == window) {
++            self.user_pointer = None;
++        }
++        if self.user_keyboard == Some(window) {
++            self.user_keyboard = None;
++        }
++    }
++
++    pub fn want_keyboard(&mut self, seat: Entity) -> bool {
++        let Some(seat) = self.seats.get_mut(&seat) else {
++            return false;
++        };
++        seat.keyboard_wanted = true;
++        true
++    }
++
++    /// Returns true if the entity of a removed seat is no longer needed.
++    pub fn keyboard_released(&mut self, seat: Entity) -> bool {
++        self.released.remove(&seat)
++    }
++
++    /// Keeps the X11 devices of a closed seat for a while.
++    pub fn remove_global(&mut self, seat: Entity, global: GlobalId) {
++        let seat = self.seats.get_mut(&seat).unwrap();
++        let now = Instant::now();
++        let linger = if seat.assigned {
++            LINGER
++        } else {
++            Duration::ZERO
++        };
++        seat.removed = Some((now + linger, global));
++
++        let mut lingering: Vec<_> = self
++            .seats
++            .values_mut()
++            .filter_map(|s| s.removed.as_mut())
++            .map(|(deadline, _)| deadline)
++            .collect();
++        lingering.sort_by(|a, b| b.cmp(a));
++        for deadline in lingering.into_iter().skip(MAX_LINGERING) {
++            *deadline = now;
++        }
++    }
++
++    pub fn announced(&mut self, seat: Entity) {
++        if let Some(seat) = self.seats.get_mut(&seat) {
++            seat.announced = true;
++        }
++    }
++}
++
++impl<S: X11Selection + 'static> InnerServerState<S> {
++    /// How long the event loop may sleep.
++    pub fn automation_timeout(&self) -> Option<Timespec> {
++        let deadline = self
++            .automation
++            .seats
++            .values()
++            .filter_map(|s| s.removed.as_ref())
++            .map(|(deadline, _)| *deadline)
++            .min()?;
++        let left = deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1);
++        Some(timespec_from_millis(left.as_millis() as u64))
++    }
++
++    /// Learns the name of a new seat. Only the user's own seat gives access to the clipboard.
++    pub(super) fn seat_named(&mut self, seat: Entity, name: &str) {
++        if name.starts_with(SEAT_PREFIX) {
++            let global = self.world.get::<&GlobalName>(seat).unwrap().0;
++            if !self.globals_map.contains_key(&GlobalName(global)) {
++                debug!("{name} is already gone");
++                self.drop_seat(seat);
++                return;
++            }
++            debug!("{name} is private");
++            self.automation.seats.insert(
++                seat,
++                Seat {
++                    name: name.to_string(),
++                    ..Default::default()
++                },
++            );
++            return;
++        }
++        let client = (*self.world.get::<&client::wl_seat::WlSeat>(seat).unwrap()).clone();
++        self.selection_states
++            .seat_created(&self.qh, &client, &mut self.world);
++    }
++
++    /// Forgets a seat that Xwayland has no devices for, or no longer.
++    pub(super) fn drop_seat(&mut self, seat: Entity) {
++        if let Ok(client) = self.world.get::<&client::wl_seat::WlSeat>(seat) {
++            if client.version() >= client::wl_seat::REQ_RELEASE_SINCE {
++                client.release();
++            }
++        }
++        self.world.despawn(seat).unwrap();
++    }
++
++    /// Pixel of the root window at a position in a window.
++    fn root_pixel(&self, window: x::Window, (x, y): Point) -> Option<Point> {
++        let data = self
++            .world
++            .get::<&WindowData>(*self.windows.get(&window)?)
++            .ok()?;
++        Some((
++            i32::from(data.attrs.dims.x) + x,
++            i32::from(data.attrs.dims.y) + y,
++        ))
++    }
++
++    /// Moves a position by one pixel if the other pointer is there.
++    fn avoid(&self, window: x::Window, point: Point, other: &[(x::Window, Point)]) -> Point {
++        let Some(root) = (!other.is_empty())
++            .then(|| self.root_pixel(window, point))
++            .flatten()
++        else {
++            return point;
++        };
++        let taken: Vec<_> = other
++            .iter()
++            .filter_map(|(w, p)| self.root_pixel(*w, *p))
++            .collect();
++        (0..=taken.len() as i32)
++            .flat_map(|step| {
++                let away = |from| if from > step { -step } else { step };
++                [(away(point.0), 0), (0, away(point.1))]
++            })
++            .find(|(dx, dy)| !taken.contains(&(root.0 + dx, root.1 + dy)))
++            .map_or(point, |(dx, dy)| (point.0 + dx, point.1 + dy))
++    }
++
++    /// Notes the user's pointer position and returns the position to report to Xwayland.
++    pub(super) fn user_pointer_moved(&mut self, x: f64, y: f64, scale: f64) -> (f64, f64) {
++        let Some((window, _)) = self.automation.user_pointer else {
++            return (x * scale, y * scale);
++        };
++        let point = (pixel(x, scale), pixel(y, scale));
++        let private: Vec<_> = self
++            .automation
++            .seats
++            .values()
++            .filter_map(|s| Some((s.pointer?, &s.points)))
++            .flat_map(|(window, points)| points.iter().map(move |p| (window, *p)))
++            .collect();
++        let free = self.avoid(window, point, &private);
++        self.automation.user_pointer = Some((window, free));
++        if free == point {
++            (x * scale, y * scale)
++        } else {
++            (center(free.0), center(free.1))
++        }
++    }
++
++    /// Completes a motion of the user's pointer. Without relative motion in the same frame,
++    /// Xwayland reports the position as raw motion.
++    pub(super) fn hide_raw_motion(&self) {
++        if !self.automation.is_active() {
++            return;
++        }
++        let mut pointers = self
++            .world
++            .query::<&RelativePointerServer>()
++            .without::<&PrivateSeat>();
++        for (_, pointer) in pointers.iter() {
++            pointer.relative_motion(0, 0, 0.0, 0.0, 0.0, 0.0);
++        }
++    }
++
++    pub(super) fn user_pointer_left(&mut self) {
++        self.automation.user_pointer = None;
++    }
++
++    pub(super) fn user_keyboard_left(&mut self) {
++        self.automation.user_keyboard = None;
++    }
++
++    pub fn set_input_shape(&mut self, window: x::Window, own: Option<Vec<x::Rectangle>>) {
++        let Some(surface) = self
++            .windows
++            .get(&window)
++            .and_then(|e| self.world.get::<&client::wl_surface::WlSurface>(*e).ok())
++        else {
++            return;
++        };
++        let region = own.map(|rectangles| {
++            let region = self.compositor.create_region(&self.qh, ());
++            for r in rectangles {
++                region.add(r.x.into(), r.y.into(), r.width.into(), r.height.into());
++            }
++            region
++        });
++        surface.set_input_region(region.as_ref());
++        if let Some(region) = region {
++            region.destroy();
++        }
++    }
++}
++
++impl<C: XConnection> ServerState<C> {
++    /// Xwayland handles everything sent before this call before any later X11 request.
++    fn flush_xwayland(&mut self) {
++        if let Err(e) = self.dh.flush_clients() {
++            warn!("could not flush events to Xwayland: {e:?}");
++        }
++    }
++
++    /// Must run after each round of requests and events.
++    pub(super) fn update_automation(&mut self) {
++        if std::mem::take(&mut self.automation.unconfine) {
++            self.connection.unconfine_core_pointer();
++        }
++        let seats: Vec<_> = self.automation.seats.keys().copied().collect();
++        for entity in seats {
++            let seat = &self.automation.seats[&entity];
++            if let Some((deadline, _)) = &seat.removed {
++                let expired = *deadline <= Instant::now();
++                self.leave_all(entity);
++                if expired {
++                    self.remove_seat(entity);
++                }
++                continue;
++            }
++            if seat.devices.is_none() && seat.keyboard_wanted {
++                let name = seat.name.clone();
++                if let Some(devices) = self.connection.automation_devices(&name) {
++                    debug!("{name} uses {devices:?}");
++                    self.connection
++                        .focus_device(devices.keyboard, x::WINDOW_NONE);
++                    self.automation.seats.get_mut(&entity).unwrap().devices = Some(devices);
++                    self.bind_keyboard(entity);
++                }
++            } else if seat.blocked && !seat.client.is_some_and(|c| self.automation.user_uses(c)) {
++                debug!("{} can continue", seat.name);
++                let seat = self.automation.seats.get_mut(&entity).unwrap();
++                seat.blocked = false;
++                self.bind_keyboard(entity);
++            }
++        }
++    }
++
++    /// The compositor waits for this before it reports the seat as ready.
++    fn bind_keyboard(&mut self, entity: Entity) {
++        let keyboard = self
++            .world
++            .get::<&client::wl_seat::WlSeat>(entity)
++            .unwrap()
++            .get_keyboard(&self.qh, entity);
++        self.world.insert_one(entity, keyboard).unwrap();
++    }
++
++    fn remove_seat(&mut self, entity: Entity) {
++        let seat = self.automation.seats.remove(&entity).unwrap();
++        debug!("removing {}", seat.name);
++        if seat.announced {
++            // Xwayland may still be about to ask this seat for its devices. It releases the
++            // keyboard last, once it has seen that the seat is gone.
++            self.automation.released.insert(entity);
++        } else {
++            self.drop_seat(entity);
++        }
++        let (_, global) = seat.removed.unwrap();
++        self.dh
++            .disable_global::<InnerServerState<C::X11Selection>>(global);
++    }
++
++    /// The user's seat entered a window. Private input leaves the clients the user is in.
++    pub(super) fn user_entered(&mut self, window: x::Window, keyboard: bool) {
++        if keyboard {
++            self.automation.user_keyboard = Some(window);
++        } else {
++            self.automation.user_pointer = Some((window, (-1, -1)));
++        }
++        let affected: Vec<_> = self.automation.seats_in(window).collect();
++        for entity in affected {
++            let seat = self.automation.seats.get_mut(&entity).unwrap();
++            let assigned = std::mem::take(&mut seat.assigned);
++            if seat.pointer.is_some() || seat.keyboard.is_some() {
++                self.block(entity);
++            }
++            if assigned {
++                self.connection.set_client_pointer(window, None);
++            }
++        }
++    }
++
++    fn block(&mut self, entity: Entity) {
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        debug!("{} is blocked by the user", seat.name);
++        seat.blocked = true;
++        self.leave_all(entity);
++        // The compositor reports a seat without a keyboard as paused.
++        if let Ok(keyboard) = self
++            .world
++            .remove_one::<client::wl_keyboard::WlKeyboard>(entity)
++        {
++            keyboard.release();
++        }
++    }
++
++    /// Takes the seat to a window's client. Returns false if the user is there.
++    fn engage(&mut self, entity: Entity, window: x::Window) -> bool {
++        let Some(pointer) = self.automation.seats[&entity].devices.map(|d| d.pointer) else {
++            return false;
++        };
++        let blocked = self.automation.user_uses(window);
++        let same_client = self.automation.seats_in(window).any(|e| e == entity);
++        let assigned = self.automation.drives(window);
++        // A seat that was closed may still hold on to the same client.
++        let closed: Vec<_> = self
++            .automation
++            .seats_in(window)
++            .filter(|e| *e != entity)
++            .collect();
++        for other in closed {
++            self.automation.seats.get_mut(&other).unwrap().assigned = false;
++        }
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        let assigned = assigned && seat.assigned;
++        if !same_client {
++            seat.windows.clear();
++        }
++        seat.client = Some(window);
++        seat.windows.retain(|w| *w != window);
++        seat.windows.push(window);
++        seat.assigned = !blocked;
++        if blocked {
++            self.block(entity);
++        } else if !assigned {
++            self.connection.set_client_pointer(window, Some(pointer));
++        }
++        !blocked
++    }
++
++    /// Makes the window accept input at the given pixels only, above all other windows.
++    fn admit(&mut self, entity: Entity, window: x::Window, mut points: Vec<Point>) {
++        // Games move the pointer to the center before they grab it. If the window did not accept
++        // input there, the grab would make the pointer enter again, which GLFW takes for motion.
++        if let Some(middle) = self.middle(window).filter(|m| !points.contains(m)) {
++            points.insert(0, middle);
++        }
++        self.flush_xwayland();
++        self.automation.isolated.insert(window);
++        let pixels: Vec<_> = points.iter().map(|p| (p.0 as i16, p.1 as i16)).collect();
++        self.connection.isolate_input(window, &pixels);
++        self.connection.raise_to_top(window);
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        seat.points = points;
++        seat.raised = true;
++    }
++
++    /// The center of a window, unless the user's pointer is there.
++    fn middle(&self, window: x::Window) -> Option<Point> {
++        let entity = *self.windows.get(&window)?;
++        let dims = self.world.get::<&WindowData>(entity).ok()?.attrs.dims;
++        let middle = (i32::from(dims.width) / 2, i32::from(dims.height) / 2);
++        let user: Vec<_> = self.automation.user_pointer.into_iter().collect();
++        (self.avoid(window, middle, &user) == middle).then_some(middle)
++    }
++
++    /// A new popup starts out on top, where it would take the user's input.
++    pub fn isolate_new_window(&mut self, window: x::Window, override_redirect: bool) {
++        if override_redirect && self.automation.is_active() && self.automation.drives(window) {
++            self.automation.isolated.insert(window);
++            self.connection.isolate_input(window, &[]);
++        }
++    }
++
++    /// Looks through a batch of events before they are handled. Each change of the pixels that
++    /// accept input makes Xwayland commit the surface, and raising a window waits for Xwayland,
++    /// so do both once for the whole batch.
++    pub(super) fn expect_motion(&mut self, events: &[(Entity, ObjectEvent)]) {
++        let seats: Vec<_> = self.automation.seats.keys().copied().collect();
++        for entity in seats {
++            let mut upcoming = Vec::new();
++            if let Some(window) = self.automation.seats[&entity].pointer {
++                for (_, event) in events.iter().filter(|(target, _)| *target == entity) {
++                    if let ObjectEvent::Pointer(client::wl_pointer::Event::Motion {
++                        surface_x,
++                        surface_y,
++                        ..
++                    }) = event
++                    {
++                        let point = self.private_position(window, *surface_x, *surface_y);
++                        if !upcoming.contains(&point) {
++                            upcoming.push(point);
++                        }
++                    }
++                }
++            }
++            let seat = self.automation.seats.get_mut(&entity).unwrap();
++            seat.upcoming = upcoming;
++            seat.raised = false;
++        }
++    }
++
++    fn private_position(&self, window: x::Window, x: f64, y: f64) -> Point {
++        let scale = self
++            .windows
++            .get(&window)
++            .and_then(|e| self.world.get::<&SurfaceScaleFactor>(*e).ok())
++            .map_or(1.0, |s| s.0);
++        let user: Vec<_> = self.automation.user_pointer.into_iter().collect();
++        self.avoid(window, (pixel(x, scale), pixel(y, scale)), &user)
++    }
++
++    fn enter_pointer(
++        &mut self,
++        entity: Entity,
++        serial: u32,
++        surface: &client::wl_surface::WlSurface,
++        x: f64,
++        y: f64,
++    ) -> bool {
++        let Some((window, server)) = surface.data::<Entity>().and_then(|e| {
++            let window = *self.world.get::<&x::Window>(*e).ok()?;
++            Some((window, (*self.world.get::<&WlSurface>(*e).ok()?).clone()))
++        }) else {
++            warn!("private pointer cannot enter a surface without a window");
++            return false;
++        };
++        if !self.engage(entity, window) {
++            return false;
++        }
++        let point = self.private_position(window, x, y);
++        let previous = self.automation.seats[&entity].pointer;
++        self.admit(entity, window, vec![point]);
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        seat.pointer = Some(window);
++        seat.position = Some(point);
++        if let Ok(pointer) = self.world.get::<&WlPointer>(entity) {
++            pointer.enter(serial, &server, center(point.0), center(point.1));
++        }
++        if let Some(previous) = previous.filter(|w| *w != window) {
++            self.flush_xwayland();
++            self.connection.isolate_input(previous, &[]);
++        }
++        true
++    }
++
++    /// Releases everything that is held and leaves the windows of a private seat.
++    fn leave_all(&mut self, entity: Entity) {
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        let (keys, buttons) = (
++            std::mem::take(&mut seat.keys),
++            std::mem::take(&mut seat.buttons),
++        );
++        if let Ok(pointer) = self.world.get::<&WlPointer>(entity) {
++            for button in &buttons {
++                pointer.button(
++                    0,
++                    0,
++                    *button,
++                    wayland_server::protocol::wl_pointer::ButtonState::Released,
++                );
++            }
++            if !buttons.is_empty() {
++                pointer.frame();
++            }
++        }
++        if let Ok(keyboard) = self.world.get::<&WlKeyboard>(entity) {
++            for key in &keys {
++                keyboard.key(
++                    0,
++                    0,
++                    *key,
++                    wayland_server::protocol::wl_keyboard::KeyState::Released,
++                );
++            }
++        }
++        self.leave_pointer(entity, 0);
++        self.leave_keyboard(entity, 0);
++    }
++
++    fn server_surface(&self, window: x::Window) -> Option<WlSurface> {
++        let entity = self.windows.get(&window)?;
++        Some((*self.world.get::<&WlSurface>(*entity).ok()?).clone())
++    }
++
++    fn leave_pointer(&mut self, entity: Entity, serial: u32) {
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        seat.points.clear();
++        seat.position = None;
++        let Some(window) = seat.pointer.take() else {
++            return self.disengage();
++        };
++        if let (Some(surface), Ok(pointer)) = (
++            self.server_surface(window),
++            self.world.get::<&WlPointer>(entity),
++        ) {
++            pointer.leave(serial, &surface);
++            if pointer.version() >= 5 {
++                pointer.frame();
++            }
++        }
++        self.disengage();
++    }
++
++    fn leave_keyboard(&mut self, entity: Entity, serial: u32) {
++        let seat = self.automation.seats.get_mut(&entity).unwrap();
++        if let (Some(window), Some(devices)) = (seat.keyboard.take(), seat.devices) {
++            if let (Some(surface), Ok(keyboard)) = (
++                self.server_surface(window),
++                self.world.get::<&WlKeyboard>(entity),
++            ) {
++                keyboard.leave(serial, &surface);
++            }
++            // The client must see the key releases before it loses the focus.
++            self.flush_xwayland();
++            self.connection
++                .focus_device(devices.keyboard, x::WINDOW_NONE);
++        }
++        self.disengage();
++    }
++
++    /// Gives the windows their own input shape back once no seat is in any.
++    fn disengage(&mut self) {
++        // A closed seat stays for a while and must not undo this for the next one.
++        let mut seats = self.automation.seats.values();
++        if seats.any(|s| s.pointer.is_some() || s.keyboard.is_some())
++            || self.automation.isolated.is_empty()
++        {
++            return;
++        }
++        self.flush_xwayland();
++        for window in std::mem::take(&mut self.automation.isolated) {
++            // They would cover the user's windows if they stayed on top.
++            self.connection.lower(window);
++            self.connection.restore_input(window);
++        }
++    }
++
++    pub(super) fn private_pointer_event(
++        &mut self,
++        entity: Entity,
++        event: client::wl_pointer::Event,
++    ) {
++        use client::wl_pointer::Event;
++        if !self.automation.seats.contains_key(&entity) {
++            return;
++        }
++        match &event {
++            Event::Enter {
++                serial, surface, ..
++            } => {
++                self.automation.seats.get_mut(&entity).unwrap().entered =
++                    Some((*serial, surface.clone()));
++            }
++            Event::Leave { .. } => {
++                self.automation.seats.get_mut(&entity).unwrap().entered = None;
++            }
++            _ => {}
++        }
++        if self.automation.seats[&entity].blocked {
++            return;
++        }
++        match event {
++            Event::Enter {
++                serial,
++                surface,
++                surface_x,
++                surface_y,
++            } => {
++                self.enter_pointer(entity, serial, &surface, surface_x, surface_y);
++            }
++            Event::Leave { serial, .. } => self.leave_pointer(entity, serial),
++            Event::Motion {
++                time,
++                surface_x,
++                surface_y,
++            } => {
++                let seat = &self.automation.seats[&entity];
++                let Some(window) = seat.pointer else {
++                    // The user was in the way when the compositor entered the surface.
++                    if let Some((serial, surface)) = seat.entered.clone() {
++                        self.enter_pointer(entity, serial, &surface, surface_x, surface_y);
++                    }
++                    return;
++                };
++                let point = self.private_position(window, surface_x, surface_y);
++                if !seat.points.contains(&point) {
++                    // The pointer is at the last position until Xwayland handles the motion.
++                    let mut points: Vec<_> = seat.position.into_iter().collect();
++                    for p in seat.upcoming.iter().chain([&point]) {
++                        if !points.contains(p) {
++                            points.push(*p);
++                        }
++                    }
++                    self.admit(entity, window, points);
++                }
++                self.automation.seats.get_mut(&entity).unwrap().position = Some(point);
++                if let Ok(pointer) = self.world.get::<&WlPointer>(entity) {
++                    pointer.motion(time, center(point.0), center(point.1));
++                }
++            }
++            Event::Button {
++                serial,
++                time,
++                button,
++                state,
++            } => {
++                let pressed = state == WEnum::Value(client::wl_pointer::ButtonState::Pressed);
++                let seat = self.automation.seats.get_mut(&entity).unwrap();
++                let Some(window) = seat.pointer else {
++                    return;
++                };
++                seat.buttons.retain(|b| *b != button);
++                let grabbed = !seat.buttons.is_empty();
++                if pressed {
++                    seat.buttons.push(button);
++                    if !grabbed && !seat.raised {
++                        let points = seat.points.clone();
++                        self.admit(entity, window, points);
++                    }
++                }
++                if let Ok(pointer) = self.world.get::<&WlPointer>(entity) {
++                    pointer.button(serial, time, button, convert_wenum(state));
++                }
++            }
++            other => {
++                if self.automation.seats[&entity].pointer.is_some() {
++                    if let Ok(pointer) = self.world.get::<&WlPointer>(entity) {
++                        event::forward_pointer_event(&pointer, other);
++                    }
++                }
++            }
++        }
++    }
++
++    pub(super) fn private_keyboard_event(
++        &mut self,
++        entity: Entity,
++        event: client::wl_keyboard::Event,
++    ) {
++        use client::wl_keyboard::Event;
++        let Some(seat) = self.automation.seats.get_mut(&entity) else {
++            return;
++        };
++        match event {
++            _ if seat.blocked => {}
++            Event::Enter {
++                serial,
++                surface,
++                keys,
++            } => {
++                let Some(window) = surface
++                    .data::<Entity>()
++                    .and_then(|e| self.world.get::<&x::Window>(*e).ok())
++                    .map(|w| *w)
++                else {
++                    return;
++                };
++                if !self.engage(entity, window) {
++                    return;
++                }
++                let seat = self.automation.seats.get_mut(&entity).unwrap();
++                seat.keyboard = Some(window);
++                let keyboard = seat.devices.unwrap().keyboard;
++                self.flush_xwayland();
++                self.connection.focus_device(keyboard, window);
++                if let (Some(surface), Ok(keyboard)) = (
++                    self.server_surface(window),
++                    self.world.get::<&WlKeyboard>(entity),
++                ) {
++                    keyboard.enter(serial, &surface, keys);
++                }
++            }
++            Event::Leave { serial, .. } => self.leave_keyboard(entity, serial),
++            Event::Key {
++                serial,
++                time,
++                key,
++                state,
++            } => {
++                if seat.keyboard.is_none() {
++                    return;
++                }
++                seat.keys.retain(|k| *k != key);
++                if state == WEnum::Value(client::wl_keyboard::KeyState::Pressed) {
++                    seat.keys.push(key);
++                }
++                if let Ok(keyboard) = self.world.get::<&WlKeyboard>(entity) {
++                    keyboard.key(serial, time, key, convert_wenum(state));
++                }
++            }
++            other => {
++                if let Ok(keyboard) = self.world.get::<&WlKeyboard>(entity) {
++                    event::forward_keyboard_event(&keyboard, other);
++                }
++            }
++        }
++    }
++}
+--- a/src/server/dispatch.rs
++++ b/src/server/dispatch.rs
+@@ -1,5 +1,5 @@
+ use super::*;
+-use hecs::{CommandBuffer, DynamicBundle};
++use hecs::CommandBuffer;
+ use log::{debug, error, trace, warn};
+ use macros::simple_event_shunt;
+ use std::sync::{Arc, OnceLock};
+@@ -105,7 +105,8 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
+         let data = state.world.entity(*entity).unwrap();
+         let mut role = data.get::<&mut SurfaceRole>();
+         let xdg = role.as_ref().and_then(|role| role.xdg());
+-        let configured = xdg.is_none_or(|xdg| xdg.configured);
++        // A surface that still waits for its window gets a role later, like an unconfigured one.
++        let configured = xdg.is_none_or(|xdg| xdg.configured) && !data.has::<SurfaceSerial>();
+         let client = data.get::<&client::wl_surface::WlSurface>().unwrap();
+ 
+         let mut cmd = CommandBuffer::new();
+@@ -185,6 +186,10 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
+             Request::<WlSurface>::SetBufferScale { scale } => {
+                 client.set_buffer_scale(scale);
+             }
++            Request::<WlSurface>::SetInputRegion { .. }
++                if data
++                    .get::<&x::Window>()
++                    .is_some_and(|w| state.automation.is_isolated(*w)) => {}
+             Request::<WlSurface>::SetInputRegion { region } => {
+                 let region = region.as_ref().map(|r| r.data().unwrap());
+                 client.set_input_region(region);
+@@ -368,6 +373,7 @@ impl<S: X11Selection> Dispatch<WlPointer, Entity> for InnerServerState<S> {
+         _: &mut wayland_server::DataInit<'_, Self>,
+     ) {
+         match request {
++            Request::<WlPointer>::SetCursor { .. } if state.automation.is_private(*entity) => {}
+             Request::<WlPointer>::SetCursor {
+                 serial,
+                 hotspot_x,
+@@ -414,11 +420,17 @@ impl<S: X11Selection> Dispatch<WlKeyboard, Entity> for InnerServerState<S> {
+     ) {
+         match request {
+             Request::<WlKeyboard>::Release => {
+-                let (client, _) = state
++                state.world.remove_one::<WlKeyboard>(*entity).unwrap();
++                // A private seat can be without a keyboard on the client side.
++                if let Ok(client) = state
+                     .world
+-                    .remove::<(client::wl_keyboard::WlKeyboard, WlKeyboard)>(*entity)
+-                    .unwrap();
+-                client.release();
++                    .remove_one::<client::wl_keyboard::WlKeyboard>(*entity)
++                {
++                    client.release();
++                }
++                if state.automation.keyboard_released(*entity) {
++                    state.drop_seat(*entity);
++                }
+             }
+             _ => unreachable!(),
+         }
+@@ -470,6 +482,10 @@ impl<S: X11Selection> Dispatch<WlSeat, Entity> for InnerServerState<S> {
+                 let server = data_init.init(id, *entity);
+                 state.world.insert(*entity, (client, server)).unwrap();
+             }
++            Request::<WlSeat>::GetKeyboard { id } if state.automation.want_keyboard(*entity) => {
++                let server = data_init.init(id, *entity);
++                state.world.insert_one(*entity, server).unwrap();
++            }
+             Request::<WlSeat>::GetKeyboard { id } => {
+                 let client = {
+                     state
+@@ -554,6 +570,9 @@ impl<S: X11Selection>
+                 };
+                 let server = data_init.init(id, entity);
+                 state.world.spawn_at(entity, (server, client));
++                if state.automation.is_private(pointer_entity) {
++                    state.world.insert_one(entity, PrivateSeat).unwrap();
++                }
+             }
+             _ => warn!("unhandled relative pointer request: {request:?}"),
+         }
+@@ -905,7 +924,10 @@ impl<S: X11Selection> Dispatch<ConfinedPointerServer, Entity> for InnerServerSta
+         _: &DisplayHandle,
+         _: &mut wayland_server::DataInit<'_, Self>,
+     ) {
+-        let client = state.world.get::<&ConfinedPointerClient>(*entity).unwrap();
++        let Ok(client) = state.world.get::<&ConfinedPointerClient>(*entity) else {
++            // Xwayland confined the wrong seat, so the compositor never heard of it.
++            return;
++        };
+         simple_event_shunt! {
+             client, request: cp::Request => [
+                 SetRegion {
+@@ -983,6 +1005,16 @@ impl<S: X11Selection>
+                 let ptr_key: Entity = pointer.data().copied().unwrap();
+ 
+                 let entity = state.world.reserve_entity();
++                let background = state
++                    .world
++                    .get::<&x::Window>(surf_key)
++                    .is_ok_and(|w| state.automation.drives(*w));
++                if background {
++                    state.automation.unconfine = true;
++                    let server: ConfinedPointerServer = data_init.init(id, entity);
++                    state.world.spawn_at(entity, (server,));
++                    return;
++                }
+                 let client = {
+                     let c_surface = state
+                         .world
+@@ -1530,10 +1562,14 @@ impl<S: X11Selection> GlobalDispatch<WlSeat, Global> for InnerServerState<S> {
+             .registry()
+             .bind::<client::wl_seat::WlSeat, _, _>(data.name, server.version(), &state.qh, entity);
+ 
++        // The name decides what the seat is for, see Automation.
++        let unnamed = client.version() < client::wl_seat::EVT_NAME_SINCE;
+         state
+-            .selection_states
+-            .seat_created(&state.qh, &client, &mut state.world);
+-        state.world.spawn_at(entity, (server, client));
++            .world
++            .spawn_at(entity, (server, client, GlobalName(data.name)));
++        if unnamed {
++            state.seat_named(entity, "");
++        }
+     }
+ }
+ 
+@@ -1638,9 +1674,8 @@ impl<S: X11Selection> Dispatch<XwaylandSurfaceV1, Entity> for InnerServerState<S
+                 serial_lo,
+                 serial_hi,
+             } => {
+-                let surface_id = state.world.get::<&WlSurface>(*entity).unwrap().id();
+                 let serial = SurfaceSerial([serial_lo, serial_hi]);
+-                let win_entity = state
++                let window = state
+                     .world
+                     .query_mut::<&SurfaceSerial>()
+                     .without::<&WlSurface>()
+@@ -1648,29 +1683,9 @@ impl<S: X11Selection> Dispatch<XwaylandSurfaceV1, Entity> for InnerServerState<S
+                     .find(|(_, surface_serial)| **surface_serial == serial)
+                     .map(|i| i.0);
+ 
+-                if let Some(win_entity) = win_entity {
+-                    let bundle = state.world.take(win_entity).unwrap();
+-                    if !bundle.has::<x::Window>() {
+-                        warn!(
+-                            "Window with same serial ({serial:?}) as {surface_id} has been destroyed?"
+-                        );
+-                        return;
+-                    }
+-                    let mut builder = hecs::EntityBuilder::new();
+-                    builder.add_bundle(bundle);
+-                    state.world.insert(*entity, builder.build()).unwrap();
+-                    state.world.remove_one::<SurfaceSerial>(*entity).unwrap();
+-                    let data = state.world.entity(*entity).unwrap();
+-                    let win = data.get::<&x::Window>().as_deref().copied().unwrap();
+-                    state.windows.insert(win, *entity);
+-                    debug!("associate {surface_id} with {win:?} (serial {serial:?})");
+-                    if data.get::<&WindowData>().unwrap().mapped
+-                        && state.create_role_window(win, *entity)
+-                    {
+-                        state.activate_window(win);
+-                    }
+-                } else {
+-                    state.world.insert(*entity, (serial,)).unwrap();
++                state.world.insert(*entity, (serial,)).unwrap();
++                if let Some(window) = window {
++                    state.associate(*entity, window);
+                 }
+             }
+             Request::Destroy => {}
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -542,6 +542,16 @@ impl Event for client::wl_buffer::Event {
+ 
+ impl Event for client::wl_seat::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
++        match &self {
++            Self::Name { name } => {
++                state.seat_named(target, name);
++                if !state.world.contains(target) {
++                    return;
++                }
++            }
++            Self::Capabilities { .. } => state.automation.announced(target),
++            _ => {}
++        }
+         let server = state.world.get::<&WlSeat>(target).unwrap();
+         simple_event_shunt! {
+             server, self => [
+@@ -565,8 +575,76 @@ impl CurrentSurface {
+ }
+ pub struct LastClickSerial(pub client::wl_seat::WlSeat, pub u32);
+ 
++fn window_of<C: XConnection>(
++    surface: &client::wl_surface::WlSurface,
++    state: &ServerState<C>,
++) -> Option<x::Window> {
++    let window = state.world.get::<&x::Window>(*surface.data()?).ok()?;
++    Some(*window)
++}
++
++fn surface_scale<C: XConnection>(
++    surface: &client::wl_surface::WlSurface,
++    state: &ServerState<C>,
++) -> f64 {
++    surface
++        .data()
++        .and_then(|e| state.world.get::<&SurfaceScaleFactor>(*e).ok())
++        .map_or(1.0, |scale| scale.0)
++}
++
++pub(super) fn forward_pointer_event(server: &WlPointer, event: client::wl_pointer::Event) {
++    simple_event_shunt! {
++        server, event: client::wl_pointer::Event => [
++            Frame,
++            Axis {
++                time,
++                |axis| convert_wenum(axis),
++                value
++            },
++            AxisSource {
++                |axis_source| convert_wenum(axis_source)
++            },
++            AxisStop {
++                time,
++                |axis| convert_wenum(axis)
++            },
++            AxisDiscrete {
++                |axis| convert_wenum(axis),
++                discrete
++            },
++            AxisValue120 {
++                |axis| convert_wenum(axis),
++                value120
++            },
++            AxisRelativeDirection {
++                |axis| convert_wenum(axis),
++                |direction| convert_wenum(direction)
++            }
++        ]
++    }
++}
++
+ impl Event for client::wl_pointer::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
++        if state.automation.is_private(target) {
++            state.private_pointer_event(target, self);
++            return;
++        }
++        let position = match &self {
++            Self::Enter {
++                surface,
++                surface_x,
++                surface_y,
++                ..
++            } => window_of(surface, state).map(|window| {
++                state.user_entered(window, false);
++                let scale = surface_scale(surface, state);
++                state.user_pointer_moved(*surface_x, *surface_y, scale)
++            }),
++            _ => None,
++        };
++
+         // Workaround GTK (stupidly) autoclosing popups if it receives an wl_pointer.enter
+         // event shortly after creation.
+         // When Niri creates a popup, it immediately sends wl_pointer.enter on the new surface,
+@@ -620,9 +698,9 @@ impl Event for client::wl_pointer::Event {
+             Self::Enter {
+                 serial,
+                 ref surface,
+-                surface_x,
+-                surface_y,
++                ..
+             } => {
++                let (x, y) = position.unwrap_or_default();
+                 let connection = &mut state.connection;
+                 let state = &mut state.inner;
+                 let mut cmd = CommandBuffer::new();
+@@ -655,8 +733,8 @@ impl Event for client::wl_pointer::Event {
+                 let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
+                 let mut do_enter = || {
+                     debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
+-                    server.enter(serial, surface, surface_x * scale.0, surface_y * scale.0);
+-                    connection.raise_to_top(*window);
++                    server.enter(serial, surface, x, y);
++                    state.automation.raise_for_user(connection, *window);
+                     if !surface_is_popup {
+                         state.last_hovered = Some(*window);
+                     }
+@@ -691,6 +769,7 @@ impl Event for client::wl_pointer::Event {
+                 cmd.run_on(&mut state.world);
+             }
+             Self::Leave { serial, surface } => {
++                state.user_pointer_left();
+                 let _ = state.world.remove_one::<PendingEnter>(target);
+                 if !surface.is_alive() {
+                     return;
+@@ -735,17 +814,13 @@ impl Event for client::wl_pointer::Event {
+                         return;
+                     }
+                 }
+-                let (server, scale) = state
+-                    .world
+-                    .query_one_mut::<(&WlPointer, &SurfaceScaleFactor)>(target)
+-                    .unwrap();
+-                trace!(
+-                    target: "pointer_position",
+-                    "pointer motion {} {}",
+-                    surface_x * scale.0,
+-                    surface_y * scale.0
+-                );
+-                server.motion(time, surface_x * scale.0, surface_y * scale.0);
++                let scale = state.world.get::<&SurfaceScaleFactor>(target).unwrap().0;
++                let (x, y) = state.user_pointer_moved(surface_x, surface_y, scale);
++                trace!(target: "pointer_position", "pointer motion {x} {y}");
++                let server = state.world.get::<&WlPointer>(target).unwrap();
++                server.motion(time, x, y);
++                drop(server);
++                state.hide_raw_motion();
+             }
+             Self::Button {
+                 serial,
+@@ -806,42 +881,50 @@ impl Event for client::wl_pointer::Event {
+                 if current_surface.is_some_and(CurrentSurface::is_decoration) {
+                     return;
+                 }
+-                simple_event_shunt! {
+-                    server, self => [
+-                        Frame,
+-                        Axis {
+-                            time,
+-                            |axis| convert_wenum(axis),
+-                            value
+-                        },
+-                        AxisSource {
+-                            |axis_source| convert_wenum(axis_source)
+-                        },
+-                        AxisStop {
+-                            time,
+-                            |axis| convert_wenum(axis)
+-                        },
+-                        AxisDiscrete {
+-                            |axis| convert_wenum(axis),
+-                            discrete
+-                        },
+-                        AxisValue120 {
+-                            |axis| convert_wenum(axis),
+-                            value120
+-                        },
+-                        AxisRelativeDirection {
+-                            |axis| convert_wenum(axis),
+-                            |direction| convert_wenum(direction)
+-                        }
+-                    ]
+-                }
++                forward_pointer_event(server, self);
+             }
+         }
+     }
+ }
+ 
++pub(super) fn forward_keyboard_event(server: &WlKeyboard, event: client::wl_keyboard::Event) {
++    simple_event_shunt! {
++        server, event: client::wl_keyboard::Event => [
++            Keymap {
++                |format| convert_wenum(format),
++                |fd| fd.as_fd(),
++                size
++            },
++            Modifiers {
++                serial,
++                mods_depressed,
++                mods_latched,
++                mods_locked,
++                group
++            },
++            RepeatInfo {
++                rate,
++                delay
++            }
++        ]
++    }
++}
++
+ impl Event for client::wl_keyboard::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
++        if state.automation.is_private(target) {
++            state.private_keyboard_event(target, self);
++            return;
++        }
++        match &self {
++            Self::Enter { surface, .. } => {
++                if let Some(window) = window_of(surface, state) {
++                    state.user_entered(window, true);
++                }
++            }
++            Self::Leave { .. } => state.user_keyboard_left(),
++            _ => {}
++        }
+         let state = state.deref_mut();
+         let data = state.world.entity(target).unwrap();
+         let keyboard = data.get::<&WlKeyboard>().unwrap();
+@@ -911,26 +994,7 @@ impl Event for client::wl_keyboard::Event {
+                 ));
+                 keyboard.key(serial, time, key, convert_wenum(key_state));
+             }
+-            _ => simple_event_shunt! {
+-                keyboard, self => [
+-                    Keymap {
+-                        |format| convert_wenum(format),
+-                        |fd| fd.as_fd(),
+-                        size
+-                    },
+-                    Modifiers {
+-                        serial,
+-                        mods_depressed,
+-                        mods_latched,
+-                        mods_locked,
+-                        group
+-                    },
+-                    RepeatInfo {
+-                        rate,
+-                        delay
+-                    }
+-                ]
+-            },
++            _ => forward_keyboard_event(&keyboard, self),
+         }
+     }
+ }
+@@ -949,6 +1013,7 @@ impl Event for client::wl_touch::Event {
+                 let mut cmd = CommandBuffer::new();
+                 {
+                     let connection = &mut state.connection;
++                    let automation = &state.inner.automation;
+                     let world = &mut state.inner.world;
+                     let s_entity = surface.data().copied();
+                     let mut s_query = s_entity.and_then(|key| {
+@@ -960,7 +1025,7 @@ impl Event for client::wl_touch::Event {
+                         s_query.as_mut().and_then(|q| q.get())
+                     {
+                         cmd.insert_one(target, *s_factor);
+-                        connection.raise_to_top(*window);
++                        automation.raise_for_user(connection, *window);
+                         let touch = world.get::<&WlTouch>(target).unwrap();
+                         touch.down(serial, time, s_surface, id, x * s_factor.0, y * s_factor.0);
+                     } else if let Some(&DecorationMarker { parent }) = surface.data() {
+@@ -1452,6 +1517,10 @@ impl Event for c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event {
+ impl Event for zwp_relative_pointer_v1::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+         let server = state.world.get::<&RelativePointerServer>(target).unwrap();
++        if state.automation.is_active() && state.world.get::<&PrivateSeat>(target).is_err() {
++            server.relative_motion(0, 0, 0.0, 0.0, 0.0, 0.0);
++            return;
++        }
+         simple_event_shunt! {
+             server, self => [
+                 RelativeMotion {
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -1,3 +1,4 @@
++mod automation;
+ mod clientside;
+ mod decoration;
+ mod dispatch;
+@@ -11,9 +12,11 @@ use crate::xstate::{
+     Decorations, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName, WmNormalHints,
+ };
+ use crate::{X11Selection, XConnection, timespec_from_millis};
++pub use automation::AutomationDevices;
++use automation::{Automation, PrivateSeat};
+ use clientside::MyWorld;
+ use decoration::{DecorationsData, DecorationsDataSatellite};
+-use hecs::Entity;
++use hecs::{DynamicBundle, Entity};
+ use log::{debug, error, warn};
+ use rustix::event::{PollFd, PollFlags, poll};
+ use rustix::fs::Timespec;
+@@ -186,7 +189,7 @@ struct SurfaceAttach {
+     y: i32,
+ }
+ 
+-#[derive(PartialEq, Eq, Debug)]
++#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+ struct SurfaceSerial([u32; 2]);
+ 
+ #[derive(Debug)]
+@@ -493,6 +496,7 @@ pub struct InnerServerState<S: X11Selection> {
+     updated_outputs: Vec<Entity>,
+     new_scale: Option<f64>,
+     current_scale: f64,
++    automation: Automation,
+ }
+ 
+ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -602,6 +606,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+             updated_outputs: Vec::new(),
+             new_scale: None,
+             current_scale: 1.0,
++            automation: Automation::default(),
+             decoration_manager,
+             world,
+         };
+@@ -625,6 +630,11 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+ }
+ 
+ impl<C: XConnection> ServerState<C> {
++    /// Sets which bits of an X11 resource ID number the resources of one client.
++    pub fn set_resource_mask(&mut self, mask: u32) {
++        self.automation.resource_mask = mask;
++    }
++
+     pub fn run(&mut self) {
+         if let Some(r) = self.queue.prepare_read() {
+             let fd = r.connection_fd();
+@@ -645,7 +655,9 @@ impl<C: XConnection> ServerState<C> {
+     pub fn handle_clientside_events(&mut self) {
+         self.handle_globals();
+ 
+-        for (target, event) in self.world.read_events() {
++        let events = self.world.read_events();
++        self.expect_motion(&events);
++        for (target, event) in events {
+             if !self.world.contains(target) {
+                 warn!("could not handle clientside event: stale object");
+                 continue;
+@@ -770,6 +782,7 @@ impl<C: XConnection> ServerState<C> {
+             self.unfocus = false;
+         }
+ 
++        self.update_automation();
+         self.handle_selection_events();
+         self.handle_activations();
+         if let Err(e) = self.queue.flush() {
+@@ -831,6 +844,16 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+         let globals = std::mem::take(&mut self.world.removed_globals);
+         for global in globals {
+             let (global_struct, global_id) = self.globals_map.remove(&global).unwrap();
++            let seat = self
++                .world
++                .query_mut::<(&GlobalName, &WlSeat)>()
++                .into_iter()
++                .find(|(_, (name, _))| **name == global)
++                .map(|(entity, _)| entity);
++            if let Some(seat) = seat.filter(|seat| self.automation.is_private(*seat)) {
++                self.automation.remove_global(seat, global_id);
++                continue;
++            }
+             self.dh.disable_global::<InnerServerState<S>>(global_id);
+             if global_struct.interface == <WlOutput>::interface().name {
+                 self.remove_output(global);
+@@ -1064,7 +1087,42 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             return;
+         };
+ 
+-        self.world.insert(id, (SurfaceSerial(serial),)).unwrap();
++        let serial = SurfaceSerial(serial);
++        self.world.insert(id, (serial,)).unwrap();
++
++        // The surface and this message come through different connections, in either order.
++        let surface = self
++            .world
++            .query_mut::<&SurfaceSerial>()
++            .with::<&WlSurface>()
++            .without::<&x::Window>()
++            .into_iter()
++            .find(|(_, surface_serial)| **surface_serial == serial)
++            .map(|(entity, _)| entity);
++        if let Some(surface) = surface {
++            self.associate(surface, id);
++        }
++    }
++
++    /// Joins a surface and the window with the same serial.
++    fn associate(&mut self, surface: Entity, window: Entity) {
++        let surface_id = self.world.get::<&WlSurface>(surface).unwrap().id();
++        let bundle = self.world.take(window).unwrap();
++        if !bundle.has::<x::Window>() {
++            warn!("Window with same serial as {surface_id} has been destroyed?");
++            return;
++        }
++        let mut builder = hecs::EntityBuilder::new();
++        builder.add_bundle(bundle);
++        self.world.insert(surface, builder.build()).unwrap();
++        self.world.remove_one::<SurfaceSerial>(surface).unwrap();
++        let data = self.world.entity(surface).unwrap();
++        let win = data.get::<&x::Window>().as_deref().copied().unwrap();
++        self.windows.insert(win, surface);
++        debug!("associate {surface_id} with {win:?}");
++        if data.get::<&WindowData>().unwrap().mapped && self.create_role_window(win, surface) {
++            self.activate_window(win);
++        }
+     }
+ 
+     pub fn can_change_position(&self, window: x::Window) -> bool {
+@@ -1181,6 +1239,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             if self.last_hovered == Some(window) {
+                 self.last_hovered.take();
+             }
++            self.automation.unmap_window(window);
+             win.mapped = false;
+         }
+ 
+@@ -1245,6 +1304,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+     }
+ 
+     pub fn activate_window(&mut self, window: x::Window) {
++        // A client that reacts to background input must not get the user's focus.
++        if self.automation.drives(window) {
++            return;
++        }
+         let Some(activation_state) = self.activation_state.as_ref() else {
+             return;
+         };
+@@ -1282,6 +1345,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+     }
+ 
+     pub fn move_window(&mut self, window: x::Window) {
++        if self.automation.drives(window) {
++            return;
++        }
+         let Some(data) = self
+             .windows
+             .get(&window)
+@@ -1307,6 +1373,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+     }
+ 
+     pub fn resize_window(&mut self, window: x::Window, direction: MoveResizeDirection) {
++        if self.automation.drives(window) {
++            return;
++        }
+         let Some(data) = self
+             .windows
+             .get(&window)
+@@ -1354,6 +1423,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+                 self.world.despawn(id).unwrap();
+             }
+         }
++        self.automation.forget_window(window, self.windows.keys());
+     }
+ 
+     pub fn new_global_scale(&mut self) -> Option<f64> {
+@@ -1416,7 +1486,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+ 
+             let window_data = data.get::<&WindowData>().unwrap();
+             if window_data.attrs.role.is_popup() {
+-                popup_for = self.last_hovered.or(self.last_focused_toplevel);
++                popup_for = self
++                    .automation
++                    .popup_parent(window)
++                    .or(self.last_hovered)
++                    .or(self.last_focused_toplevel);
+             }
+             splash = window_data.attrs.role == WindowRole::Splash;
+ 
+@@ -1452,6 +1526,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             );
+         }
+ 
++        if self.automation.is_isolated(window) {
++            client.set_input_region(None);
++        }
+         client.commit();
+         self.world.insert(entity, (role,)).unwrap();
+ 
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -163,6 +163,10 @@ struct FakeXConnection {
+     send_take_focus_window: Option<Window>,
+     windows: HashMap<Window, WindowData>,
+     set_window_dims_counter: usize,
++    automation_devices: Option<super::AutomationDevices>,
++    device_focus: Option<(u16, Window)>,
++    client_pointer: Option<u16>,
++    input_pixels: Option<Vec<(i16, i16)>>,
+ }
+ 
+ impl FakeXConnection {
+@@ -254,6 +258,27 @@ impl super::XConnection for FakeXConnection {
+     fn unmap_window(&mut self, _: x::Window) {
+         todo!()
+     }
++
++    fn automation_devices(&mut self, seat: &str) -> Option<super::AutomationDevices> {
++        assert_eq!(seat, "seaside-automation-1");
++        self.automation_devices
++    }
++
++    fn focus_device(&mut self, keyboard: u16, window: x::Window) {
++        self.device_focus = Some((keyboard, window));
++    }
++
++    fn set_client_pointer(&mut self, _: x::Window, pointer: Option<u16>) {
++        self.client_pointer = pointer;
++    }
++
++    fn isolate_input(&mut self, _: x::Window, pixels: &[(i16, i16)]) {
++        self.input_pixels = Some(pixels.to_vec());
++    }
++
++    fn restore_input(&mut self, _: x::Window) {
++        self.input_pixels = None;
++    }
+ }
+ 
+ type EarlyTestFixture = TestFixture<NoConnection<FakeX11Selection>>;
+@@ -3493,3 +3518,217 @@ fn decorations_max_height_int_max() {
+ /// See Pointer::handle_event for an explanation.
+ #[test]
+ fn popup_pointer_motion_workaround() {}
++
++/// Xwayland sends the two halves of an association through different connections.
++#[test]
++fn surface_serial_before_window_serial() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let window = Window::new(1);
++    let (buffer, surface) = comp.create_surface();
++    let dims = WindowDims {
++        x: 0,
++        y: 0,
++        width: 50,
++        height: 50,
++    };
++    f.new_window(
++        window,
++        false,
++        WindowData {
++            mapped: true,
++            dims,
++            fullscreen: false,
++        },
++    );
++    f.satellite.map_window(window);
++    let xwl = TestObject::<XwaylandSurfaceV1>::from_request(
++        &comp.shell.obj,
++        Req::<XwaylandShellV1>::GetXwaylandSurface {
++            surface: surface.obj.clone(),
++        },
++    );
++    xwl.send_request(Req::<XwaylandSurfaceV1>::SetSerial {
++        serial_lo: 7,
++        serial_hi: 0,
++    })
++    .unwrap();
++    surface
++        .send_request(Req::<WlSurface>::Attach {
++            buffer: Some(buffer.obj.clone()),
++            x: 0,
++            y: 0,
++        })
++        .unwrap();
++    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
++    f.run();
++    let id = f.check_new_surface();
++    f.satellite.set_window_serial(window, [7, 0]);
++    f.run();
++    assert!(matches!(
++        f.testwl.get_surface_data(id).unwrap().role,
++        Some(testwl::SurfaceRole::Toplevel(_))
++    ));
++    f.testwl.configure_toplevel(id, 100, 100, vec![]);
++    f.run();
++    assert!(f.testwl.get_surface_data(id).unwrap().buffer.is_some());
++}
++
++fn bind_private_seat(f: &mut TestFixture<FakeXConnection>) -> TestObject<WlSeat> {
++    f.testwl.new_private_seat("seaside-automation-1");
++    f.run();
++    f.run();
++    let mut events = std::mem::take(&mut *f.registry.data.events.lock().unwrap());
++    events.retain(
++        |e| matches!(e, Ev::<WlRegistry>::Global { interface, .. } if interface == "wl_seat"),
++    );
++    let Some(Ev::<WlRegistry>::Global { name, version, .. }) = events.pop() else {
++        panic!("The seat was not advertised");
++    };
++    TestObject::<WlSeat>::from_request(
++        &f.registry.obj,
++        Req::<WlRegistry>::Bind {
++            name,
++            id: (WlSeat::interface(), version),
++        },
++    )
++}
++
++/// How many seats the satellite keeps, including the user's own.
++fn kept_seats(f: &TestFixture<FakeXConnection>) -> usize {
++    f.satellite
++        .world
++        .query::<&wayland_server::protocol::wl_seat::WlSeat>()
++        .iter()
++        .count()
++}
++
++#[test]
++fn private_seat_removed_during_setup() {
++    let (mut f, _comp) = TestFixture::new_with_compositor();
++    let seat = bind_private_seat(&mut f);
++    f.run();
++    f.run();
++    assert_eq!(kept_seats(&f), 2);
++    f.testwl.remove_private_seat();
++    f.run();
++    f.run();
++
++    // Xwayland had already been told what the seat can do.
++    let pointer = TestObject::<WlPointer>::from_request(&seat.obj, wl_seat::Request::GetPointer {});
++    let keyboard =
++        TestObject::<WlKeyboard>::from_request(&seat.obj, wl_seat::Request::GetKeyboard {});
++    f.run();
++    // A pointer from a released seat would be a dead object, and crash on its next use.
++    assert!(f.testwl.private_seat().pointer.is_some());
++    assert!(!f.testwl.private_seat().released);
++
++    pointer.obj.send_request(Req::<WlPointer>::Release).unwrap();
++    keyboard
++        .obj
++        .send_request(Req::<WlKeyboard>::Release)
++        .unwrap();
++    f.run();
++    f.run();
++    assert!(f.testwl.private_seat().released);
++    assert_eq!(kept_seats(&f), 1);
++}
++
++#[test]
++fn private_seat_removed_before_its_name() {
++    let (mut f, _comp) = TestFixture::new_with_compositor();
++    let _seat = bind_private_seat(&mut f);
++    // The satellite binds the seat, and then gets its name and its removal at once.
++    f.xwls_connection.flush().unwrap();
++    f.xwls_display.dispatch_clients(&mut *f.satellite).unwrap();
++    f.satellite.queue.flush().unwrap();
++    f.testwl.dispatch();
++    f.testwl.remove_private_seat();
++    assert_eq!(kept_seats(&f), 2);
++    f.run();
++    f.run();
++    assert!(f.testwl.private_seat().released);
++    assert_eq!(kept_seats(&f), 1);
++}
++
++#[test]
++fn private_seat() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++    TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
++    // The resource IDs of the first two windows belong to one X11 client.
++    let [target, sibling, other] = [1, 2, 0x20_0001].map(Window::new);
++    let (_target, target_id) = f.create_toplevel(&comp, target);
++    let (_sibling, sibling_id) = f.create_toplevel(&comp, sibling);
++    let (_other, other_id) = f.create_toplevel(&comp, other);
++    f.testwl.move_pointer_to(other_id, 3.0, 3.0);
++    f.run();
++
++    let seat = bind_private_seat(&mut f);
++    f.run();
++    f.run();
++    let pointer = TestObject::<WlPointer>::from_request(&seat.obj, wl_seat::Request::GetPointer {});
++    TestObject::<WlKeyboard>::from_request(&seat.obj, wl_seat::Request::GetKeyboard {});
++    f.run();
++
++    // The compositor waits for the keyboard, so it must not appear before the X11 devices.
++    assert!(f.testwl.private_seat().pointer.is_some());
++    assert!(f.testwl.private_seat().keyboard.is_none());
++    f.satellite.connection.automation_devices = Some(super::AutomationDevices {
++        pointer: 10,
++        keyboard: 11,
++    });
++    f.run();
++    let keyboard = f.testwl.private_seat().keyboard.clone().unwrap();
++    assert_eq!(f.connection().device_focus, Some((11, x::WINDOW_NONE)));
++
++    let enter = |f: &mut TestFixture<FakeXConnection>| {
++        let surface = f
++            .testwl
++            .get_surface_data(target_id)
++            .unwrap()
++            .surface
++            .clone();
++        let keyboard = f.testwl.private_seat().keyboard.clone().unwrap();
++        keyboard.enter(1, &surface, Vec::new());
++        let pointer = f.testwl.private_seat().pointer.clone().unwrap();
++        pointer.enter(2, &surface, 5.0, 6.0);
++        pointer.frame();
++        for _ in 0..3 {
++            f.run();
++        }
++    };
++    let focused = f.connection().focused_window;
++    enter(&mut f);
++    assert_eq!(f.connection().device_focus, Some((11, target)));
++    assert_eq!(f.connection().client_pointer, Some(10));
++    assert_eq!(f.connection().input_pixels, Some(vec![(50, 50), (5, 6)]));
++    assert_eq!(f.connection().focused_window, focused);
++    assert!(
++        pointer
++            .data
++            .events
++            .lock()
++            .unwrap()
++            .iter()
++            .any(|e| matches!(e, Ev::<WlPointer>::Enter { surface_x, .. } if *surface_x == 5.5))
++    );
++
++    // The user goes to another window of the same X11 client.
++    f.testwl.move_pointer_to(sibling_id, 3.0, 3.0);
++    f.run();
++    f.run();
++    assert!(!keyboard.is_alive());
++    assert_eq!(f.connection().device_focus, Some((11, x::WINDOW_NONE)));
++    assert_eq!(f.connection().client_pointer, None);
++    assert_eq!(f.connection().input_pixels, None);
++
++    // It continues once the user is somewhere else.
++    f.testwl.move_pointer_to(other_id, 3.0, 3.0);
++    f.testwl.focus_toplevel(other_id);
++    f.run();
++    f.run();
++    let bound = f.testwl.private_seat().keyboard.clone().unwrap();
++    assert!(bound.is_alive());
++    enter(&mut f);
++    assert_eq!(f.connection().client_pointer, Some(10));
++}
+--- /dev/null
++++ b/src/xstate/automation.rs
+@@ -0,0 +1,298 @@
++//! X server side of the seats Seaside creates for background input.
++
++use super::{MaybeBadWindow, RealConnection, XResult};
++use crate::server::AutomationDevices;
++use log::{debug, warn};
++use std::collections::HashMap;
++use xcb::{Xid, shape, x, xinput};
++
++/// The windows whose input shape only admits a private pointer.
++#[derive(Default)]
++pub(super) struct IsolatedWindows(HashMap<x::Window, IsolatedWindow>);
++
++impl IsolatedWindows {
++    pub(super) fn forget(&mut self, window: x::Window) {
++        self.0.remove(&window);
++    }
++}
++
++struct IsolatedWindow {
++    /// The client's own input shape, or `None` when it never set one.
++    own: Option<Vec<x::Rectangle>>,
++    applied: Vec<x::Rectangle>,
++}
++
++// Sixteen bytes, so that the request below needs no padding.
++const HELPER: &str = "unconfine-helper";
++
++impl RealConnection {
++    /// Finds the master devices that Xwayland created for the named seat. Versions that attach
++    /// every seat to the core pointer and keyboard have none.
++    pub(super) fn find_automation_devices(&self, seat: &str) -> Option<AutomationDevices> {
++        let reply = self
++            .connection
++            .wait_for_reply(self.connection.send_request(&xinput::XiQueryDevice {
++                device: xinput::Device::All,
++            }))
++            .inspect_err(|e| warn!("Couldn't list input devices: {e:?}"))
++            .ok()?;
++        let find = |r#type: xinput::DeviceType, suffix: &str| {
++            let name = format!("{seat} {suffix}");
++            reply
++                .infos()
++                .find(|d| d.r#type() == r#type && d.name().to_utf8() == name)
++                .map(|d| d.device().id())
++        };
++        let pointer = find(xinput::DeviceType::MasterPointer, "pointer")?;
++        let keyboard = find(xinput::DeviceType::MasterKeyboard, "keyboard")?;
++        // The Wayland devices must have left the core pair, and nothing else may drive this one.
++        let attached = |r#type, master| {
++            reply.infos().any(|d| {
++                d.r#type() == r#type
++                    && d.attachment().id() == master
++                    && d.name().to_utf8().starts_with("xwayland-")
++            })
++        };
++        (attached(xinput::DeviceType::SlavePointer, pointer)
++            && attached(xinput::DeviceType::SlaveKeyboard, keyboard))
++        .then_some(AutomationDevices { pointer, keyboard })
++    }
++
++    pub(super) fn focus_keyboard(&self, keyboard: u16, window: x::Window) {
++        if let Err(e) = self.connection.send_and_check_request(&xinput::XiSetFocus {
++            window,
++            time: x::CURRENT_TIME,
++            device: xinput::Device::Id(keyboard),
++        }) {
++            debug!("could not focus {window:?} with keyboard {keyboard}: {e:?}");
++        }
++    }
++
++    pub(super) fn assign_client_pointer(&self, window: x::Window, pointer: Option<u16>) {
++        // The virtual core pointer is always the first device after the two reserved IDs.
++        let device = xinput::Device::Id(pointer.unwrap_or(2));
++        if let Err(e) = self
++            .connection
++            .send_and_check_request(&xinput::XiSetClientPointer { window, device })
++        {
++            debug!("could not set the client pointer of {window:?}: {e:?}");
++        }
++    }
++
++    pub(super) fn isolate(&mut self, window: x::Window, points: &[(i16, i16)]) -> XResult<()> {
++        let rectangles: Vec<_> = points
++            .iter()
++            .map(|&(x, y)| x::Rectangle {
++                x,
++                y,
++                width: 1,
++                height: 1,
++            })
++            .collect();
++        if !self.isolated.0.contains_key(&window) {
++            let own = self.own_input_shape(window)?;
++            self.connection
++                .send_and_check_request(&shape::SelectInput {
++                    destination_window: window,
++                    enable: true,
++                })?;
++            self.isolated.0.insert(
++                window,
++                IsolatedWindow {
++                    own,
++                    applied: Vec::new(),
++                },
++            );
++        }
++        let isolated = self.isolated.0.get_mut(&window).unwrap();
++        let applied = isolated.applied.iter().map(|r| (r.x, r.y));
++        if !points.is_empty() && applied.eq(points.iter().copied()) {
++            return Ok(());
++        }
++        isolated.applied = rectangles;
++        self.apply_input_shape(window, &self.isolated.0[&window].applied)
++    }
++
++    pub(super) fn restore(&mut self, window: x::Window) -> XResult<()> {
++        let Some(isolated) = self.isolated.0.remove(&window) else {
++            return Ok(());
++        };
++        self.connection
++            .send_and_check_request(&shape::SelectInput {
++                destination_window: window,
++                enable: false,
++            })?;
++        match isolated.own {
++            Some(rectangles) => self.apply_input_shape(window, &rectangles),
++            None => Ok(self.connection.send_and_check_request(&shape::Mask {
++                operation: shape::So::Set,
++                destination_kind: shape::Sk::Input,
++                destination_window: window,
++                x_offset: 0,
++                y_offset: 0,
++                source_bitmap: x::Pixmap::none(),
++            })?),
++        }
++    }
++
++    /// Called when the input shape of a window changed. If its client did that, the change is
++    /// kept for later and undone, and the shape is returned.
++    pub(super) fn client_changed_shape(
++        &mut self,
++        window: x::Window,
++    ) -> Option<Option<Vec<x::Rectangle>>> {
++        match self.keep_client_shape(window) {
++            Ok(shape) => shape,
++            Err(e) => {
++                ignore_bad_window(Err(e));
++                None
++            }
++        }
++    }
++
++    fn keep_client_shape(
++        &mut self,
++        window: x::Window,
++    ) -> XResult<Option<Option<Vec<x::Rectangle>>>> {
++        let Some(applied) = self.isolated.0.get(&window).map(|w| &w.applied) else {
++            return Ok(None);
++        };
++        let current = self.input_rectangles(window)?;
++        // The server may merge or reorder adjacent pixels, so compare what they cover.
++        let ours = current.iter().all(|c| {
++            (0..c.width as i16).all(|dx| {
++                (0..c.height as i16)
++                    .all(|dy| applied.iter().any(|a| a.x == c.x + dx && a.y == c.y + dy))
++            })
++        });
++        if ours {
++            return Ok(None);
++        }
++        let own = self.own_input_shape(window)?;
++        self.apply_input_shape(window, &self.isolated.0[&window].applied)?;
++        self.isolated.0.get_mut(&window).unwrap().own = own.clone();
++        Ok(Some(own))
++    }
++
++    fn input_rectangles(&self, window: x::Window) -> XResult<Vec<x::Rectangle>> {
++        let reply = self
++            .connection
++            .wait_for_reply(self.connection.send_request(&shape::GetRectangles {
++                window,
++                source_kind: shape::Sk::Input,
++            }))?;
++        Ok(reply.rectangles().to_vec())
++    }
++
++    fn own_input_shape(&self, window: x::Window) -> XResult<Option<Vec<x::Rectangle>>> {
++        let rectangles = self.input_rectangles(window)?;
++        let geometry = self
++            .connection
++            .wait_for_reply(self.connection.send_request(&x::GetGeometry {
++                drawable: x::Drawable::Window(window),
++            }))?;
++        // An unshaped window reports one rectangle that covers it and its border.
++        let border = geometry.border_width() as i32;
++        let whole = matches!(rectangles.as_slice(), [r]
++            if i32::from(r.x) <= -border
++                && i32::from(r.y) <= -border
++                && i32::from(r.x) + i32::from(r.width) >= i32::from(geometry.width()) + border
++                && i32::from(r.y) + i32::from(r.height) >= i32::from(geometry.height()) + border);
++        Ok((!whole).then_some(rectangles))
++    }
++
++    fn apply_input_shape(&self, window: x::Window, rectangles: &[x::Rectangle]) -> XResult<()> {
++        Ok(self.connection.send_and_check_request(&shape::Rectangles {
++            operation: shape::So::Set,
++            destination_kind: shape::Sk::Input,
++            ordering: x::ClipOrdering::Unsorted,
++            destination_window: window,
++            x_offset: 0,
++            y_offset: 0,
++            rectangles,
++        })?)
++    }
++
++    pub(super) fn stack(&self, window: x::Window, value_list: &[x::ConfigWindow]) -> XResult<()> {
++        Ok(self
++            .connection
++            .send_and_check_request(&x::ConfigureWindow { window, value_list })?)
++    }
++
++    /// Xwayland applies a confining grab of any master pointer to its first seat, which is the
++    /// user's, and then drops that seat's events outside the confining window. A confining grab
++    /// of the root lifts it again. Use a short-lived pointer, because an existing one may be
++    /// grabbed.
++    pub(super) fn unconfine(&self) -> xcb::Result<()> {
++        // Each change carries its own length in units of four bytes.
++        let change = |length, data| {
++            self.connection
++                .send_and_check_request(&xinput::XiChangeHierarchy {
++                    changes: &[xinput::HierarchyChangeBuf::new(length, data)],
++                })
++        };
++        change(
++            2 + HELPER.len() as u16 / 4,
++            xinput::HierarchyChangeData::AddMaster {
++                send_core: false,
++                enable: true,
++                name: xcb::Lat1String::from_utf8(HELPER),
++            },
++        )?;
++        let devices = self
++            .connection
++            .wait_for_reply(self.connection.send_request(&xinput::XiQueryDevice {
++                device: xinput::Device::AllMaster,
++            }))?;
++        let find = |r#type| {
++            devices
++                .infos()
++                .find(|d| d.r#type() == r#type && d.name().to_utf8().starts_with(HELPER))
++                .map(|d| d.device().id())
++        };
++        let (Some(pointer), Some(keyboard)) = (
++            find(xinput::DeviceType::MasterPointer),
++            find(xinput::DeviceType::MasterKeyboard),
++        ) else {
++            warn!("could not find the helper pointer");
++            return Ok(());
++        };
++        self.assign_client_pointer(x::WINDOW_NONE, Some(pointer));
++        let root = self.root_window();
++        let grab = self
++            .connection
++            .wait_for_reply(self.connection.send_request(&x::GrabPointer {
++                owner_events: false,
++                grab_window: root,
++                event_mask: x::EventMask::empty(),
++                pointer_mode: x::GrabMode::Async,
++                keyboard_mode: x::GrabMode::Async,
++                confine_to: root,
++                cursor: x::CURSOR_NONE,
++                time: x::CURRENT_TIME,
++            }));
++        if grab.is_ok() {
++            self.connection.send_and_check_request(&x::UngrabPointer {
++                time: x::CURRENT_TIME,
++            })?;
++        }
++        self.assign_client_pointer(x::WINDOW_NONE, None);
++        change(
++            3,
++            xinput::HierarchyChangeData::RemoveMaster {
++                device: xinput::Device::Id(pointer),
++                return_mode: xinput::ChangeMode::Float,
++                return_pointer: xinput::Device::Id(pointer),
++                return_keyboard: xinput::Device::Id(keyboard),
++            },
++        )?;
++        Ok(())
++    }
++}
++
++/// Windows can disappear at any time, which needs no cleanup here.
++pub(super) fn ignore_bad_window(result: XResult<()>) {
++    if let Err(MaybeBadWindow::Other(e)) = result {
++        warn!("X11 automation request failed: {e:?}");
++    }
++}
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -1,3 +1,4 @@
++mod automation;
+ mod settings;
+ use settings::Settings;
+ mod selection;
+@@ -7,6 +8,7 @@ mod tests;
+ mod xresources;
+ 
+ use crate::XConnection;
++use automation::ignore_bad_window;
+ use bitflags::bitflags;
+ use log::{debug, trace, warn};
+ use std::collections::HashMap;
+@@ -111,6 +113,7 @@ pub struct XState {
+     selection_state: SelectionState,
+     settings: Settings,
+     max_req_bytes: usize,
++    queued_event: Option<xcb::Event>,
+ }
+ 
+ impl XState {
+@@ -124,6 +127,8 @@ impl XState {
+                     xcb::Extension::RandR,
+                     xcb::Extension::XFixes,
+                     xcb::Extension::Res,
++                    xcb::Extension::Shape,
++                    xcb::Extension::Input,
+                 ],
+                 &[],
+             )
+@@ -163,6 +168,13 @@ impl XState {
+             })
+             .unwrap();
+ 
++        connection
++            .wait_for_reply(connection.send_request(&xcb::xinput::XiQueryVersion {
++                major_version: 2,
++                minor_version: 2,
++            }))
++            .unwrap();
++
+         // negotiate xfixes version
+         let reply = connection
+             .wait_for_reply(connection.send_request(&xcb::xfixes::QueryVersion {
+@@ -231,6 +243,7 @@ impl XState {
+             selection_state,
+             settings,
+             max_req_bytes,
++            queued_event: None,
+         };
+         r.create_ewmh_window();
+         r.set_xsettings_owner();
+@@ -251,7 +264,9 @@ impl XState {
+     ) -> super::RealServerState {
+         let mut c = RealConnection::new(self.connection.clone(), self.atoms.clone());
+         c.update_outputs(self.root);
+-        server_state.upgrade_connection(c)
++        let mut server_state = server_state.upgrade_connection(c);
++        server_state.set_resource_mask(self.connection.get_setup().resource_id_mask());
++        server_state
+     }
+ 
+     fn set_root_property<P: x::PropEl>(&self, property: x::Atom, r#type: x::Atom, data: &[P]) {
+@@ -334,6 +349,15 @@ impl XState {
+             .unwrap();
+     }
+ 
++    /// Whether a request that waited for its reply also received events. They no longer wake up
++    /// the event loop.
++    pub fn has_queued_events(&mut self) -> bool {
++        if self.queued_event.is_none() {
++            self.queued_event = self.connection.poll_for_queued_event().unwrap();
++        }
++        self.queued_event.is_some()
++    }
++
+     pub fn handle_events(&mut self, server_state: &mut super::RealServerState) {
+         macro_rules! unwrap_or_skip_bad_window_cont {
+             ($err:expr) => {
+@@ -342,7 +366,11 @@ impl XState {
+         }
+ 
+         let mut ignored_windows = Vec::new();
+-        while let Some(event) = self.connection.poll_for_event().unwrap() {
++        while let Some(event) = self
++            .queued_event
++            .take()
++            .or_else(|| self.connection.poll_for_event().unwrap())
++        {
+             trace!("x11 event: {event:?}");
+ 
+             if self.handle_selection_event(&event, server_state) {
+@@ -358,6 +386,7 @@ impl XState {
+                         (&e).into(),
+                         self.get_pid(e.window()),
+                     );
++                    server_state.isolate_new_window(e.window(), e.override_redirect());
+                 }
+                 xcb::Event::X(x::Event::ReparentNotify(e)) => {
+                     debug!("reparent event: {e:?}");
+@@ -467,6 +496,13 @@ impl XState {
+                 xcb::Event::X(x::Event::DestroyNotify(e)) => {
+                     debug!("destroying window {:?}", e.window());
+                     server_state.destroy_window(e.window());
++                    server_state.connection.isolated.forget(e.window());
++                }
++                xcb::Event::Shape(xcb::shape::Event::Notify(e)) => {
++                    let window = e.affected_window();
++                    if let Some(shape) = server_state.connection.client_changed_shape(window) {
++                        server_state.set_input_shape(window, shape);
++                    }
+                 }
+                 xcb::Event::X(x::Event::PropertyNotify(e)) => {
+                     if ignored_windows.contains(&e.window()) {
+@@ -1277,6 +1313,7 @@ pub struct RealConnection {
+     connection: Rc<xcb::Connection>,
+     outputs: HashMap<String, xcb::randr::Output>,
+     primary_output: xcb::randr::Output,
++    isolated: automation::IsolatedWindows,
+ }
+ 
+ impl RealConnection {
+@@ -1286,6 +1323,7 @@ impl RealConnection {
+             connection,
+             outputs: Default::default(),
+             primary_output: Xid::none(),
++            isolated: Default::default(),
+         }
+     }
+ 
+@@ -1503,6 +1541,46 @@ impl XConnection for RealConnection {
+             }
+         ));
+     }
++
++    fn automation_devices(&mut self, seat: &str) -> Option<crate::server::AutomationDevices> {
++        self.find_automation_devices(seat)
++    }
++
++    fn focus_device(&mut self, keyboard: u16, window: x::Window) {
++        self.focus_keyboard(keyboard, window);
++    }
++
++    fn set_client_pointer(&mut self, window: x::Window, pointer: Option<u16>) {
++        self.assign_client_pointer(window, pointer);
++    }
++
++    fn isolate_input(&mut self, window: x::Window, pixels: &[(i16, i16)]) {
++        ignore_bad_window(self.isolate(window, pixels));
++    }
++
++    fn restore_input(&mut self, window: x::Window) {
++        ignore_bad_window(self.restore(window));
++    }
++
++    fn stack_below(&mut self, window: x::Window, sibling: x::Window) {
++        ignore_bad_window(self.stack(
++            window,
++            &[
++                x::ConfigWindow::Sibling(sibling),
++                x::ConfigWindow::StackMode(x::StackMode::Below),
++            ],
++        ));
++    }
++
++    fn lower(&mut self, window: x::Window) {
++        ignore_bad_window(self.stack(window, &[x::ConfigWindow::StackMode(x::StackMode::Below)]));
++    }
++
++    fn unconfine_core_pointer(&mut self) {
++        if let Err(e) = self.unconfine() {
++            warn!("could not lift the confinement of the core pointer: {e:?}");
++        }
++    }
+ }
+ 
+ fn get_atom_name(connection: &xcb::Connection, atom: x::Atom) -> String {
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -281,6 +281,7 @@ struct State {
+     pointer: Option<PointerState>,
+     keyboard: Option<KeyboardState>,
+     touch: Option<WlTouch>,
++    private_seat: PrivateSeat,
+     tablet: Option<ZwpTabletV2>,
+     tablet_tool: Option<ZwpTabletToolV2>,
+     configure_serial: u32,
+@@ -313,6 +314,7 @@ impl Default for State {
+             pointer: None,
+             keyboard: None,
+             touch: None,
++            private_seat: PrivateSeat::default(),
+             tablet: None,
+             tablet_tool: None,
+             configure_serial: 0,
+@@ -877,6 +879,24 @@ impl Server {
+         self.display.flush_clients().unwrap();
+     }
+ 
++    pub fn new_private_seat(&mut self, name: &str) {
++        self.state.private_seat.global = Some(
++            self.dh
++                .create_global::<State, WlSeat, _>(5, name.to_string()),
++        );
++        self.display.flush_clients().unwrap();
++    }
++
++    pub fn remove_private_seat(&mut self) {
++        let global = self.state.private_seat.global.take().unwrap();
++        self.dh.disable_global::<State>(global);
++        self.display.flush_clients().unwrap();
++    }
++
++    pub fn private_seat(&self) -> &PrivateSeat {
++        &self.state.private_seat
++    }
++
+     pub fn new_output(&mut self) {
+         self.state.last_output_global = Some(self.dh.create_global::<State, WlOutput, _>(4, ()));
+         self.display.flush_clients().unwrap();
+@@ -1413,11 +1433,59 @@ impl GlobalDispatch<WlSeat, ()> for State {
+         data_init: &mut wayland_server::DataInit<'_, Self>,
+     ) {
+         let seat = data_init.init(resource, ());
++        seat.name("seat0".to_string());
+         seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
+         state.seat = Some(seat);
+     }
+ }
+ 
++/// A second seat, with the name in its global data.
++#[derive(Default)]
++pub struct PrivateSeat {
++    global: Option<GlobalId>,
++    pub released: bool,
++    pub pointer: Option<WlPointer>,
++    pub keyboard: Option<WlKeyboard>,
++}
++
++impl GlobalDispatch<WlSeat, String> for State {
++    fn bind(
++        _: &mut Self,
++        _: &DisplayHandle,
++        _: &Client,
++        resource: wayland_server::New<WlSeat>,
++        name: &String,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        let seat = data_init.init(resource, name.clone());
++        seat.name(name.clone());
++        seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
++    }
++}
++
++impl Dispatch<WlSeat, String> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &WlSeat,
++        request: <WlSeat as Resource>::Request,
++        _: &String,
++        _: &DisplayHandle,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        match request {
++            wl_seat::Request::GetPointer { id } => {
++                state.private_seat.pointer = Some(data_init.init(id, ()));
++            }
++            wl_seat::Request::GetKeyboard { id } => {
++                state.private_seat.keyboard = Some(data_init.init(id, ()));
++            }
++            wl_seat::Request::Release => state.private_seat.released = true,
++            other => todo!("unhandled request {other:?}"),
++        }
++    }
++}
++
+ impl Dispatch<WlSeat, ()> for State {
+     fn request(
+         state: &mut Self,
