@@ -177,6 +177,8 @@ temperature_kelvin = 4500
 # Seaside playback shortcut migration is complete.
 # An empty [keybinds] table disables all bindings; omitting the table uses defaults.
 "Super+Space" = "exec wofi --show drun"
+# Screenshots: "region" lets you drag a rectangle, "screen" captures the active
+# monitor, "all" captures every monitor in one picture (optional example below).
 "Super+S" = "exec seaside-screenshot region"
 "Super+Shift+S" = "exec seaside-screenshot screen"
 "Super+Q" = "close_window"
@@ -246,6 +248,7 @@ temperature_kelvin = 4500
 # DISTANCE = optional positive logical pixels, default 32.
 # Optional examples (uncomment ONLY those you want):
 # "Super+B" = "exec firefox"
+# "Super+Ctrl+S" = "exec seaside-screenshot all"
 # "Super+Shift+grave" = "move_to_scratchpad"
 # "Super+Alt+Left" = "swap_window left"
 # "Super+Ctrl+Left" = "resize_window left 32"
