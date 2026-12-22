@@ -25,6 +25,4 @@ tools/prepare-xwayland-bridge
 meson setup build --prefix=/usr --sysconfdir=/etc --libdir="lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)" --libexecdir=libexec --buildtype=release
 ninja -C build -j"$(nproc)"
 packaging/ubuntu/build-package build "$out"
-# GitHub turns "~" in asset names into ".", which would break SHA256SUMS. Rename first.
-for f in "$out"/*~*; do [[ -e $f ]] && mv -- "$f" "${f//\~/.}"; done
 ls -l "$out"

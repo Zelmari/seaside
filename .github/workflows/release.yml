@@ -154,7 +154,17 @@ jobs:
       - name: Collect the release files
         run: |
           mkdir dist
-          cp artifacts/source/seaside-*.tar.gz artifacts/arch/* artifacts/fedora/* artifacts/ubuntu/* dist/
+          # Every download is called NAME-VERSION-PLATFORM-x86_64.EXT. Only the file
+          # names change; the package versions inside stay as each distribution needs them.
+          cp artifacts/source/seaside-*.tar.gz "dist/seaside-$VERSION-source.tar.gz"
+          cp artifacts/arch/seaside-*.pkg.tar.zst "dist/seaside-$VERSION-arch-x86_64.pkg.tar.zst"
+          cp artifacts/fedora/seaside-*.rpm "dist/seaside-$VERSION-fedora45-x86_64.rpm"
+          cp artifacts/ubuntu/seaside_*.deb "dist/seaside-$VERSION-ubuntu26.04-x86_64.deb"
+          for name in grim xdg-desktop-portal-wlr; do
+            package=$(basename artifacts/ubuntu/"$name"_*.deb)
+            version=${package#*_}
+            cp "artifacts/ubuntu/$package" "dist/$name-${version%%-*}-ubuntu26.04-x86_64.deb"
+          done
           cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - name: Create or update the GitHub release
         run: |
@@ -176,5 +186,6 @@ jobs:
           export SEASIDE_REPO_GNUPGHOME=$(mktemp -d)
           chmod 700 "$SEASIDE_REPO_GNUPGHOME"
           printf '%s\n' "$SEASIDE_REPO_SIGNING_KEY" | GNUPGHOME=$SEASIDE_REPO_GNUPGHOME gpg --batch --import
-          bash packaging/repo/publish dist/seaside-"$VERSION"-*-x86_64.pkg.tar.zst
+          # The pacman repository needs the name that makepkg gave the package.
+          bash packaging/repo/publish artifacts/arch/seaside-"$VERSION"-*-x86_64.pkg.tar.zst
           rm -rf -- "$SEASIDE_REPO_GNUPGHOME"

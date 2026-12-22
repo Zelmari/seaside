@@ -270,9 +270,17 @@ The workflow checks that the tag matches `meson.build`. It builds the Arch,
 Fedora 45 and Ubuntu 26.04 packages from the tag in clean containers, so they
 link current libraries. It creates the GitHub release with `SHA256SUMS`, then
 signs the Arch package into the `[seaside]` pacman repository. To write the
-release notes yourself, draft a release for the tag before pushing it; the
-workflow adds the packages to it. Otherwise it generates notes from the
-commits.
+release notes yourself, draft a release for the tag before pushing it. The
+workflow adds the packages to the draft, and you publish it with
+`gh release edit v2.2.0 --draft=false --latest`. Otherwise it generates notes
+from the commits and publishes the release itself.
+
+Every download is called `NAME-VERSION-PLATFORM-x86_64.EXT`, for example
+`seaside-2.2.0-fedora45-x86_64.rpm`; the source archive is
+`seaside-2.2.0-source.tar.gz`. The workflow renames the packages when it
+collects them, and `install.sh` finds them by these names. The versions inside
+the packages do not change, and the pacman repository keeps the name that
+`makepkg` gives.
 
 To test the workflow without touching the real release or repository, run it
 from the Actions tab ("Run workflow") with test names, for example

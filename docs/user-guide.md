@@ -42,19 +42,25 @@ configuration in your home directory is kept.
 
 ### Install a release by hand
 
-Download your distribution's package and `SHA256SUMS` from the
-[latest release](https://github.com/Zelmari/seaside/releases/latest). On
-Ubuntu, also download the release's `grim` and `xdg-desktop-portal-wlr`
-packages. In the download directory, check the files and install them:
+Download `SHA256SUMS` and the files for your distribution from the
+[latest release](https://github.com/Zelmari/seaside/releases/latest):
+
+| Distribution | Files |
+|---|---|
+| Arch Linux, CachyOS | `seaside-VERSION-arch-x86_64.pkg.tar.zst` |
+| Fedora 45 | `seaside-VERSION-fedora45-x86_64.rpm` |
+| Ubuntu 26.04 LTS | all three files ending in `-ubuntu26.04-x86_64.deb` |
+
+In the download directory, check the files and install them:
 
 ```sh
 sha256sum --check --strict --ignore-missing SHA256SUMS
 # Arch Linux or CachyOS
-sudo pacman -U ./seaside-*-x86_64.pkg.tar.zst
+sudo pacman -U ./seaside-*-arch-x86_64.pkg.tar.zst
 # Ubuntu 26.04 LTS
-sudo apt install ./seaside_*_amd64.deb ./grim_*_amd64.deb ./xdg-desktop-portal-wlr_*_amd64.deb
+sudo apt install ./*-ubuntu26.04-x86_64.deb
 # Fedora 45
-sudo dnf install ./seaside-*.fc45.x86_64.rpm
+sudo dnf install ./seaside-*-fedora45-x86_64.rpm
 ```
 
 ### Uninstall
