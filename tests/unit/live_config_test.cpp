@@ -279,6 +279,22 @@ TEST_F(LiveConfigTest, QueuedTogglesUseTheSettingAcceptedByThePreviousEdit) {
     EXPECT_FALSE(load_startup_config(store, paths).config.night_light.enabled);
 }
 
+TEST_F(LiveConfigTest, CursorEditsAreSavedAndCanReturnToAuto) {
+    ASSERT_TRUE(store.publish(paths.user, "[cursor]\ntheme = \"auto\" # pointer\n",
+                              PublishMode::create_user_file));
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_TRUE(update({Setting::cursor_theme, std::string("Adwaita")}).value_or(false));
+    ASSERT_TRUE(update({Setting::cursor_size, 32}).value_or(false));
+    EXPECT_EQ(transaction().active().cursor.theme, "Adwaita");
+    EXPECT_EQ(transaction().active().cursor.size, 32);
+    EXPECT_EQ(user_config(), "[cursor]\nsize = 32\ntheme = 'Adwaita' # pointer\n");
+    EXPECT_FALSE(update({Setting::cursor_theme, std::string("../escape")}));
+    ASSERT_TRUE(update({Setting::cursor_theme, std::string("auto")}).value_or(false));
+    ASSERT_TRUE(update({Setting::cursor_size, std::string("auto")}).value_or(false));
+    EXPECT_FALSE(transaction().active().cursor.theme);
+    EXPECT_FALSE(transaction().active().cursor.size);
+}
+
 TEST_F(LiveConfigTest, AdaptiveSyncTogglesBetweenOffAndTheRememberedModeAndPersists) {
     const std::string text = "[render]\nadaptive_sync = 'always' # game monitor\n";
     ASSERT_TRUE(store.publish(paths.user, text, PublishMode::create_user_file));

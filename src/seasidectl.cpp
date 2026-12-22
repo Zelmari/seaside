@@ -131,6 +131,10 @@ std::optional<Command> settings_command(Args args) {
         return settings_update(name, integer(value));
     case seaside::Setting::power_profile:
         return settings_update(name, value == "system" ? IpcJson(nullptr) : IpcJson(value));
+    case seaside::Setting::cursor_theme:
+        return settings_update(name, value);
+    case seaside::Setting::cursor_size:
+        return settings_update(name, value == "auto" ? IpcJson(value) : integer(value));
     default:
         if (value == "true" || value == "false")
             return settings_update(name, value == "true");

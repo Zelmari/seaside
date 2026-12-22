@@ -20,6 +20,19 @@ class ConfigTest : public testing::Test {
     }
 };
 
+TEST_F(ConfigTest, CursorFollowsTheEnvironmentUnlessNamed) {
+    for (const char *text : {"", "[cursor]\ntheme='auto'\nsize='auto'"}) {
+        const auto config = seaside::parse_config(text);
+        ASSERT_TRUE(config);
+        EXPECT_FALSE(config->cursor.theme);
+        EXPECT_FALSE(config->cursor.size);
+    }
+    const auto named = seaside::parse_config("[cursor]\ntheme='Bibata Modern'\nsize=32");
+    ASSERT_TRUE(named);
+    EXPECT_EQ(named->cursor.theme, "Bibata Modern");
+    EXPECT_EQ(named->cursor.size, 32);
+}
+
 TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     auto value = seaside::default_config();
     EXPECT_TRUE(value.autostart.commands.empty());
@@ -503,6 +516,16 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[window]\nactive_border_color='#ffcc'",
         "[window]\ninactive_border_color='#12345z'",
         "[appearance]\ncolor_scheme='automatic'",
+        "[cursor]\ntheme=''",
+        "[cursor]\ntheme='../Adwaita'",
+        "[cursor]\ntheme='.hidden'",
+        "[cursor]\ntheme='a:b'",
+        "[cursor]\ntheme=24",
+        "[cursor]\nsize=7",
+        "[cursor]\nsize=129",
+        "[cursor]\nsize='24'",
+        "[cursor]\nsize=24.0",
+        "[cursor]\nshape='arrow'",
         "[audio]\ndefault_input=''",
         "[audio]\ndefault_output=180",
         "[power]\nprofile='power-saver'",

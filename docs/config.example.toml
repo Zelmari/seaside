@@ -35,6 +35,14 @@ allow_edge_drag = false
 # Global color preference for Seaside and compatible apps. "dark" or "light".
 color_scheme = "dark"
 
+[cursor]
+# Name of an installed cursor theme, or "auto" (default): XCURSOR_THEME from
+# the environment, then your own default theme in ~/.icons or
+# ~/.local/share/icons, then the built-in "Seaside" cursors.
+theme = "auto"
+# Nominal size in logical pixels, 8..128, or "auto" (default): XCURSOR_SIZE, then 24.
+size = "auto"
+
 [applications]
 # Browser for web links and supported local HTML in Seaside. Use "firefox" or
 # the installed desktop entry ID of another browser, such as "chromium.desktop".
