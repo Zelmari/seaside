@@ -89,7 +89,10 @@ download_release() {
 }
 
 install_ubuntu() {
-    download_release 'seaside_.*ubuntu26\.04_amd64\.deb' 'grim_.*_amd64\.deb' 'xdg-desktop-portal-wlr_.*_amd64\.deb'
+    # The second name in each pattern is the one releases up to 2.1.0 used.
+    download_release '(seaside-.*-ubuntu26\.04-x86_64|seaside_.*ubuntu26\.04_amd64)\.deb' \
+        '(grim-.*-ubuntu26\.04-x86_64|grim_.*_amd64)\.deb' \
+        '(xdg-desktop-portal-wlr-.*-ubuntu26\.04-x86_64|xdg-desktop-portal-wlr_.*_amd64)\.deb'
     say "Installing Seaside and its runtime backports with apt"
     local confirm=()
     $interactive || confirm=(-y)
@@ -101,7 +104,8 @@ install_ubuntu() {
 }
 
 install_fedora() {
-    download_release 'seaside-.*\.fc45\.x86_64\.rpm'
+    # The second name in the pattern is the one releases up to 2.1.0 used.
+    download_release 'seaside-.*(-fedora45-x86_64|\.fc45\.x86_64)\.rpm'
     say "Installing Seaside with dnf"
     local confirm=()
     $interactive || confirm=(-y)
