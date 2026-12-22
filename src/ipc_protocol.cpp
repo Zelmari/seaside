@@ -64,6 +64,7 @@ enum Parameter : unsigned {
     keycode = 1 << 11,
     axis = 1 << 12,
     steps = 1 << 13,
+    relative = 1 << 15,
 };
 
 constexpr auto frame_point = frame | x | y;
@@ -111,7 +112,7 @@ constexpr std::array methods{
     Method{"action.exit"},
     Method{"automation.open", window},
     Method{"automation.status"},
-    Method{"automation.move", frame_point, window},
+    Method{"automation.move", frame_point, window | relative},
     Method{"automation.click", frame_point | button, window},
     Method{"automation.button", frame_point | button | pressed, window},
     Method{"automation.scroll", frame_point | axis | steps, window},
@@ -144,6 +145,7 @@ constexpr std::array fields{
     Field{"keycode", keycode, "Expected a Linux evdev keycode"},
     Field{"axis", axis, "Expected vertical or horizontal axis"},
     Field{"steps", steps, "Expected 1 to 30 scroll steps in either direction"},
+    Field{"relative", relative, "Expected relative to be a boolean"},
 };
 
 bool integer_in_range(const IpcJson &value, std::uint64_t min, std::uint64_t max) {
@@ -166,6 +168,7 @@ bool valid_field(Parameter field, const IpcJson &value) {
         return integer_in_range(value, 1, id_limit);
     case enabled:
     case pressed:
+    case relative:
         return value.is_boolean();
     case argv:
         return value.is_array() && !value.empty() && value.front().is_string() &&

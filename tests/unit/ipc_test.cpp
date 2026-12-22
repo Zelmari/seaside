@@ -655,7 +655,18 @@ TEST_F(IpcFixture, AutomationRequestsAreValidatedAndScopedToTheirConnectionLifet
     EXPECT_EQ(receive(first)["error"]["code"], "invalid_args");
     send_all(second, request(1, "automation.status"));
     EXPECT_EQ(receive(second)["result"]["method"], "automation.status");
-    ASSERT_EQ(owners.size(), 3U);
+    // Only a move can be relative.
+    IpcJson turn{{"frame_id", 8}, {"x", -500}, {"y", 0}, {"relative", true}};
+    send_all(second, request(2, "automation.move", turn));
+    EXPECT_EQ(receive(second)["result"]["params"], turn);
+    turn["button"] = 272;
+    send_all(second, request(3, "automation.click", turn));
+    EXPECT_EQ(receive(second)["error"]["code"], "invalid_args");
+    turn.erase("button");
+    turn["relative"] = 1;
+    send_all(second, request(4, "automation.move", turn));
+    EXPECT_EQ(receive(second)["error"]["code"], "invalid_args");
+    ASSERT_EQ(owners.size(), 4U);
     EXPECT_EQ(owners[0], owners[1]);
     EXPECT_NE(owners[0], owners[2]);
     close(first);
