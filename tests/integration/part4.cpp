@@ -5339,6 +5339,63 @@ bool run_monitor_screenshot(const Fixture &fixture, const std::filesystem::path 
 }
 
 // Every global on the isolated-workspace allow-list is one Seaside creates.
+// A client that waits for a frame callback before each frame has to read the
+// focus loss after a workspace switch, and must then stop drawing.
+bool run_parting_frames(const Fixture &fixture) {
+    using namespace std::chrono_literals;
+    auto output = fixture.output();
+    REQUIRE(output);
+    auto &desktop = fixture.desktop;
+    REQUIRE(desktop.add_output(part3_output_handle(output.get()), "output", output_bounds));
+    Connection connection(fixture.display);
+    Client game;
+    REQUIRE(connection.connect(game) && connection.open(game));
+    REQUIRE(connection.attach(game, ordinary_width, ordinary_height, true, green));
+    REQUIRE(connection.wait(game, [&] { return game.configured.activated; }));
+
+    unsigned drawn = game.frames;
+    const auto draw = [&] {
+        wl_callback_add_listener(wl_surface_frame(game.surface), &frame_listener, &game);
+        wl_surface_commit(game.surface);
+    };
+    // Draw a frame for each callback until the deadline.
+    const auto play = [&](std::chrono::milliseconds time) {
+        const auto deadline = std::chrono::steady_clock::now() + time;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (!connection.pump(game)) {
+                return false;
+            }
+            if (game.frames != drawn) {
+                drawn = game.frames;
+                draw();
+            }
+        }
+        return true;
+    };
+    draw();
+    REQUIRE(play(100ms) && game.frames > 2);
+
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    const auto hidden = game.frames;
+    REQUIRE(play(200ms) && !game.configured.activated);
+    const auto parting = game.frames - hidden;
+    REQUIRE(parting >= 2 && parting <= 5);
+    REQUIRE(play(200ms) && game.frames - hidden == parting);
+
+    // Coming back before they are all sent leaves only the output's callbacks.
+    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(play(100ms) && game.configured.activated && game.frames - hidden > parting + 2);
+    const auto shown = game.frames;
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(play(200ms) && game.frames > shown && game.frames - shown <= 14);
+
+    // The timer may outlive the window it was started for.
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    game.destroy_window();
+    return connection.roundtrip(game) && play(50ms);
+}
+
 bool run_workspace_globals(const Fixture &fixture) {
     auto output = fixture.output();
     REQUIRE(output);
@@ -6607,6 +6664,7 @@ int main(int argc, char **argv) {
         config.window.tiling = false;
         return run_fixture(config, run_workspace_launch) &&
                        run_fixture(config, run_workspace_globals) &&
+                       run_fixture(config, run_parting_frames) &&
                        run_fixture(tiled, run_hidden_tile_configures)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;

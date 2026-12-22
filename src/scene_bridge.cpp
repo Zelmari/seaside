@@ -139,6 +139,7 @@ struct seaside_scene_bridge {
     void *input_flush_data;
     seaside_scene_adaptive_sync_fn adaptive_sync_done;
     void *adaptive_sync_data;
+    struct wl_event_source *parting_frames;
 };
 
 struct window_projection {
@@ -184,6 +185,7 @@ struct scene_view {
     struct wl_list projected_surfaces, popups;
     uint64_t id;
     uint32_t restore_serial, size_configure_serial;
+    unsigned parting_frames;
     bool mapped;
 };
 static_assert(std::is_standard_layout_v<scene_view>);
@@ -3143,6 +3145,10 @@ static void detach(struct seaside_scene_bridge *scene) {
     }
     seaside_scene_drop_image(scene->wallpaper);
     scene->wallpaper = nullptr;
+    if (scene->parting_frames) {
+        wl_event_source_remove(scene->parting_frames);
+        scene->parting_frames = nullptr;
+    }
     wlr_scene_node_destroy(&scene->scene->tree.node);
     scene->scene = nullptr;
     scene->shell = nullptr;
@@ -3801,6 +3807,51 @@ static void project_borders(struct scene_view *view) {
     project_border(view, 3, border_bounds(placement, clip, right, box.y, width, box.height));
 }
 
+// A game that waits for a frame callback before each frame stops on the first
+// frame after its window is hidden, with the focus loss still unread. It would
+// not pause, mute or slow down until shown again. Send hidden windows a few
+// more callbacks, enough to read their events, and then none.
+constexpr unsigned parting_frame_count = 4;
+constexpr int parting_frame_ms = 16;
+
+static int send_parting_frames(void *data) noexcept {
+    auto *scene = static_cast<seaside_scene_bridge *>(data);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    bool more = false;
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        if (!view->parting_frames) {
+            continue;
+        }
+        more |= --view->parting_frames > 0;
+        wlr_xdg_surface_for_each_surface(
+            view->toplevel->base,
+            [](struct wlr_surface *surface, int, int, void *when) {
+                if (!pacing_output(surface)) {
+                    wlr_surface_send_frame_done(surface, static_cast<const timespec *>(when));
+                }
+            },
+            &now);
+    }
+    if (more) {
+        wl_event_source_timer_update(scene->parting_frames, parting_frame_ms);
+    }
+    return 0;
+}
+
+static void start_parting_frames(struct scene_view *view) {
+    auto *scene = view->owner;
+    if (!scene->parting_frames) {
+        scene->parting_frames = wl_event_loop_add_timer(wl_display_get_event_loop(scene->display),
+                                                        send_parting_frames, scene);
+    }
+    if (scene->parting_frames &&
+        wl_event_source_timer_update(scene->parting_frames, parting_frame_ms) == 0) {
+        view->parting_frames = parting_frame_count;
+    }
+}
+
 void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
                                 const struct seaside_scene_window_placement *placement) {
     struct scene_view *view = find_view(scene, id);
@@ -3861,6 +3912,11 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
             struct wlr_xdg_popup *popup = wl_container_of(toplevel->base->popups.next, popup, link);
             wlr_xdg_popup_destroy(popup);
         }
+        if (view->mapped) {
+            start_parting_frames(view);
+        }
+    } else if (placement->visible) {
+        view->parting_frames = 0;
     }
     if (!toplevel->base->initialized) {
         return;
