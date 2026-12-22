@@ -70,7 +70,8 @@ void write_file(const fs::path &path, std::string_view content) {
     if (!file) {
         throw std::runtime_error("could not write " + path.string());
     }
-    fs::permissions(path, fs::perms{0644});
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read |
+                              fs::perms::others_read);
 }
 
 void write_theme(const fs::path &directory) {
