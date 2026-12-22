@@ -696,6 +696,11 @@ test('part12-browser-preferences', python,
   suite: ['integration', 'part12'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '12'},
 )
+test('part12-open-with', python,
+  args: [files('tests/integration/test_open_with.py'), browser_test],
+  suite: ['integration', 'part12'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '12'},
+)
 
 seaside = executable(
   'seaside', ['src/session_entry.cpp', 'src/session_environment.cpp', 'src/session_control.cpp', 'src/session_browser.cpp', 'src/output_config.cpp', build_info],

@@ -68,8 +68,10 @@ pkgbase = seaside
 	depends = xdg-desktop-portal-gtk
 	depends = xdg-desktop-portal-wlr>=0.8.4
 	depends = xcb-util-cursor
+	depends = xdg-utils
 	depends = xorg-xwayland
 	optdepends = firefox: default browser
+	optdepends = perl-file-mimeinfo: recognize more file types in xdg-open
 	optdepends = wf-recorder: command-line recording of an output
 	noextract = xwayland-satellite-b83eab900644e4c7c77982ce3d44cb490f0c5e1d.tar.gz
 	backup = etc/xdg/xdg-desktop-portal-wlr/Seaside

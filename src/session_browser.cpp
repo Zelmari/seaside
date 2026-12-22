@@ -1,27 +1,44 @@
 #include "session_browser.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <gio/gdesktopappinfo.h>
+#include <map>
 #include <nlohmann/json.hpp>
+#include <set>
 
 namespace seaside {
 namespace {
 constexpr char defaults[] = "Default Applications";
+// For each managed type, the value Seaside wrote and, under TYPE-previous, the
+// value it replaced. The group is named after the first setting that used it.
 constexpr char ownership[] = "X-Seaside Browser";
-constexpr char selection[] = "selection";
+constexpr std::string_view previous_suffix = "-previous";
+// Types Firefox displays although some packages, such as Fedora's, leave them out
+// of its desktop entry. These are the types the default config offers for it.
+constexpr std::array firefox_mime_types{
+    "application/json", "application/pdf", "application/xhtml+xml", "application/xml",
+    "image/jpeg",       "image/png",       "image/svg+xml",         "text/html",
+    "text/xml",         "video/webm"};
 
 template <class T> using AppInfo = std::unique_ptr<T, decltype(&g_object_unref)>;
 using Text = std::unique_ptr<char, decltype(&g_free)>;
-using BrowserDefaults = std::array<std::string, browser_mime_types.size()>;
-using BrowserSupport = std::array<bool, browser_mime_types.size()>;
 
-struct BrowserEntry {
+struct DesktopEntry {
     std::string id;
-    BrowserSupport supported{};
+    std::vector<std::string> types;
+    bool browser = false;
     std::string message;
+
+    bool supports(std::string_view type) const {
+        return std::ranges::find(types, type) != types.end();
+    }
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(BrowserEntry, id, supported, message)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DesktopEntry, id, types, browser, message)
+
+// Desktop entry IDs by the MIME type they should open.
+using Associations = std::map<std::string, std::string, std::less<>>;
 
 std::optional<std::string> value(GKeyFile *file, const char *group, const char *key) {
     const Text text(g_key_file_get_value(file, group, key, nullptr), g_free);
@@ -41,7 +58,7 @@ bool set_value(GKeyFile *file, const char *group, const char *key,
     return true;
 }
 
-std::string with_browser(const std::string &id, const std::optional<std::string> &previous) {
+std::string with_application(const std::string &id, const std::optional<std::string> &previous) {
     std::string result = id + ';';
     if (!previous)
         return result;
@@ -63,57 +80,65 @@ std::string with_browser(const std::string &id, const std::optional<std::string>
 
 struct MimeEdit {
     bool changed = false;
-    bool external_override = false;
+    // Types whose association was changed by something else since Seaside wrote it.
+    std::set<std::string, std::less<>> overridden;
 };
 
-MimeEdit update_defaults(GKeyFile *file, const std::string &id, const BrowserSupport &supported) {
+std::vector<std::string> owned_types(GKeyFile *file) {
+    std::vector<std::string> types;
+    const std::unique_ptr<char *, decltype(&g_strfreev)> keys(
+        g_key_file_get_keys(file, ownership, nullptr, nullptr), g_strfreev);
+    for (auto **key = keys.get(); key && *key; ++key) {
+        if (!std::string_view(*key).ends_with(previous_suffix))
+            types.emplace_back(*key);
+    }
+    return types;
+}
+
+MimeEdit update_defaults(GKeyFile *file, const Associations &wanted) {
     MimeEdit edit;
-    const bool same_selection = value(file, ownership, selection) == id;
-    bool owns_any = false;
-    for (std::size_t i = 0; i < browser_mime_types.size(); ++i) {
-        const auto *mime = browser_mime_types[i];
-        const auto previous_key = std::string(mime) + "-previous";
-        const auto current = value(file, defaults, mime);
-        const auto written = value(file, ownership, mime);
+    // Versions that only managed the browser also stored its ID here under
+    // "selection". It is dropped with the types that are no longer wanted.
+    for (const auto &type : owned_types(file)) {
+        if (wanted.contains(type))
+            continue;
+        const auto previous_key = type + std::string(previous_suffix);
+        const auto written = value(file, ownership, type.c_str());
+        if (written && written == value(file, defaults, type.c_str()))
+            edit.changed |= set_value(file, defaults, type.c_str(),
+                                      value(file, ownership, previous_key.c_str()));
+        edit.changed |= set_value(file, ownership, type.c_str(), std::nullopt);
+        edit.changed |= set_value(file, ownership, previous_key.c_str(), std::nullopt);
+    }
+    for (const auto &[type, id] : wanted) {
+        const auto previous_key = type + std::string(previous_suffix);
+        const auto current = value(file, defaults, type.c_str());
+        const auto written = value(file, ownership, type.c_str());
         const bool owned = written && written == current;
+        if (written && !owned && written->starts_with(id + ';')) {
+            // An external save supersedes this application for this type. A
+            // different configured application may use the new value as fallback.
+            edit.overridden.insert(type);
+            continue;
+        }
         const auto previous = owned ? value(file, ownership, previous_key.c_str()) : current;
-        if (!supported[i]) {
-            if (owned)
-                edit.changed |= set_value(file, defaults, mime, previous);
-            edit.changed |= set_value(file, ownership, mime, std::nullopt);
-            edit.changed |= set_value(file, ownership, previous_key.c_str(), std::nullopt);
-            continue;
-        }
-        if (same_selection && written && !owned) {
-            // An external save supersedes this selection for this type. A
-            // different configured browser may use the new value as fallback.
-            edit.external_override = true;
-            owns_any = true;
-            continue;
-        }
-        const auto next = with_browser(id, previous);
-        edit.changed |= set_value(file, defaults, mime, next);
-        edit.changed |= set_value(file, ownership, mime, next);
+        const auto next = with_application(id, previous);
+        edit.changed |= set_value(file, defaults, type.c_str(), next);
+        edit.changed |= set_value(file, ownership, type.c_str(), next);
         edit.changed |= set_value(file, ownership, previous_key.c_str(), previous);
-        owns_any = true;
     }
-    edit.changed |=
-        set_value(file, ownership, selection, owns_any ? std::optional{id} : std::nullopt);
-    if (!owns_any && edit.changed) {
-        const std::unique_ptr<char *, decltype(&g_strfreev)> keys(
-            g_key_file_get_keys(file, ownership, nullptr, nullptr), g_strfreev);
-        if (keys && !keys.get()[0])
-            g_key_file_remove_group(file, ownership, nullptr);
-    }
+    if (edit.changed && owned_types(file).empty())
+        g_key_file_remove_group(file, ownership, nullptr);
     return edit;
 }
 
-std::expected<MimeEdit, std::string>
-apply_defaults(const ConfigStore &store, const std::filesystem::path &path, const std::string &id,
-               const BrowserSupport &supported, const std::function<bool()> &still_current) {
+std::expected<MimeEdit, std::string> apply_defaults(const ConfigStore &store,
+                                                    const std::filesystem::path &path,
+                                                    const Associations &wanted,
+                                                    const std::function<bool()> &still_current) {
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
         if (still_current && !still_current())
-            return std::unexpected("A newer browser selection is pending");
+            return std::unexpected("A newer application selection is pending");
         // The desktop-specific file may share a directory with the general defaults.
         // Requiring a regular final component keeps a symlink from aliasing them.
         auto snapshot = store.read(path, true);
@@ -134,7 +159,7 @@ apply_defaults(const ConfigStore &store, const std::filesystem::path &path, cons
                 return std::unexpected(error->message);
             }
         }
-        const auto edit = update_defaults(file.get(), id, supported);
+        const auto edit = update_defaults(file.get(), wanted);
         if (!edit.changed)
             return edit;
         gsize length = 0;
@@ -150,22 +175,26 @@ apply_defaults(const ConfigStore &store, const std::filesystem::path &path, cons
             saved.error().error != std::errc::no_such_file_or_directory)
             return std::unexpected(saved.error().error.message());
     }
-    return std::unexpected("MIME defaults kept changing while Seaside was applying the browser");
+    return std::unexpected("MIME defaults kept changing while Seaside was updating them");
 }
 
 template <class Result>
-std::expected<Result, std::string> query_browser_information(std::string desktop_id = {}) {
+std::expected<Result, std::string> query_browser_information(std::string query,
+                                                             std::vector<std::string> names) {
     // GIO indexes desktop entries once, including entries inside subdirectories
     // it does not watch. It also invalidates MIME defaults asynchronously. Use a
     // new process for each query so both views reflect the files on disk.
     char executable[] = "/proc/self/exe";
     char option[] = "--browser-query";
-    char *args[] = {executable, option, desktop_id.empty() ? nullptr : desktop_id.data(), nullptr};
+    std::vector<char *> args{executable, option, query.data()};
+    for (auto &name : names)
+        args.push_back(name.data());
+    args.push_back(nullptr);
     char *raw_output = nullptr;
     GError *raw_error = nullptr;
     int wait_status = 0;
-    const bool success = g_spawn_sync(nullptr, args, nullptr, G_SPAWN_DEFAULT, nullptr, nullptr,
-                                      &raw_output, nullptr, &wait_status, &raw_error) &&
+    const bool success = g_spawn_sync(nullptr, args.data(), nullptr, G_SPAWN_DEFAULT, nullptr,
+                                      nullptr, &raw_output, nullptr, &wait_status, &raw_error) &&
                          g_spawn_check_wait_status(wait_status, &raw_error);
     const Text output(raw_output, g_free);
     const std::unique_ptr<GError, decltype(&g_error_free)> error(raw_error, g_error_free);
@@ -178,96 +207,162 @@ std::expected<Result, std::string> query_browser_information(std::string desktop
     }
 }
 
-BrowserEntry inspect_browser_entry(const char *id) {
+DesktopEntry inspect_entry(const char *id) {
+    DesktopEntry result;
+    result.id = id;
     const AppInfo<GDesktopAppInfo> entry(g_desktop_app_info_new(id), g_object_unref);
-    if (!entry || g_desktop_app_info_get_is_hidden(entry.get()))
-        return {id, {}, "The desktop entry is unavailable"};
+    if (!entry || g_desktop_app_info_get_is_hidden(entry.get())) {
+        result.message = "The desktop entry is unavailable";
+        return result;
+    }
 
     auto *app = G_APP_INFO(entry.get());
-    const auto *types = g_app_info_get_supported_types(app);
+    if (const auto *types = g_app_info_get_supported_types(app)) {
+        for (; *types; ++types)
+            result.types.emplace_back(*types);
+    }
     const bool accepts_urls = g_app_info_supports_uris(app) ||
                               g_desktop_app_info_get_boolean(entry.get(), "DBusActivatable");
-    if (!types || !accepts_urls || !g_strv_contains(types, browser_mime_types[0]) ||
-        !g_strv_contains(types, browser_mime_types[1]))
-        return {id, {}, "The desktop entry must accept HTTP and HTTPS URLs"};
-
-    BrowserEntry result;
-    result.id = id;
-    for (std::size_t i = 0; i < result.supported.size(); ++i)
-        result.supported[i] = g_strv_contains(types, browser_mime_types[i]);
+    result.browser = accepts_urls && result.supports(browser_mime_types[0]) &&
+                     result.supports(browser_mime_types[1]);
     return result;
 }
 
-BrowserEntry inspect_requested_browser(const char *requested) {
-    if (std::string_view(requested) != "firefox")
-        return inspect_browser_entry(requested);
+DesktopEntry inspect_requested(std::string_view requested) {
+    if (requested != "firefox")
+        return inspect_entry(std::string(requested).c_str());
 
-    auto firefox = inspect_browser_entry("firefox.desktop");
-    if (firefox.supported.front())
-        return firefox;
-    for (const auto *id : {"org.mozilla.firefox.desktop", "firefox_firefox.desktop"}) {
-        auto packaged = inspect_browser_entry(id);
-        if (packaged.supported.front())
-            return packaged;
-    }
-    return firefox;
-}
-
-BrowserDefaults resolve_browser_defaults() {
-    BrowserDefaults defaults;
-    for (std::size_t i = 0; i < browser_mime_types.size(); ++i) {
-        const AppInfo<GAppInfo> app(g_app_info_get_default_for_type(browser_mime_types[i], false),
-                                    g_object_unref);
-        if (app) {
-            if (const auto *id = g_app_info_get_id(app.get()))
-                defaults[i] = id;
+    for (const auto *id :
+         {"firefox.desktop", "org.mozilla.firefox.desktop", "firefox_firefox.desktop"}) {
+        auto firefox = inspect_entry(id);
+        if (firefox.browser) {
+            firefox.types.insert(firefox.types.end(), firefox_mime_types.begin(),
+                                 firefox_mime_types.end());
+            return firefox;
         }
     }
-    return defaults;
+    return inspect_entry("firefox.desktop");
+}
+
+std::string resolve_default(const char *type) {
+    const AppInfo<GAppInfo> app(g_app_info_get_default_for_type(type, false), g_object_unref);
+    const auto *id = app ? g_app_info_get_id(app.get()) : nullptr;
+    return id ? id : "";
 }
 } // namespace
 
-BrowserStatus apply_default_browser(const ConfigStore &store, const std::filesystem::path &path,
-                                    std::string requested,
-                                    const std::function<bool()> &still_current) {
-    BrowserStatus status;
-    status.requested = std::move(requested);
-    const auto entry = query_browser_information<BrowserEntry>(status.requested);
-    if (!entry) {
-        status.state = "lookup-error";
-        status.message = entry.error();
-    } else {
-        const auto edit = apply_defaults(store, path, entry->id, entry->supported, still_current);
-        if (!edit) {
-            status.state = "mimeapps-error";
-            status.message = path.string() + ": " + edit.error();
-        } else if (!entry->supported.front()) {
-            status.state = "unavailable";
-            status.message = entry->message;
-        } else if (edit->external_override) {
-            status.state = "external-override";
-        } else {
-            status.state = "applied";
-        }
-    }
-    if (auto effective = query_browser_information<BrowserDefaults>(); effective) {
-        for (std::size_t i = 0; i < browser_mime_types.size(); ++i) {
-            if (status.state == "applied" && entry->supported[i] && (*effective)[i] != entry->id) {
-                status.state = "not-effective";
-                status.message = "The desktop resolves a different default association";
+DefaultApplicationsStatus::DefaultApplicationsStatus(const Config::Applications &requested) {
+    browser.requested = requested.default_browser;
+    for (const auto &[type, application] : requested.open_with)
+        open_with.push_back({type, application, "checking", {}, {}});
+}
+
+DefaultApplicationsStatus apply_default_applications(const ConfigStore &store,
+                                                     const std::filesystem::path &path,
+                                                     const Config::Applications &requested,
+                                                     const std::function<bool()> &still_current) {
+    DefaultApplicationsStatus status(requested);
+    auto &browser = status.browser;
+    const auto for_each_status = [&](const auto &action) {
+        action(browser);
+        for (auto &item : status.open_with)
+            action(item);
+    };
+
+    std::set<std::string> names{requested.default_browser};
+    for (const auto &[type, application] : requested.open_with)
+        names.insert(application);
+    const auto entries = query_browser_information<std::map<std::string, DesktopEntry>>(
+        "entries", {names.begin(), names.end()});
+    Associations wanted;
+    std::vector<std::string_view> browser_types;
+    if (entries) {
+        // An explicit file type takes precedence over the browser's local documents.
+        const auto &browser_entry = entries->at(browser.requested);
+        for (const std::string_view type : browser_mime_types) {
+            if (browser_entry.browser && browser_entry.supports(type) &&
+                !requested.open_with.contains(type)) {
+                wanted.emplace(type, browser_entry.id);
+                browser_types.push_back(type);
             }
-            if (!(*effective)[i].empty())
-                status.effective[i] = std::move((*effective)[i]);
         }
-    } else if (status.message.empty()) {
-        status.message = effective.error();
+        for (const auto &item : status.open_with) {
+            if (const auto &entry = entries->at(item.requested); entry.supports(item.type))
+                wanted.emplace(item.type, entry.id);
+        }
+
+        const auto edit = apply_defaults(store, path, wanted, still_current);
+        const auto overridden = [&](std::string_view type) {
+            return edit && edit->overridden.contains(type);
+        };
+        const auto report = [&](auto &item, bool usable, const char *unusable, bool external) {
+            if (!edit) {
+                item.state = "mimeapps-error";
+                item.message = path.string() + ": " + edit.error();
+            } else if (!usable) {
+                const auto &entry = entries->at(item.requested);
+                item.state = "unavailable";
+                item.message = entry.message.empty() ? unusable : entry.message;
+            } else {
+                item.state = external ? "external-override" : "applied";
+            }
+        };
+        report(browser, browser_entry.browser, "The desktop entry must accept HTTP and HTTPS URLs",
+               std::ranges::any_of(browser_types, overridden));
+        for (auto &item : status.open_with)
+            report(item, wanted.contains(item.type),
+                   "The desktop entry does not list this file type", overridden(item.type));
+    } else {
+        for_each_status([&](auto &item) {
+            item.state = "lookup-error";
+            item.message = entries.error();
+        });
+    }
+
+    std::vector<std::string> types(browser_mime_types.begin(), browser_mime_types.end());
+    for (const auto &item : status.open_with)
+        types.push_back(item.type);
+    auto effective =
+        query_browser_information<std::map<std::string, std::string>>("defaults", types);
+    if (!effective) {
+        for_each_status([&](auto &item) {
+            if (item.message.empty())
+                item.message = effective.error();
+        });
+        return status;
+    }
+    const auto check = [&](auto &item, std::string_view type) {
+        if (item.state == "applied" &&
+            effective->at(std::string(type)) != wanted.find(type)->second) {
+            item.state = "not-effective";
+            item.message = "The desktop resolves a different default association";
+        }
+    };
+    for (const auto type : browser_types)
+        check(browser, type);
+    for (std::size_t i = 0; i < browser_mime_types.size(); ++i) {
+        if (const auto &id = effective->at(browser_mime_types[i]); !id.empty())
+            browser.effective[i] = id;
+    }
+    for (auto &item : status.open_with) {
+        check(item, item.type);
+        if (const auto &id = effective->at(item.type); !id.empty())
+            item.effective = id;
     }
     return status;
 }
 
-int report_browser_information(const char *requested) {
-    const auto response = requested ? nlohmann::json(inspect_requested_browser(requested))
-                                    : nlohmann::json(resolve_browser_defaults());
+int report_browser_information(std::span<char *const> arguments) {
+    auto response = nlohmann::json::object();
+    if (arguments.empty())
+        return EXIT_FAILURE;
+    const bool entries = std::string_view(arguments.front()) == "entries";
+    for (const auto *name : arguments.subspan(1)) {
+        if (entries)
+            response[name] = inspect_requested(name);
+        else
+            response[name] = resolve_default(name);
+    }
     const auto json = response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     return std::puts(json.c_str()) >= 0 && std::fflush(stdout) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -15,6 +15,7 @@ HTTP = "x-scheme-handler/http"
 HTTPS = "x-scheme-handler/https"
 HTML = "text/html"
 XHTML = "application/xhtml+xml"
+PDF = "application/pdf"
 APP_A = "firefox.desktop"
 APP_B = "seaside-browser-b.desktop"
 HTTPS_URL = "https://example.test/seaside?one=a%20b&two=%2F#fragment"
@@ -52,22 +53,25 @@ os.close(fd)
     subprocess.run(["update-desktop-database", str(applications)], check=True, timeout=5)
     (root / "config" / MIME).write_text(
         f"# Existing desktop defaults\n[Default Applications]\n{HTTPS}={APP_B};\n"
-        f"text/plain={APP_B};\n"
+        f"text/plain={APP_B};\n{PDF}={APP_B};\n"
     )
     (root / "config/mimeapps.list").write_text(
         f"[Default Applications]\n{HTTP}={APP_B};\n{HTTPS}={APP_B};\n{HTML}={APP_B};\n"
     )
     (root / "page with spaces.html").write_text("<!doctype html><title>Seaside browser test</title>\n")
     (root / "page.xhtml").write_text('<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"/>')
+    (root / "document.pdf").write_text("%PDF-1.4\n")
     set_config(root, "firefox")
 
 
-def set_config(root, browser):
+def set_config(root, browser, open_with={}):
     file = root / "config/seaside/config.toml"
     temporary = file.with_suffix(".new")
     autostart = json.dumps(f"xdg-open {shlex.quote(AUTOSTART_URL)}")
     temporary.write_text(
         f"[autostart]\ncommands = [{autostart}]\n[applications]\ndefault_browser = {json.dumps(browser)}\n"
+        "[applications.open_with]\n"
+        + "".join(f"{json.dumps(mime)} = {json.dumps(app)}\n" for mime, app in open_with.items())
     )
     temporary.replace(file)
 
@@ -152,6 +156,59 @@ def verify(root, portal):
                                       timeout=5).strip()
     assert generic == APP_B, generic
     print("Browser session checks passed", flush=True)
+    verify_open_with(root)
+
+
+def verify_open_with(root):
+    log = root / "events.jsonl"
+    page = root / "page with spaces.html"
+    document = root / "document.pdf"
+
+    def apply(open_with, expected):
+        """Save a table and wait for the status and its event to show the same result."""
+        entries = {mime: {"requested": requested, "state": "applied", "effective": effective,
+                          "message": None}
+                   for (mime, requested), effective in zip(open_with.items(), expected)}
+        seen = len(log.read_text().splitlines())
+        set_config(root, "firefox", open_with)
+        wait_until(lambda: status()["applications"]["open_with"] == entries, f"status {entries}")
+
+        def published():
+            events = [json.loads(line) for line in log.read_text().splitlines()[seen:]]
+            return any(event.get("event") == "settings.effective_changed"
+                       and event["data"] == {"setting": "applications.open_with", "status": entries}
+                       for event in events)
+
+        wait_until(published, f"settings.effective_changed for {entries}")
+        print(f"File types {entries!r}", flush=True)
+        return status()["applications"]["default_browser"]
+
+    with log.open("w") as output, subprocess.Popen(["seasidectl", "events"],
+                                                   stdout=output) as events:
+        try:
+            wait_until(lambda: log.read_text().endswith("\n"), "event subscription")
+            # An explicit HTML entry wins over the browser, which keeps web links.
+            browser = apply({HTML: APP_B}, [APP_B])
+            assert (browser["effective"][HTML], browser["effective"][HTTPS]) == (APP_B, APP_A)
+            expect_launch(root, ["B", str(page)], lambda: open_via(["xdg-open"], page))
+            expect_launch(root, ["B", str(page)], lambda: open_via(["gio", "open"], page))
+            expect_launch(root, ["A", HTTPS_URL], lambda: open_via(["xdg-open"], HTTPS_URL))
+            # The Firefox stub does not list PDF, like the entry some packages install.
+            browser = apply({PDF: "firefox"}, [APP_A])
+            assert browser["effective"][HTML] == APP_A, browser
+            expect_launch(root, ["A", str(document)], lambda: open_via(["xdg-open"], document))
+            expect_launch(root, ["A", str(document)], lambda: open_via(["gio", "open"], document))
+            expect_launch(root, ["A", str(page)], lambda: open_via(["gio", "open"], page))
+            # An empty table restores the previous PDF association.
+            apply({}, [])
+            associations = (root / "config" / MIME).read_text()
+            assert associations.count(f"{PDF}={APP_B};\n") == 1, associations
+            assert f"{PDF}={APP_A}" not in associations, associations
+            expect_launch(root, ["B", str(document)], lambda: open_via(["xdg-open"], document))
+            expect_launch(root, ["B", str(document)], lambda: open_via(["gio", "open"], document))
+        finally:
+            events.terminate()
+    print("File type session checks passed", flush=True)
 
 
 def portal_open(uri, ask):

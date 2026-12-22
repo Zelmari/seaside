@@ -55,8 +55,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
 }
 
 TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefaults) {
-    std::ifstream file(std::string(SEASIDE_SOURCE_ROOT) +
-                       "/docs/config.example.toml");
+    std::ifstream file(std::string(SEASIDE_SOURCE_ROOT) + "/docs/config.example.toml");
     ASSERT_TRUE(file);
     std::string reference{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     EXPECT_EQ(seaside::default_template(), reference);
@@ -249,6 +248,58 @@ TEST_F(ConfigTest, DefaultBrowserAcceptsOnlyAnApplicationId) {
         ASSERT_FALSE(parsed);
         EXPECT_EQ(parsed.error().field, "applications.default_browser");
     }
+}
+
+TEST_F(ConfigTest, OpenWithDefaultsToFirefoxForDocumentsAndIsCompleteWhenPresent) {
+    using OpenWith = decltype(seaside::Config::Applications::open_with);
+    const OpenWith defaults{{"application/json", "firefox"},
+                            {"application/pdf", "firefox"},
+                            {"application/xml", "firefox"},
+                            {"image/svg+xml", "firefox"},
+                            {"text/xml", "firefox"}};
+    const auto open_with = [](std::string_view text) {
+        return seaside::parse_config(text).value().applications.open_with;
+    };
+    EXPECT_EQ(open_with(""), defaults);
+    EXPECT_EQ(open_with("[applications]\ndefault_browser='chromium.desktop'"), defaults);
+    EXPECT_EQ(open_with(seaside::default_template()), defaults);
+    EXPECT_EQ(open_with("[applications.open_with]"), OpenWith{});
+    EXPECT_EQ(open_with("[applications.open_with]\n'application/pdf'='org.pwmt.zathura.desktop'\n"
+                        "'text/html'='firefox'\n'x-scheme-handler/mailto'='mail.desktop'"),
+              (OpenWith{{"application/pdf", "org.pwmt.zathura.desktop"},
+                        {"text/html", "firefox"},
+                        {"x-scheme-handler/mailto", "mail.desktop"}}));
+}
+
+TEST_F(ConfigTest, OpenWithRejectsInvalidTypesAndApplications) {
+    for (const auto *type :
+         {"pdf", "application/", "/pdf", "image/*", "a/b/c", "text/html;charset=utf-8",
+          "text/plain ", "-a/b", "x-scheme-handler/http", "x-scheme-handler/https"}) {
+        SCOPED_TRACE(type);
+        const auto parsed = seaside::parse_config(std::string("[applications.open_with]\n'") +
+                                                  type + "'='firefox'");
+        ASSERT_FALSE(parsed);
+        EXPECT_EQ(parsed.error().field, std::string("applications.open_with.") + type);
+        EXPECT_EQ(parsed.error().line, 2U);
+    }
+    for (const auto *value : {"''", "'zathura'", "'/usr/bin/zathura'", "'zathura.desktop %f'",
+                              "'a.desktop;b.desktop'", "false", "['firefox']"}) {
+        SCOPED_TRACE(value);
+        const auto parsed = seaside::parse_config(
+            std::string("[applications.open_with]\n'application/pdf'=") + value);
+        ASSERT_FALSE(parsed);
+        EXPECT_EQ(parsed.error().field, "applications.open_with.application/pdf");
+    }
+    std::string many = "[applications.open_with]\n";
+    for (int i = 0; i < 256; ++i)
+        many += "'application/x-" + std::to_string(i) + "'='firefox'\n";
+    EXPECT_TRUE(seaside::parse_config(many));
+    const auto excess = seaside::parse_config(many + "'application/pdf'='firefox'");
+    ASSERT_FALSE(excess);
+    EXPECT_EQ(excess.error().field, "applications.open_with");
+    const auto scalar = seaside::parse_config("[applications]\nopen_with='firefox'");
+    ASSERT_FALSE(scalar);
+    EXPECT_EQ(scalar.error().field, "applications.open_with");
 }
 
 TEST_F(ConfigTest, NondefaultValuesPopulateEveryTypedConfigurationField) {

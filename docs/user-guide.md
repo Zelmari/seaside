@@ -205,6 +205,40 @@ XDG config directory. An external change to a managed association takes
 precedence for that browser selection. A different configured browser uses
 the newer association as its fallback.
 
+`[applications.open_with]` chooses the application for other local files by
+MIME type. Without this table, Firefox opens PDF, SVG, XML and JSON files. A
+table in your config is the complete list, and an empty table manages no file
+types. To open PDFs in Zathura and SVG images in Firefox, for example:
+
+```toml
+[applications.open_with]
+"application/pdf" = "org.pwmt.zathura-pdf-poppler.desktop"
+"image/svg+xml" = "firefox"
+```
+
+Use `"firefox"` or an installed desktop entry ID. The entry must list the type
+under `MimeType`; run `gio mime application/pdf` to see the installed choices,
+and `gio info -a standard::content-type FILE` for the type of a file. Some
+packages, such as Fedora's, leave types that Firefox displays out of its entry.
+`"firefox"` still accepts the types in the default table, HTML, PNG, JPEG and
+WebM, but its desktop entry ID accepts only the listed ones. Images,
+audio, video and plain text keep their usual applications unless you add them.
+A `"text/html"` or `"application/xhtml+xml"` entry takes precedence over
+`default_browser` for local files. Web links always use `default_browser`.
+
+Unavailable applications, removed entries and external changes to
+`seaside-mimeapps.list` are handled per type as described for the browser.
+`seasidectl status` shows each type under `applications.open_with`. File
+managers and `xdg-mime default` save their choice in the general
+`mimeapps.list`, which does not override a type that Seaside manages. Change it
+in the Seaside config, or remove its entry there.
+
+If a portal app opens a file that several installed applications support, the
+portal can ask you to choose. Your configured application is then listed first.
+In Seaside, `xdg-open` identifies files by their content and can take an HTML
+fragment or an SVG that starts with a comment for plain text. On Arch, install
+`perl-file-mimeinfo` to have it also use the file name.
+
 The Arch package installs `power-profiles-daemon`. Set `[power].profile` to
 `"saver"`, `"balanced"`, or `"performance"`. An omitted setting follows the
 system policy. Run `powerprofilesctl list` to see supported profiles and
@@ -499,8 +533,9 @@ that chord, or restores built-in bindings if `chord` is omitted. Updates take
 effect live and are saved to the user configuration file.
 
 `settings.changed` reports the new configuration `revision`. Subscribe to
-`settings.effective_changed` for effective power profile or browser changes.
-Its `setting` is `power.profile` or `applications.default_browser`. Its
+`settings.effective_changed` for effective power profile, browser or file type
+changes. Its `setting` is `power.profile`, `applications.default_browser` or
+`applications.open_with`. Its
 `status` has the same fields as the corresponding object in `query.settings`.
 `config.recovered` marks
 the first accepted save after a `config.error`.
