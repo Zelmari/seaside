@@ -68,6 +68,8 @@ endless row of columns instead of splitting the screen.
 - Low-latency input, tearing for fullscreen games, adaptive sync, night light,
   multiple monitors, a scratchpad, pinned and always-on-top windows, and
   background blur.
+- Input from scripts to a window on another workspace, X11 games included,
+  while your own keyboard and mouse stay with you.
 - Its own cursor set, drawn sharply at every display scale, or any XCursor
   theme you prefer.
 - Works with your own Wayland panel, launcher and notifications, or none at all.
