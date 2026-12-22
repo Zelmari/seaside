@@ -1,11 +1,14 @@
 #include "session_preferences.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <string_view>
 #include <systemd/sd-bus.h>
+#include <utility>
 
 namespace seaside {
 namespace {
@@ -13,7 +16,7 @@ using namespace std::chrono_literals;
 using Message = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 
 constexpr char appearance_namespace[] = "org.freedesktop.appearance";
-constexpr char color_key[] = "color-scheme";
+constexpr char interface_namespace[] = "org.gnome.desktop.interface";
 constexpr char settings_path[] = "/org/freedesktop/portal/desktop";
 constexpr char settings_interface[] = "org.freedesktop.impl.portal.Settings";
 constexpr char settings_service[] = "org.freedesktop.impl.portal.desktop.seaside";
@@ -30,8 +33,7 @@ Message method(sd_bus *bus, const char *destination, const char *path, const cha
     return Message(raw, sd_bus_message_unref);
 }
 
-bool namespace_matches(std::string_view pattern) noexcept {
-    const std::string_view name(appearance_namespace);
+bool namespace_matches(std::string_view pattern, std::string_view name) noexcept {
     if (pattern.empty() || pattern == name) {
         return true;
     }
@@ -42,8 +44,38 @@ bool namespace_matches(std::string_view pattern) noexcept {
     return false;
 }
 
-unsigned color_value(ColorScheme scheme) noexcept {
-    return scheme == ColorScheme::dark ? 1 : 2;
+// A setting that Seaside answers itself, over the GTK backend's value.
+struct OwnSetting {
+    std::string_view name_space;
+    const char *key;
+    // The D-Bus type: "s" uses the text, and "u" and "i" use the number.
+    const char *type;
+    std::string_view text;
+    std::int32_t number;
+    bool operator==(const OwnSetting &) const = default;
+};
+
+// Borrows its text from the appearance.
+std::array<OwnSetting, 3> own_settings(const SessionAppearance &appearance) noexcept {
+    return {{{appearance_namespace, "color-scheme", "u", "",
+              appearance.color_scheme == ColorScheme::dark ? 1 : 2},
+             {interface_namespace, "cursor-theme", "s", appearance.cursor_theme, 0},
+             {interface_namespace, "cursor-size", "i", "", appearance.cursor_size}}};
+}
+
+const OwnSetting *find_setting(std::span<const OwnSetting> settings, std::string_view name_space,
+                               std::string_view key) noexcept {
+    const auto found = std::ranges::find_if(settings, [&](const auto &setting) {
+        return setting.name_space == name_space && setting.key == key;
+    });
+    return found == settings.end() ? nullptr : &*found;
+}
+
+int append_value(sd_bus_message *message, const OwnSetting &setting) noexcept {
+    if (*setting.type == 's') {
+        return sd_bus_message_append(message, "v", setting.type, setting.text.data());
+    }
+    return sd_bus_message_append(message, "v", setting.type, setting.number);
 }
 
 int setting_not_found(sd_bus_message *request) noexcept {
@@ -81,19 +113,26 @@ int copy_setting(sd_bus_message *request, sd_bus_message *source) noexcept {
 }
 
 bool append_settings_namespace(sd_bus_message *reply, sd_bus_message *source, const char *name,
-                               std::optional<unsigned> color) noexcept {
+                               std::span<const OwnSetting> settings) noexcept {
     if (sd_bus_message_open_container(reply, 'e', "sa{sv}") < 0 ||
         sd_bus_message_append(reply, "s", name) < 0) {
         return false;
     }
-    if (!color) {
+    if (std::ranges::find(settings, name, &OwnSetting::name_space) == settings.end()) {
         return source && sd_bus_message_copy(reply, source, false) > 0 &&
                sd_bus_message_close_container(reply) >= 0;
     }
 
-    if (sd_bus_message_open_container(reply, 'a', "{sv}") < 0 ||
-        sd_bus_message_append(reply, "{sv}", color_key, "u", *color) < 0) {
+    if (sd_bus_message_open_container(reply, 'a', "{sv}") < 0) {
         return false;
+    }
+    for (const auto &setting : settings) {
+        if (setting.name_space == name &&
+            (sd_bus_message_open_container(reply, 'e', "sv") < 0 ||
+             sd_bus_message_append(reply, "s", setting.key) < 0 ||
+             append_value(reply, setting) < 0 || sd_bus_message_close_container(reply) < 0)) {
+            return false;
+        }
     }
     if (source) {
         if (sd_bus_message_enter_container(source, 'a', "{sv}") <= 0) {
@@ -105,7 +144,7 @@ bool append_settings_namespace(sd_bus_message *reply, sd_bus_message *source, co
             if (sd_bus_message_read(source, "s", &key) <= 0) {
                 return false;
             }
-            if (key == std::string_view(color_key)) {
+            if (find_setting(settings, name, key)) {
                 if (sd_bus_message_skip(source, "v") < 0) {
                     return false;
                 }
@@ -127,7 +166,7 @@ bool append_settings_namespace(sd_bus_message *reply, sd_bus_message *source, co
 }
 
 int merge_settings(sd_bus_message *request, sd_bus_message *source,
-                   std::optional<unsigned> color) noexcept {
+                   std::span<const OwnSetting> settings) noexcept {
     sd_bus_message *raw = nullptr;
     if (int code = sd_bus_message_new_method_return(request, &raw); code < 0) {
         return code;
@@ -136,6 +175,10 @@ int merge_settings(sd_bus_message *request, sd_bus_message *source,
     if (int code = sd_bus_message_open_container(raw, 'a', "{sa{sv}}"); code < 0) {
         return code;
     }
+    // Without the GTK backend, publish only the freedesktop namespace. Toolkits
+    // take a GNOME namespace with two keys for a complete set of settings.
+    bool appearance_missing = std::ranges::find(settings, appearance_namespace,
+                                                &OwnSetting::name_space) != settings.end();
     if (source && sd_bus_message_enter_container(source, 'a', "{sa{sv}}") > 0) {
         int entry;
         while ((entry = sd_bus_message_enter_container(source, 'e', "sa{sv}")) > 0) {
@@ -143,21 +186,20 @@ int merge_settings(sd_bus_message *request, sd_bus_message *source,
             if (sd_bus_message_read(source, "s", &name) <= 0) {
                 return -EBADMSG;
             }
-            const auto override =
-                name == std::string_view(appearance_namespace) ? color : std::nullopt;
-            if (!append_settings_namespace(raw, source, name, override) ||
+            if (!append_settings_namespace(raw, source, name, settings) ||
                 sd_bus_message_exit_container(source) < 0) {
                 return -EBADMSG;
             }
-            if (override) {
-                color.reset();
+            if (name == std::string_view(appearance_namespace)) {
+                appearance_missing = false;
             }
         }
         if (entry < 0 || sd_bus_message_exit_container(source) < 0) {
             return -EBADMSG;
         }
     }
-    if (color && !append_settings_namespace(raw, nullptr, appearance_namespace, color)) {
+    if (appearance_missing &&
+        !append_settings_namespace(raw, nullptr, appearance_namespace, settings)) {
         return -ENOMEM;
     }
     if (int code = sd_bus_message_close_container(raw); code < 0) {
@@ -242,8 +284,8 @@ bool parse_power_state(sd_bus_message *message, PowerProfiles::Status &status) {
 }
 } // namespace
 
-std::unique_ptr<SettingsPortal> SettingsPortal::start(SessionBus &bus, ColorScheme scheme) noexcept
-    try {
+std::unique_ptr<SettingsPortal> SettingsPortal::start(SessionBus &bus,
+                                                      SessionAppearance appearance) noexcept try {
     static const sd_bus_vtable vtable[] = {
         SD_BUS_VTABLE_START(0),
         SD_BUS_METHOD("Read", "ss", "v", read, SD_BUS_VTABLE_UNPRIVILEGED),
@@ -255,7 +297,7 @@ std::unique_ptr<SettingsPortal> SettingsPortal::start(SessionBus &bus, ColorSche
             0, SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_SIGNAL("SettingChanged", "ssv", 0),
         SD_BUS_VTABLE_END};
-    auto portal = std::unique_ptr<SettingsPortal>(new SettingsPortal(bus, scheme));
+    auto portal = std::unique_ptr<SettingsPortal>(new SettingsPortal(bus, std::move(appearance)));
     if (sd_bus_add_object_vtable(bus.native_handle(), &portal->object_, settings_path,
                                  settings_interface, vtable, portal.get()) < 0 ||
         sd_bus_match_signal_async(
@@ -309,17 +351,27 @@ SettingsPortal::~SettingsPortal() {
     }
 }
 
-void SettingsPortal::set(ColorScheme scheme) noexcept {
-    if (*scheme_ == scheme) {
+void SettingsPortal::set(SessionAppearance appearance) noexcept {
+    const auto previous = std::exchange(*appearance_, std::move(appearance));
+    auto *native = bus_.native_handle();
+    if (previous == *appearance_ || !owns_name_ || !native) {
         return;
     }
-    *scheme_ = scheme;
-    if (owns_name_ && bus_.native_handle()) {
-        sd_bus_emit_signal(bus_.native_handle(), settings_path, settings_interface,
-                           "SettingChanged", "ssv", appearance_namespace, color_key, "u",
-                           color_value(scheme));
-        bus_.refresh_events();
+    const auto before = own_settings(previous), now = own_settings(*appearance_);
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        sd_bus_message *raw = nullptr;
+        if (before[i] == now[i] ||
+            sd_bus_message_new_signal(native, &raw, settings_path, settings_interface,
+                                      "SettingChanged") < 0) {
+            continue;
+        }
+        const Message changed(raw, sd_bus_message_unref);
+        if (sd_bus_message_append(raw, "ss", now[i].name_space.data(), now[i].key) >= 0 &&
+            append_value(raw, now[i]) >= 0) {
+            sd_bus_send(nullptr, raw, nullptr);
+        }
     }
+    bus_.refresh_events();
 }
 
 int SettingsPortal::read(sd_bus_message *message, void *data, sd_bus_error *) noexcept try {
@@ -329,9 +381,15 @@ int SettingsPortal::read(sd_bus_message *message, void *data, sd_bus_error *) no
     if (const auto result = sd_bus_message_read(message, "ss", &name, &key); result < 0) {
         return result;
     }
-    if (name && key && std::string_view(name) == appearance_namespace &&
-        std::string_view(key) == color_key) {
-        return sd_bus_reply_method_return(message, "v", "u", color_value(*self.scheme_));
+    if (const auto settings = own_settings(*self.appearance_);
+        const auto *setting = find_setting(settings, name, key)) {
+        sd_bus_message *raw = nullptr;
+        if (const int code = sd_bus_message_new_method_return(message, &raw); code < 0) {
+            return code;
+        }
+        const Message reply(raw, sd_bus_message_unref);
+        const int code = append_value(raw, *setting);
+        return code < 0 ? code : sd_bus_send(nullptr, raw, nullptr);
     }
     return forward_setting(self.bus_, message, [](sd_bus_message *request, const BusReply &reply) {
         if (reply.error == BusError::none && reply.message &&
@@ -352,31 +410,36 @@ int SettingsPortal::read_all(sd_bus_message *message, void *data, sd_bus_error *
     if (code <= 0) {
         return code < 0 ? code : -EINVAL;
     }
-    bool matches = false;
+    bool appearance = false, interface = false;
     bool have_namespace = false;
     const char *pattern = nullptr;
     while ((code = sd_bus_message_read(message, "s", &pattern)) > 0) {
         have_namespace = true;
-        matches |= namespace_matches(pattern);
+        appearance |= namespace_matches(pattern, appearance_namespace);
+        interface |= namespace_matches(pattern, interface_namespace);
     }
     if (code < 0 || (code = sd_bus_message_exit_container(message)) < 0) {
         return code;
     }
     return forward_setting(
         self.bus_, message,
-        [scheme = std::weak_ptr(self.scheme_), include_color = !have_namespace || matches](
-            sd_bus_message *request, const BusReply &reply) {
-            const auto current = scheme.lock();
+        [weak = std::weak_ptr(self.appearance_), appearance = !have_namespace || appearance,
+         interface = !have_namespace || interface](sd_bus_message *request, const BusReply &reply) {
+            const auto current = weak.lock();
             if (!current) {
                 return setting_not_found(request);
             }
-            const auto color = include_color ? std::optional(color_value(*current)) : std::nullopt;
+            const auto all = own_settings(*current);
+            const std::span settings =
+                std::span(all)
+                    .subspan(appearance ? 0 : 1)
+                    .first(interface ? (appearance ? 3 : 2) : (appearance ? 1 : 0));
             auto *source = reply.error == BusError::none ? reply.message : nullptr;
             if (source && sd_bus_message_has_signature(source, "a{sa{sv}}") > 0 &&
-                merge_settings(request, source, color) >= 0) {
+                merge_settings(request, source, settings) >= 0) {
                 return 1;
             }
-            return merge_settings(request, nullptr, color);
+            return merge_settings(request, nullptr, settings);
         });
 } catch (...) {
     return -ENOMEM;
@@ -393,7 +456,7 @@ int SettingsPortal::relay_changed(sd_bus_message *message, void *data, sd_bus_er
     const char *name = nullptr;
     const char *key = nullptr;
     if (sd_bus_message_read(message, "ss", &name, &key) <= 0 ||
-        (name == std::string_view(appearance_namespace) && key == std::string_view(color_key))) {
+        find_setting(own_settings(*self.appearance_), name, key)) {
         return 0;
     }
     sd_bus_message *raw = nullptr;

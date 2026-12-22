@@ -28,6 +28,10 @@ class PortalActivation final {
 
     std::string_view gtk_owner() const noexcept;
 
+    // Replace the cursor variables of services that systemd and D-Bus start
+    // from now on. They begin with this process's own values.
+    void set_cursor(std::string_view theme, int size) noexcept;
+
     // Recheck ownership and asynchronously restart missing owned units.
     // A replacement bus must outlive this object even if admission fails.
     std::expected<void, ServiceReport> recover(SessionBus &bus, Completion completion,

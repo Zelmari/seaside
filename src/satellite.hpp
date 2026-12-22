@@ -22,6 +22,9 @@ class Satellite final {
     Satellite(const Satellite &) = delete;
     Satellite &operator=(const Satellite &) = delete;
 
+    // Used by a bridge started from now on. A running one keeps its cursors.
+    void set_cursor(std::string_view theme, int size);
+
     std::string_view display_name() const noexcept;
     std::string_view authority_path() const noexcept;
     bool is_peer(pid_t pid) const noexcept;

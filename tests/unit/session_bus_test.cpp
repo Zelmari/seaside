@@ -332,8 +332,8 @@ TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
                 EXPECT_STREQ(pattern, "org.gnome.desktop.interface");
                 return sd_bus_reply_method_return(
                     message, "a{sa{sv}}", 2, "org.freedesktop.appearance", 2, "color-scheme", "u",
-                    2U, "contrast", "u", 1U, "org.gnome.desktop.interface", 1, "gtk-theme", "s",
-                    "mock GTK theme");
+                    2U, "contrast", "u", 1U, "org.gnome.desktop.interface", 2, "cursor-theme", "s",
+                    "mock cursors", "gtk-theme", "s", "mock GTK theme");
             },
             SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_VTABLE_END};
@@ -341,7 +341,8 @@ TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
     ASSERT_GE(sd_bus_add_object_vtable(gtk_bus, &backend, path, interface, gtk_vtable, nullptr), 0);
     const std::unique_ptr<sd_bus_slot, decltype(&sd_bus_slot_unref)> backend_slot(
         backend, sd_bus_slot_unref);
-    auto settings = seaside::SettingsPortal::start(*service, seaside::ColorScheme::dark);
+    auto settings =
+        seaside::SettingsPortal::start(*service, {seaside::ColorScheme::dark, "Seaside", 24});
     ASSERT_TRUE(settings);
     ASSERT_TRUE(pump_until([&] { return service->pending() == 0; }));
     const auto read = [&](unsigned expected) {
@@ -420,10 +421,24 @@ TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
         EXPECT_STREQ(space, "org.gnome.desktop.interface");
         ASSERT_GT(sd_bus_message_enter_container(reply.message, 'a', "{sv}"), 0);
         ASSERT_GT(sd_bus_message_enter_container(reply.message, 'e', "sv"), 0);
+        // The session's cursor replaces the GTK backend's.
         const char *value = nullptr;
+        ASSERT_GT(sd_bus_message_read(reply.message, "sv", &key, "s", &value), 0);
+        EXPECT_STREQ(key, "cursor-theme");
+        EXPECT_STREQ(value, "Seaside");
+        ASSERT_GE(sd_bus_message_exit_container(reply.message), 0);
+        ASSERT_GT(sd_bus_message_enter_container(reply.message, 'e', "sv"), 0);
+        int size = 0;
+        ASSERT_GT(sd_bus_message_read(reply.message, "sv", &key, "i", &size), 0);
+        EXPECT_STREQ(key, "cursor-size");
+        EXPECT_EQ(size, 24);
+        ASSERT_GE(sd_bus_message_exit_container(reply.message), 0);
+        ASSERT_GT(sd_bus_message_enter_container(reply.message, 'e', "sv"), 0);
         ASSERT_GT(sd_bus_message_read(reply.message, "sv", &key, "s", &value), 0);
         EXPECT_STREQ(key, "gtk-theme");
         EXPECT_STREQ(value, "mock GTK theme");
+        ASSERT_GE(sd_bus_message_exit_container(reply.message), 0);
+        EXPECT_EQ(sd_bus_message_enter_container(reply.message, 'e', "sv"), 0);
     }));
     ASSERT_TRUE(pump_until([&] { return received; }));
 
@@ -431,6 +446,7 @@ TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
         unsigned scheme = 0;
         unsigned contrast = 0;
         unsigned count = 0;
+        std::string cursor;
     } changed;
     sd_bus_slot *match = nullptr;
     ASSERT_GE(sd_bus_add_match(
@@ -443,6 +459,14 @@ TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
                       const char *key = nullptr;
                       unsigned value = 0;
                       auto &changes = *static_cast<Changes *>(data);
+                      const char *cursor = nullptr;
+                      if (sd_bus_message_read(message, "ssv", &space, &key, "s", &cursor) > 0) {
+                          EXPECT_STREQ(space, "org.gnome.desktop.interface");
+                          EXPECT_STREQ(key, "cursor-theme");
+                          changes.cursor = cursor;
+                          return 0;
+                      }
+                      sd_bus_message_rewind(message, true);
                       if (sd_bus_message_read(message, "ssv", &space, &key, "u", &value) > 0) {
                           EXPECT_STREQ(space, "org.freedesktop.appearance");
                           ++changes.count;
@@ -465,16 +489,25 @@ TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
     ASSERT_GE(sd_bus_emit_signal(gtk_bus, path, interface, "SettingChanged", "ssv", appearance,
                                  "contrast", "u", 1U),
               0);
+    ASSERT_GE(sd_bus_emit_signal(gtk_bus, path, interface, "SettingChanged", "ssv",
+                                 "org.gnome.desktop.interface", "cursor-theme", "s", "ignored"),
+              0);
     ASSERT_TRUE((*gtk)->refresh_events());
     ASSERT_TRUE(pump_until([&] { return changed.contrast == 1; }));
     EXPECT_EQ(changed.count, 1U);
     EXPECT_EQ(changed.scheme, 0U);
 
-    settings->set(seaside::ColorScheme::light);
+    settings->set({seaside::ColorScheme::light, "Seaside", 24});
     ASSERT_TRUE(pump_until([&] { return changed.scheme != 0; }));
     EXPECT_EQ(changed.scheme, 2U);
     EXPECT_EQ(changed.count, 2U);
+    EXPECT_EQ(changed.cursor, "");
     read(2);
+
+    settings->set({seaside::ColorScheme::light, "Other", 24});
+    ASSERT_TRUE(pump_until([&] { return !changed.cursor.empty(); }));
+    EXPECT_EQ(changed.cursor, "Other");
+    EXPECT_EQ(changed.count, 2U);
 }
 
 TEST_F(SessionBusTest, PowerProfilesRespectAvailabilityAndExplicitPolicy) {

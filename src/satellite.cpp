@@ -1,4 +1,5 @@
 #include "satellite.hpp"
+#include "cursor_environment.hpp"
 
 #include "bridge_paths.hpp"
 
@@ -281,6 +282,11 @@ struct Satellite::Impl {
             }
         }
         environment.push_back("WAYLAND_DISPLAY=" + std::string(wayland));
+        index_environment();
+    }
+
+    void index_environment() {
+        envp.clear();
         for (auto &value : environment) {
             envp.push_back(value.data());
         }
@@ -476,6 +482,11 @@ Satellite::reserve(wl_event_loop *loop, std::string_view wayland_display,
 
 Satellite::Satellite(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 Satellite::~Satellite() noexcept = default;
+
+void Satellite::set_cursor(std::string_view theme, int size) {
+    set_cursor_variables(impl_->environment, theme, size);
+    impl_->index_environment();
+}
 
 std::string_view Satellite::display_name() const noexcept {
     return impl_->display;

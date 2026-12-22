@@ -81,6 +81,23 @@ TEST_F(SessionCommandsTest, CommandsReceiveTheSessionDisplayAndControlSocket) {
     EXPECT_FALSE(variables.contains("XAUTHORITY"));
 }
 
+TEST_F(SessionCommandsTest, CommandsReceiveTheCurrentCursor) {
+    ASSERT_EQ(unsetenv("XCURSOR_THEME"), 0);
+    ASSERT_EQ(setenv("XCURSOR_SIZE", "99", 1), 0);
+    SessionCommands commands("wayland-7", "/socket");
+    ASSERT_EQ(unsetenv("XCURSOR_SIZE"), 0);
+    commands.set_cursor("Seaside", 24);
+    auto variables = child_environment(commands);
+    EXPECT_EQ(variables.at("XCURSOR_THEME"), "Seaside");
+    EXPECT_EQ(variables.at("XCURSOR_SIZE"), "24");
+    commands.set_cursor("Adwaita", 48);
+    variables = child_environment(commands);
+    EXPECT_EQ(variables.at("XCURSOR_THEME"), "Adwaita");
+    EXPECT_EQ(variables.at("XCURSOR_SIZE"), "48");
+    EXPECT_EQ(variables.at("WAYLAND_DISPLAY"), "wayland-7");
+    EXPECT_EQ(variables.at("SEASIDE_COMMANDS_TEST_INHERITED"), "kept");
+}
+
 TEST_F(SessionCommandsTest, CommandsReceiveTheX11DisplayWhenAvailable) {
     SessionCommands commands("wayland-7", "/run/user/1000/seaside-7.sock", ":4",
                              "/run/user/1000/seaside-xauth");

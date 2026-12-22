@@ -174,6 +174,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                                           capture_->copy_manager())) {
             return false;
         }
+        use_cursor(config.config.cursor);
         if (!drm_.enable_pending(server_.allocator(), server_.renderer(),
                                  outputs_.admission_preference(config.config))) {
             return false;
@@ -207,6 +208,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         autostart_ = seaside::Autostart(config.config.autostart.commands);
         remember_adaptive_sync(config.config.render.adaptive_sync);
         desktop_.apply_config(config.config);
+        use_cursor(config.config.cursor); // Recovery may have replaced the config.
         input_->set_sensitivity(config.config.input.mouse.sensitivity);
         input_->set_inverse_scroll(config.config.input.mouse.scroll_direction ==
                                    seaside::ScrollDirection::inverse);
@@ -315,6 +317,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         auto satellite = seaside::Satellite::reserve(loop_, socket_, runtime);
         if (satellite) {
             satellite_ = std::move(*satellite);
+            satellite_->set_cursor(cursor_.theme, cursor_.size);
         } else {
             std::fprintf(stderr, "seaside: could not reserve an X11 display: %s\n",
                          std::strerror(satellite.error()));
@@ -339,6 +342,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         commands_.emplace(socket_, ipc_->path(),
                           satellite_ ? satellite_->display_name() : std::string_view{},
                           satellite_ ? satellite_->authority_path() : std::string_view{});
+        commands_->set_cursor(cursor_.theme, cursor_.size);
         browser_store_ = store;
         applications_status_ = seaside::apply_default_applications(
             browser_store_, browser_mimeapps(), config_->transaction().active().applications);
@@ -705,6 +709,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
             if (result && method == "query.settings") {
                 (*result)["power"] = power_status();
+                (*result)["cursor"] = cursor_status();
                 (*result)["applications"] = applications_status_json();
             }
             return result;
@@ -832,13 +837,67 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             std::chrono::minutes(config_->transaction().active().idle.display_off_after_minutes));
     }
 
+    void use_cursor(const seaside::Config::Cursor &requested) {
+        // An unusable theme may have been installed since.
+        if (requested == cursor_requested_ && cursor_.message.empty()) {
+            return;
+        }
+        cursor_requested_ = requested;
+        const auto previous = std::exchange(
+            cursor_, seaside::choose_cursor(requested.theme, requested.size, cursor_environment_));
+        if (cursor_.message != previous.message) {
+            log_cursor();
+        }
+        if (cursor_.theme == previous.theme && cursor_.size == previous.size) {
+            return;
+        }
+        if (drm_.set_cursor_theme(cursor_.theme, cursor_.size)) {
+            cursor_changed();
+        }
+        if (commands_) {
+            commands_->set_cursor(cursor_.theme, cursor_.size);
+        }
+        if (satellite_) {
+            satellite_->set_cursor(cursor_.theme, cursor_.size);
+        }
+        if (activation_) {
+            activation_->set_cursor(cursor_.theme, cursor_.size);
+        }
+    }
+
+    void log_cursor() const {
+        if (!cursor_.message.empty()) {
+            std::fprintf(stderr, "seaside: %s\n", cursor_.message.c_str());
+        }
+    }
+
+    IpcJson cursor_status() const {
+        const auto automatic = [](const auto &value) {
+            return value ? IpcJson(*value) : IpcJson("auto");
+        };
+        return {{"theme",
+                 {{"requested", automatic(config_->transaction().active().cursor.theme)},
+                  {"effective", cursor_.theme},
+                  {"source", cursor_.theme_source}}},
+                {"size",
+                 {{"requested", automatic(config_->transaction().active().cursor.size)},
+                  {"effective", cursor_.size},
+                  {"source", cursor_.size_source}}},
+                {"message", cursor_.message.empty() ? IpcJson(nullptr) : IpcJson(cursor_.message)}};
+    }
+
+    seaside::SessionAppearance appearance() const {
+        return {config_->transaction().active().appearance.color_scheme, cursor_.theme,
+                cursor_.size};
+    }
+
     void apply_service_preferences() noexcept {
         const auto &active = config_->transaction().active();
         if (pipewire_) {
             pipewire_->set_audio_routes(active.audio.default_output, active.audio.default_input);
         }
         if (settings_) {
-            settings_->set(active.appearance.color_scheme);
+            settings_->set(appearance());
         }
         power_.configure(active.power.profile);
     }
@@ -862,6 +921,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         result["appearance"] = {
             {"color_scheme",
              active.appearance.color_scheme == seaside::ColorScheme::dark ? "dark" : "light"}};
+        result["cursor"] = cursor_status();
         result["applications"] = applications_status_json();
         result["power"] = power_status();
     }
@@ -986,6 +1046,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             apply_render_policy();
             apply_idle_timeout();
             desktop_.apply_config(transaction.active());
+            use_cursor(transaction.active().cursor);
             apply_service_preferences();
             update_applications(transaction.active().applications);
             if (std::exchange(config_error_visible_, false)) {
@@ -1262,6 +1323,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             satellite_ ? satellite_->authority_path() : std::string_view{});
         if (activation) {
             activation_ = std::move(*activation);
+            activation_->set_cursor(cursor_.theme, cursor_.size);
         } else {
             finish_portal_recovery(StartupService::capture_backend, activation.error());
         }
@@ -1285,8 +1347,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             media_ = seaside::MediaPlayback::start(*bus_);
         }
         if (!settings_) {
-            settings_ = seaside::SettingsPortal::start(
-                *bus_, config_->transaction().active().appearance.color_scheme);
+            settings_ = seaside::SettingsPortal::start(*bus_, appearance());
         }
         auto systemd = seaside::SystemdUserProbe::start(
             *bus_, getuid(),
@@ -1506,6 +1567,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::Autostart autostart_;
     std::unique_ptr<seaside::Satellite> satellite_;
     std::optional<seaside::SessionCommands> commands_;
+    const seaside::CursorEnvironment cursor_environment_ = seaside::CursorEnvironment::read();
+    seaside::CursorChoice cursor_;
+    std::optional<seaside::Config::Cursor> cursor_requested_;
     seaside::Desktop desktop_;
     std::optional<seaside::Automation> automation_;
     seaside::OutputConfig outputs_;
@@ -1628,8 +1692,8 @@ int report_exit(const std::expected<Outcome, const char *> &result) noexcept {
 } // namespace
 
 int main(int argc, char **argv) try {
-    if (argc == 6 && std::string_view(argv[1]) == "--activation-environment") {
-        return seaside::run_session_environment(argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 7 && std::string_view(argv[1]) == "--activation-environment") {
+        return seaside::run_session_environment(argv[2], argv[3], argv[4], argv[5], argv[6]);
     }
     if (argc > 2 && std::string_view(argv[1]) == "--browser-query") {
         return seaside::report_browser_information({argv + 2, argv + argc});
@@ -1651,11 +1715,6 @@ int main(int argc, char **argv) try {
     }
     if (!seaside::TtyDrm::active_console()) {
         std::fputs("seaside FAIL: start on the active Linux console as a foreground job\n", stderr);
-        return EXIT_FAILURE;
-    }
-    const auto cursor_size = std::to_string(seaside::default_cursor_size);
-    if (setenv("XCURSOR_SIZE", cursor_size.c_str(), 0) != 0) {
-        std::perror("seaside: could not set the session cursor size");
         return EXIT_FAILURE;
     }
     if (setenv("XDG_CURRENT_DESKTOP", "Seaside", 1) != 0) {

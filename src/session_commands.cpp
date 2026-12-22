@@ -1,4 +1,5 @@
 #include "session_commands.hpp"
+#include "cursor_environment.hpp"
 
 #include <cerrno>
 #include <csignal>
@@ -36,10 +37,20 @@ SessionCommands::SessionCommands(std::string_view wayland_display, std::string_v
     values_.emplace_back("XDG_SESSION_TYPE=wayland");
     values_.push_back("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + std::to_string(getuid()) +
                       "/bus");
+    index_environment();
+}
+
+void SessionCommands::index_environment() {
+    environment_.clear();
     for (auto &value : values_) {
         environment_.push_back(value.data());
     }
     environment_.push_back(nullptr);
+}
+
+void SessionCommands::set_cursor(std::string_view theme, int size) {
+    inherited_environment_size_ += set_cursor_variables(values_, theme, size);
+    index_environment();
 }
 
 std::expected<pid_t, int> SessionCommands::launch(const std::string &command, ColorScheme scheme) {

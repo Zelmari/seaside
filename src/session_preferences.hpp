@@ -17,24 +17,33 @@ struct sd_bus_error;
 
 namespace seaside {
 
+// The preferences that apps read from the Settings portal.
+struct SessionAppearance {
+    ColorScheme color_scheme = ColorScheme::dark;
+    std::string cursor_theme;
+    int cursor_size = 0;
+    bool operator==(const SessionAppearance &) const = default;
+};
+
 class SettingsPortal final {
   public:
-    static std::unique_ptr<SettingsPortal> start(SessionBus &bus, ColorScheme scheme) noexcept;
+    static std::unique_ptr<SettingsPortal> start(SessionBus &bus,
+                                                 SessionAppearance appearance) noexcept;
     ~SettingsPortal();
     SettingsPortal(const SettingsPortal &) = delete;
     SettingsPortal &operator=(const SettingsPortal &) = delete;
 
-    void set(ColorScheme scheme) noexcept;
+    void set(SessionAppearance appearance) noexcept;
 
   private:
-    SettingsPortal(SessionBus &bus, ColorScheme scheme)
-        : bus_(bus), scheme_(std::make_shared<ColorScheme>(scheme)) {}
+    SettingsPortal(SessionBus &bus, SessionAppearance appearance)
+        : bus_(bus), appearance_(std::make_shared<SessionAppearance>(std::move(appearance))) {}
     static int read(sd_bus_message *message, void *data, struct sd_bus_error *) noexcept;
     static int read_all(sd_bus_message *message, void *data, struct sd_bus_error *) noexcept;
     static int relay_changed(sd_bus_message *message, void *data, struct sd_bus_error *) noexcept;
 
     SessionBus &bus_;
-    std::shared_ptr<ColorScheme> scheme_;
+    std::shared_ptr<SessionAppearance> appearance_;
     sd_bus_slot *object_ = nullptr;
     sd_bus_slot *gtk_changes_ = nullptr;
     std::optional<SessionBus::CallId> name_call_;

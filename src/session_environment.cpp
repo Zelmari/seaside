@@ -21,8 +21,9 @@ namespace {
 constexpr char manager[] = "org.freedesktop.systemd1";
 constexpr char path[] = "/org/freedesktop/systemd1";
 constexpr char interface[] = "org.freedesktop.systemd1.Manager";
-constexpr std::array keys{"WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
-                          "DISPLAY",         "XAUTHORITY",          "XCURSOR_SIZE"};
+constexpr std::array keys{"WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "DISPLAY",
+                          "XAUTHORITY",      "XCURSOR_THEME",       "XCURSOR_SIZE"};
+constexpr std::size_t cursor_theme_key = 5, cursor_size_key = 6;
 using Environment = std::array<std::optional<std::string>, keys.size()>;
 using Message = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 
@@ -78,10 +79,47 @@ bool update(sd_bus *bus, const Environment &from, const Environment &to,
     }
     return sd_bus_call(bus, raw, 0, nullptr, nullptr) >= 0;
 }
+
+// Publish each "theme NUL size NUL" record from the compositor until it closes
+// the pipe, which ends the session.
+void follow_cursor(sd_bus *bus, Environment &session) {
+    std::string input;
+    char bytes[512];
+    for (;;) {
+        const auto count = read(STDIN_FILENO, bytes, sizeof(bytes));
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return;
+        }
+        input.append(bytes, static_cast<std::size_t>(count));
+        for (;;) {
+            const auto theme_end = input.find('\0');
+            const auto size_end =
+                theme_end == input.npos ? input.npos : input.find('\0', theme_end + 1);
+            if (size_end == input.npos) {
+                break;
+            }
+            Environment next = session, observed;
+            next[cursor_theme_key] = input.substr(0, theme_end);
+            next[cursor_size_key] = input.substr(theme_end + 1, size_end - theme_end - 1);
+            input.erase(0, size_end + 1);
+            if (next == session) {
+                continue;
+            }
+            if (snapshot(bus, observed) && update(bus, session, next, observed)) {
+                session = std::move(next);
+            } else {
+                std::fputs("seaside: could not update the user service cursor\n", stderr);
+            }
+        }
+    }
+}
 } // namespace
 
 int run_session_environment(const char *wayland, const char *display, const char *authority,
-                            const char *cursor_size) {
+                            const char *cursor_theme, const char *cursor_size) {
     struct stat pipe{};
     const char *runtime = std::getenv("XDG_RUNTIME_DIR");
     if (!runtime || !std::getenv("NOTIFY_SOCKET") || fstat(STDIN_FILENO, &pipe) < 0 ||
@@ -100,8 +138,8 @@ int run_session_environment(const char *wayland, const char *display, const char
     const std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus(raw, sd_bus_unref);
     Environment before, after;
     Environment session{
-        std::string(wayland),    std::string("Seaside"), std::string("wayland"), {}, {},
-        std::string(cursor_size)};
+        std::string(wayland),      std::string("Seaside"),  std::string("wayland"), {}, {},
+        std::string(cursor_theme), std::string(cursor_size)};
     if (*display && *authority) {
         session[3] = display;
         session[4] = authority;
@@ -113,9 +151,7 @@ int run_session_environment(const char *wayland, const char *display, const char
     }
     const bool ready = sd_notify(0, "READY=1") > 0;
     if (ready) {
-        char byte;
-        while (read(STDIN_FILENO, &byte, 1) < 0 && errno == EINTR) {
-        }
+        follow_cursor(raw, session);
     }
     if (!snapshot(raw, after) || !update(raw, session, before, after)) {
         std::fputs("seaside: could not restore user service activation environment\n", stderr);

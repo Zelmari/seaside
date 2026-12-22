@@ -23,6 +23,9 @@ class SessionCommands {
     SessionCommands(std::string_view wayland_display, std::string_view control_socket,
                     std::string_view x_display = {}, std::string_view x_authority = {});
 
+    // Applies to commands started from now on.
+    void set_cursor(std::string_view theme, int size);
+
     std::expected<pid_t, int> launch(const std::string &command, ColorScheme scheme);
     // Runs argv with only the private Wayland connection on descriptor 3.
     std::expected<pid_t, int> launch_workspace(const nlohmann::json &command, int wayland_fd,
@@ -30,6 +33,7 @@ class SessionCommands {
     void reap() noexcept;
 
   private:
+    void index_environment();
     std::expected<pid_t, int> spawn(const char *program, char *const *argv, char *const *env,
                                     int wayland_fd = -1);
 
