@@ -27,8 +27,10 @@ directory="$HOME/Pictures/Screenshots"
 mkdir -p -- "$directory"
 timestamp=$(date +%Y-%m-%d_%H-%M-%S)
 image=$(mktemp -- "$directory/Screenshot-${timestamp}-XXXXXX.png")
-if ! grim "$@" "$image"; then
+# grim waits without end for a monitor that is asleep.
+if ! timeout --foreground 10 grim "$@" "$image"; then
     rm -f -- "$image"
+    printf '%s: no picture taken; the monitor may be asleep or gone\n' "${0##*/}" >&2
     exit 1
 fi
 
