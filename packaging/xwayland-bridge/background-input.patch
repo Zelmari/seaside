@@ -57,7 +57,7 @@
                      let status = xwayland_exit_code(&mut quit_rx);
 --- /dev/null
 +++ b/src/server/automation.rs
-@@ -0,0 +1,795 @@
+@@ -0,0 +1,809 @@
 +//! Seats that Seaside creates to send input to an X11 window in the background.
 +//!
 +//! Xwayland gives every seat after the first its own pair of master devices, so such a seat has
@@ -551,13 +551,27 @@
 +    }
 +
 +    /// Makes the window accept input at the given pixels only, above all other windows.
-+    fn admit(&mut self, entity: Entity, window: x::Window, points: Vec<Point>) {
++    fn admit(&mut self, entity: Entity, window: x::Window, mut points: Vec<Point>) {
++        // Games move the pointer to the center before they grab it. If the window did not accept
++        // input there, the grab would make the pointer enter again, which GLFW takes for motion.
++        if let Some(middle) = self.middle(window).filter(|m| !points.contains(m)) {
++            points.insert(0, middle);
++        }
 +        self.flush_xwayland();
 +        self.automation.isolated.insert(window);
 +        let pixels: Vec<_> = points.iter().map(|p| (p.0 as i16, p.1 as i16)).collect();
 +        self.connection.isolate_input(window, &pixels);
 +        self.connection.raise_to_top(window);
 +        self.automation.seats.get_mut(&entity).unwrap().points = points;
++    }
++
++    /// The center of a window, unless the user's pointer is there.
++    fn middle(&self, window: x::Window) -> Option<Point> {
++        let entity = *self.windows.get(&window)?;
++        let dims = self.world.get::<&WindowData>(entity).ok()?.attrs.dims;
++        let middle = (i32::from(dims.width) / 2, i32::from(dims.height) / 2);
++        let user: Vec<_> = self.automation.user_pointer.into_iter().collect();
++        (self.avoid(window, middle, &user) == middle).then_some(middle)
 +    }
 +
 +    /// A new popup starts out on top, where it would take the user's input.
@@ -1669,7 +1683,7 @@
 +    enter(&mut f);
 +    assert_eq!(f.connection().device_focus, Some((11, target)));
 +    assert_eq!(f.connection().client_pointer, Some(10));
-+    assert_eq!(f.connection().input_pixels, Some(vec![(5, 6)]));
++    assert_eq!(f.connection().input_pixels, Some(vec![(50, 50), (5, 6)]));
 +    assert_eq!(f.connection().focused_window, focused);
 +    assert!(
 +        pointer

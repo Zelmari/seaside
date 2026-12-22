@@ -185,6 +185,19 @@ static bool hide_cursor(xcb_connection_t *connection, xcb_window_t window) {
     return hidden;
 }
 
+static void center_pointer(xcb_connection_t *connection, xcb_window_t window) {
+    auto *geometry =
+        xcb_get_geometry_reply(connection, xcb_get_geometry(connection, window), nullptr);
+    if (geometry) {
+        const auto x = static_cast<int16_t>(geometry->width / 2);
+        const auto y = static_cast<int16_t>(geometry->height / 2);
+        const bool warped = succeeded(
+            connection, xcb_warp_pointer_checked(connection, XCB_NONE, window, 0, 0, 0, 0, x, y));
+        printf("warp %s %d %d\n", warped ? "ok" : "failed", x, y);
+    }
+    free(geometry);
+}
+
 static void grab_pointer(xcb_connection_t *connection, xcb_window_t window, bool relative) {
     xcb_generic_error_t *error = nullptr;
     auto *reply = xcb_grab_pointer_reply(connection,
@@ -198,17 +211,7 @@ static void grab_pointer(xcb_connection_t *connection, xcb_window_t window, bool
     free(reply);
     free(error);
     if (relative && acquired) {
-        auto *geometry =
-            xcb_get_geometry_reply(connection, xcb_get_geometry(connection, window), nullptr);
-        if (geometry) {
-            const auto x = static_cast<int16_t>(geometry->width / 2);
-            const auto y = static_cast<int16_t>(geometry->height / 2);
-            const bool warped =
-                succeeded(connection,
-                          xcb_warp_pointer_checked(connection, XCB_NONE, window, 0, 0, 0, 0, x, y));
-            printf("warp %s %d %d\n", warped ? "ok" : "failed", x, y);
-        }
-        free(geometry);
+        center_pointer(connection, window);
     }
 }
 
@@ -314,8 +317,10 @@ static bool handle_probe_command(xcb_connection_t *connection, const xcb_screen_
             grab_pointer(connection, window, relative);
         }
     } else if (strcmp(line, "capture\n") == 0) {
+        // The order that GLFW uses.
         set_cursor(connection, window, false);
-        grab_pointer(connection, window, true);
+        center_pointer(connection, window);
+        grab_pointer(connection, window, false);
     } else if (strcmp(line, "release\n") == 0) {
         xcb_ungrab_pointer(connection, XCB_CURRENT_TIME);
         printf("release %s\n", set_cursor(connection, window, true) ? "ok" : "failed");

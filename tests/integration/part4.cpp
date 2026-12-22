@@ -6022,8 +6022,11 @@ bool run_x11_automation(const Fixture &fixture, const char *bridge, const char *
         }
         return sum;
     };
-    REQUIRE(reply(target, "capture", "warp") == "warp ok 30 20");
     clear();
+    REQUIRE(reply(target, "capture", "grab") == "grab confine status=0 error=0");
+    REQUIRE(target.having("warp") == std::vector<std::string>{"warp ok 30 20"});
+    // The client would take another enter for motion.
+    REQUIRE(target.having("pointer-enter").empty() && raw_sum() == 0);
     for (int i = 0; i < 10; ++i) {
         REQUIRE(turn(500, 0));
         part3_input_relative(seat.devices.get(), i % 2 ? 3 : -3, 0, i % 2 ? 3 : -3, 0);
