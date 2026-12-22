@@ -3938,6 +3938,7 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
         return;
     }
     const bool maximized = placement->maximized && !placement->fullscreen;
+    const bool managed = maximized || placement->fullscreen || placement->tiled;
     if (toplevel->scheduled.maximized != maximized) {
         wlr_xdg_toplevel_set_maximized(toplevel, maximized);
     }
@@ -3948,6 +3949,15 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
         wlr_xdg_toplevel_set_activated(toplevel, placement->activated);
     }
     if (view->suspendable && toplevel->scheduled.suspended == placement->visible) {
+        const struct wlr_box size = toplevel->base->geometry;
+        const bool resized =
+            size.width != toplevel->scheduled.width || size.height != toplevel->scheduled.height;
+        if (!managed && !placement->interactive_resize && resized &&
+            configure_applied(view, view->size_configure_serial)) {
+            // Every configure repeats the last requested size, but a floating
+            // window may have resized itself since. Zero lets it keep its size.
+            wlr_xdg_toplevel_set_size(toplevel, 0, 0);
+        }
         wlr_xdg_toplevel_set_suspended(toplevel, !placement->visible);
     }
     const bool was_configured_tiled = toplevel->scheduled.tiled != 0;
@@ -3959,7 +3969,6 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
     if (toplevel->scheduled.resizing != placement->resizing) {
         wlr_xdg_toplevel_set_resizing(toplevel, placement->resizing);
     }
-    const bool managed = maximized || placement->fullscreen || placement->tiled;
     const bool restoring =
         !managed &&
         (previous.maximized || previous.fullscreen || previous.tiled || was_configured_tiled ||

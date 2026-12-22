@@ -5408,6 +5408,40 @@ bool run_parting_frames(const Fixture &fixture) {
 }
 
 // The X11 bridge learns which of its windows are hidden. Native apps do not.
+// Hiding a floating window must not undo a size that the client chose itself.
+bool run_suspended_size(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    auto &desktop = fixture.desktop;
+    REQUIRE(desktop.add_output(part3_output_handle(output.get()), "output", output_bounds));
+    desktop.scene().set_xwayland([](void *, pid_t pid) { return pid == getpid(); }, nullptr);
+    Connection connection(fixture.display);
+    Client game;
+    REQUIRE(connection.connect(game) && connection.open(game));
+    REQUIRE(connection.attach(game, ordinary_width, ordinary_height, true, green));
+    REQUIRE(connection.wait(game, [&] { return game.configured.activated; }));
+    REQUIRE(desktop.action(directional_action(ActionKind::resize_window, Direction::right, 20)));
+    REQUIRE(connection.wait(game, [&] { return game.configured.width > ordinary_width; }));
+    REQUIRE(connection.attach_configured(game, green));
+    const int requested = game.configured.width;
+
+    // Take the focus away first, so that only the suspended state changes later.
+    Client other;
+    REQUIRE(connection.connect(other) && connection.open(other));
+    REQUIRE(connection.attach(other, ordinary_width, ordinary_height, true, blue));
+    REQUIRE(connection.wait(game, [&] { return !game.configured.activated; }));
+    REQUIRE(game.configured.width == requested);
+    REQUIRE(connection.attach(game, requested + 20, ordinary_height + 10, true, green));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    REQUIRE(connection.wait(game, [&] { return game.configured.suspended; }));
+    REQUIRE(!game.configured.width && !game.configured.height);
+    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(connection.wait(game, [&] { return !game.configured.suspended; }));
+    REQUIRE(!game.configured.width && !game.configured.height);
+    desktop.scene().set_xwayland(nullptr, nullptr);
+    return true;
+}
+
 bool run_suspended_xwayland(const Fixture &fixture) {
     auto output = fixture.output();
     REQUIRE(output);
@@ -7184,6 +7218,7 @@ int main(int argc, char **argv) {
                        run_fixture(config, run_workspace_globals) &&
                        run_fixture(config, run_parting_frames) &&
                        run_fixture(config, run_suspended_xwayland) &&
+                       run_fixture(config, run_suspended_size) &&
                        run_fixture(tiled, run_hidden_tile_configures)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
