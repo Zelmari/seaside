@@ -338,11 +338,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         commands_.emplace(socket_, ipc_->path(),
                           satellite_ ? satellite_->display_name() : std::string_view{},
                           satellite_ ? satellite_->authority_path() : std::string_view{});
-        const auto &browser = config_->transaction().active().applications.default_browser;
         browser_store_ = store;
-        browser_status_ =
-            seaside::apply_default_browser(browser_store_, browser_mimeapps(), browser);
-        log_browser_status();
+        applications_status_ = seaside::apply_default_applications(
+            browser_store_, browser_mimeapps(), config_->transaction().active().applications);
+        log_applications_status();
         if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 2}); queue)
             browser_queue_ = std::move(*queue);
         outputs_.on_adaptive_sync_changed([this] { publish(); });
@@ -705,7 +704,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
             if (result && method == "query.settings") {
                 (*result)["power"] = power_status();
-                (*result)["applications"] = {{"default_browser", browser_status_json()}};
+                (*result)["applications"] = applications_status_json();
             }
             return result;
         }
@@ -862,7 +861,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         result["appearance"] = {
             {"color_scheme",
              active.appearance.color_scheme == seaside::ColorScheme::dark ? "dark" : "light"}};
-        result["applications"] = {{"default_browser", browser_status_json()}};
+        result["applications"] = applications_status_json();
         result["power"] = power_status();
     }
 
@@ -871,62 +870,100 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     IpcJson browser_status_json() const {
+        const auto &browser = applications_status_.browser;
         auto effective = IpcJson::object();
         for (std::size_t i = 0; i < seaside::browser_mime_types.size(); ++i) {
-            const auto &app = browser_status_.effective[i];
+            const auto &app = browser.effective[i];
             effective[seaside::browser_mime_types[i]] = app ? IpcJson(*app) : nullptr;
         }
-        return {{"requested", browser_status_.requested},
-                {"state", browser_status_.state},
+        return {{"requested", browser.requested},
+                {"state", browser.state},
                 {"effective", std::move(effective)},
-                {"message", browser_status_.message.empty() ? IpcJson(nullptr)
-                                                            : IpcJson(browser_status_.message)}};
+                {"message", browser.message.empty() ? IpcJson(nullptr) : IpcJson(browser.message)}};
     }
 
-    void log_browser_status() const {
-        if (!browser_status_.message.empty()) {
+    IpcJson open_with_status_json() const {
+        auto result = IpcJson::object();
+        for (const auto &item : applications_status_.open_with) {
+            result[item.type] = {
+                {"requested", item.requested},
+                {"state", item.state},
+                {"effective", item.effective ? IpcJson(*item.effective) : nullptr},
+                {"message", item.message.empty() ? IpcJson(nullptr) : IpcJson(item.message)}};
+        }
+        return result;
+    }
+
+    IpcJson applications_status_json() const {
+        return {{"default_browser", browser_status_json()}, {"open_with", open_with_status_json()}};
+    }
+
+    void log_applications_status() const {
+        const auto &browser = applications_status_.browser;
+        if (!browser.message.empty()) {
             std::fprintf(stderr, "seaside: applications.default_browser %s: %s\n",
-                         browser_status_.requested.c_str(), browser_status_.message.c_str());
+                         browser.requested.c_str(), browser.message.c_str());
+        }
+        for (const auto &item : applications_status_.open_with) {
+            if (!item.message.empty()) {
+                std::fprintf(stderr, "seaside: applications.open_with %s %s: %s\n",
+                             item.type.c_str(), item.requested.c_str(), item.message.c_str());
+            }
         }
     }
 
-    void update_browser(const std::string &requested) {
+    void update_applications(const seaside::Config::Applications &requested) {
         if (stopping_)
             return;
-        browser_status_.requested = requested;
-        browser_status_.state = "checking";
-        browser_status_.message.clear();
+        // Keep reporting the last known handlers until the update finishes.
+        seaside::DefaultApplicationsStatus pending(requested);
+        pending.browser.effective = std::move(applications_status_.browser.effective);
+        for (auto &item : pending.open_with) {
+            const auto last = std::ranges::find(applications_status_.open_with, item.type,
+                                                &seaside::FileTypeStatus::type);
+            if (last != applications_status_.open_with.end())
+                item.effective = std::move(last->effective);
+        }
+        applications_status_ = std::move(pending);
         if (browser_job_)
             browser_job_->invalidate();
         browser_job_ = std::make_shared<seaside::WorkLifetime>();
         const auto generation = ++browser_generation_;
         const auto report_error = [this] {
-            browser_status_.state = "mimeapps-error";
-            browser_status_.message = "Could not run the browser preference update";
-            log_browser_status();
+            const auto fail = [](auto &item) {
+                item.state = "mimeapps-error";
+                item.message = "Could not run the default application update";
+            };
+            fail(applications_status_.browser);
+            std::ranges::for_each(applications_status_.open_with, fail);
+            log_applications_status();
         };
         if (!browser_queue_ || !browser_queue_->set_generation(generation) ||
             !browser_queue_->submit(
                 generation, browser_job_, 64 * 1024 * 1024,
                 [store = browser_store_, path = browser_mimeapps(), requested,
                  job = browser_job_](std::stop_token stop) {
-                    auto status = std::make_shared<seaside::BrowserStatus>(
-                        seaside::apply_default_browser(store, path, requested, [&] {
+                    auto status = std::make_shared<seaside::DefaultApplicationsStatus>(
+                        seaside::apply_default_applications(store, path, requested, [&] {
                             return !stop.stop_requested() && job->active();
                         }));
                     return seaside::WorkResult{std::move(status), 4 * seaside::max_config_bytes};
                 },
                 [this, report_error](seaside::WorkResult result) {
                     if (result.value) {
-                        browser_status_ =
-                            *std::static_pointer_cast<const seaside::BrowserStatus>(result.value);
-                        log_browser_status();
+                        applications_status_ =
+                            *std::static_pointer_cast<const seaside::DefaultApplicationsStatus>(
+                                result.value);
+                        log_applications_status();
                     } else {
                         report_error();
                     }
                     ipc_->event("settings.effective_changed",
                                 {{"setting", "applications.default_browser"},
                                  {"status", browser_status_json()}});
+                    ipc_->event("settings.effective_changed",
+                                {{"setting", "applications.open_with"},
+                                 {"status", open_with_status_json()}});
                 })) {
             report_error();
         }
@@ -949,7 +986,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             apply_idle_timeout();
             desktop_.apply_config(transaction.active());
             apply_service_preferences();
-            update_browser(transaction.active().applications.default_browser);
+            update_applications(transaction.active().applications);
             if (std::exchange(config_error_visible_, false)) {
                 scene_.set_config_error(std::nullopt);
                 ipc_->event("config.recovered", {{"source", "user"}});
@@ -1477,7 +1514,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::unique_ptr<seaside::Trace> trace_;
     std::unique_ptr<seaside::IpcServer> ipc_;
     seaside::ConfigStore browser_store_;
-    seaside::BrowserStatus browser_status_;
+    seaside::DefaultApplicationsStatus applications_status_;
     std::shared_ptr<seaside::WorkLifetime> browser_job_;
     std::unique_ptr<seaside::WorkQueue> browser_queue_;
     std::uint64_t browser_generation_ = 0;
@@ -1593,8 +1630,8 @@ int main(int argc, char **argv) try {
     if (argc == 6 && std::string_view(argv[1]) == "--activation-environment") {
         return seaside::run_session_environment(argv[2], argv[3], argv[4], argv[5]);
     }
-    if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--browser-query") {
-        return seaside::report_browser_information(argc == 3 ? argv[2] : nullptr);
+    if (argc > 2 && std::string_view(argv[1]) == "--browser-query") {
+        return seaside::report_browser_information({argv + 2, argv + argc});
     }
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::fputs("Usage: seaside [--help | --version]\n"
