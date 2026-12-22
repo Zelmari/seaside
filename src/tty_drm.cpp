@@ -57,7 +57,8 @@ enum {
     // Every KMS cursor plane takes this size.
     COMMON_CURSOR_PLANE = 64,
     MAX_STAGED_SHAPES = 128,
-    MAX_CLIENT_CURSOR = 128,
+    // Larger client images are shrunk to the cursor plane.
+    MAX_CLIENT_CURSOR = 512,
     MAX_ACTIVE_OUTPUTS = 2,
     MAX_KMS_CARDS = 64,
     MAX_KMS_PLANES = 256,
@@ -229,14 +230,14 @@ static std::optional<CursorImage> copy_cursor_surface(struct wlr_surface *surfac
             return std::nullopt;
         }
     }
-    uint32_t pixels[MAX_CLIENT_CURSOR * MAX_CLIENT_CURSOR];
+    std::vector<uint32_t> pixels((size_t)texture->width * texture->height);
     uint32_t format = wlr_texture_preferred_read_format(texture);
     if (format != DRM_FORMAT_ARGB8888 && format != DRM_FORMAT_ABGR8888 &&
         format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_XBGR8888) {
         format = DRM_FORMAT_ARGB8888;
     }
     wlr_texture_read_pixels_options read_options{};
-    read_options.data = pixels;
+    read_options.data = pixels.data();
     read_options.format = format;
     read_options.stride = texture->width * static_cast<uint32_t>(sizeof(pixels[0]));
     if (!wlr_texture_read_pixels(texture, &read_options)) {
