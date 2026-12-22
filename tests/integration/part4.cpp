@@ -6004,6 +6004,133 @@ bool run_dwindle(const Fixture &fixture) {
     return true;
 }
 
+// Two gapped tiles whose clients stop redrawing, as a stopped or slow client
+// would. Opening and dragging must still present a covered, moving split.
+bool run_paused_client_resize(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    const auto &windows = desktop.windows();
+    OpeningDeadline deadline;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    desktop.enable_frame_paced_resize();
+    // The session publishes window.focused from projections when the
+    // keyboard focus differs from the last published value.
+    std::vector<std::optional<WindowId>> focus_events;
+    std::optional<WindowId> published;
+    const auto observe_focus = [&] {
+        if (const auto focused = desktop.keyboard_window(); focused != published) {
+            focus_events.push_back(focused);
+            published = focused;
+        }
+    };
+    desktop.on_projection(observe_focus);
+    struct ResetProjection {
+        seaside::Desktop &desktop;
+        ~ResetProjection() { desktop.on_projection({}); }
+    } reset{desktop};
+
+    constexpr int outer = 4, inner = 6;
+    constexpr int full_width = output_bounds.width - 2 * outer;
+    constexpr int height = output_bounds.height - 2 * outer;
+    constexpr int half = (full_width - inner) / 2;
+    Connection connection(fixture.display);
+    Client first, second;
+    WindowId a{};
+    REQUIRE(map_tiled(fixture, connection, first, a, full_width, height, 0, red));
+    observe_focus();
+    REQUIRE(published == a);
+    focus_events.clear();
+
+    // The first client is paused: it never acknowledges the split. The new
+    // client's first buffer already has its layout size.
+    REQUIRE(connection.connect(second) && connection.open(second));
+    REQUIRE(second.configured.width == half && second.configured.height == height);
+    REQUIRE(connection.attach_configured(second, green));
+    REQUIRE(connection.roundtrip(second) && second.configured.activated);
+    const auto b = desktop.keyboard_window();
+    REQUIRE(b && *b != a && windows.focused_window() == b);
+    REQUIRE(deadline.arms == 0);
+    const auto workspace = windows.focused_workspace();
+    REQUIRE(workspace);
+    const auto unchanged = desktop.dispatch(action(ActionKind::workspace, *workspace));
+    REQUIRE(unchanged && !*unchanged);
+    observe_focus();
+    REQUIRE(focus_events == std::vector<std::optional<WindowId>>{b});
+    REQUIRE(windows.view(a).geometry == (WindowRect{outer, outer, half, height}));
+    REQUIRE(windows.view(*b).geometry == (WindowRect{outer + half + inner, outer, half, height}));
+    REQUIRE(wait_tiled(connection, first, half, height) && first.acked_serial != first.serial);
+
+    // Every tile column shows its client; only the gaps show the wallpaper.
+    const auto check_split = [&](int split) {
+        const unsigned left_edge = static_cast<unsigned>(outer + split - 1);
+        const unsigned right_edge = static_cast<unsigned>(outer + split + inner);
+        REQUIRE(wait_pixel(connection, first, output.get(), outer, 45, red));
+        REQUIRE(wait_pixel(connection, first, output.get(), (outer + left_edge) / 2, 45, red));
+        REQUIRE(wait_pixel(connection, first, output.get(), left_edge, 45, red));
+        REQUIRE(wait_pixel(connection, first, output.get(), left_edge + 1, 45, 0));
+        REQUIRE(wait_pixel(connection, first, output.get(), right_edge - 1, 45, 0));
+        REQUIRE(wait_pixel(connection, first, output.get(), right_edge, 45, green));
+        REQUIRE(wait_pixel(connection, first, output.get(), output_bounds.width - outer - 1, 45,
+                           green));
+        return true;
+    };
+    REQUIRE(check_split(half));
+    REQUIRE(first.acked_serial != first.serial);
+
+    // The neighbor's late redraw changes neither focus nor the split.
+    REQUIRE(connection.attach_configured(first, red));
+    REQUIRE(check_split(half));
+    observe_focus();
+    REQUIRE(focus_events == std::vector<std::optional<WindowId>>{b});
+
+    const auto drag = [&](int from, int to) {
+        const double y = 45;
+        const double start = outer + from + inner + 10;
+        REQUIRE(begin_drag(fixture, *b, BTN_RIGHT, start, y));
+        std::vector<int> widths;
+        const int step = to > from ? 2 : -2;
+        for (int offset = step; std::abs(offset) <= std::abs(to - from); offset += step) {
+            desktop.motion(start + offset, y);
+            REQUIRE(pump_frames(connection, first));
+            const int width = windows.view(a).geometry.width;
+            widths.push_back(width);
+            // Neither client acknowledges or redraws during the drag.
+            REQUIRE(check_split(width));
+        }
+        desktop.button(0, BTN_RIGHT, false, super, start + (to - from), y);
+        const auto low = std::min(from, to), high = std::max(from, to);
+        const bool moved = std::ranges::any_of(
+            widths, [&](int width) { return low + 3 < width && width < high - 3; });
+        if (!moved) {
+            std::fprintf(stderr, "The divider jumped from %d to %d:", from, to);
+            for (const int width : widths) {
+                std::fprintf(stderr, " %d", width);
+            }
+            std::fputc('\n', stderr);
+        }
+        REQUIRE(moved);
+        REQUIRE(windows.view(a).geometry.width == to);
+        // Resume both clients with their final configured sizes.
+        REQUIRE(connection.wait(second, [&] { return !second.configured.resizing; }));
+        REQUIRE(wait_tiled(connection, first, to, height));
+        REQUIRE(connection.attach_configured(first, red));
+        REQUIRE(connection.attach_configured(second, green));
+        const auto left = windows.view(a).geometry, right = windows.view(*b).geometry;
+        REQUIRE(second.configured.width == right.width && first.configured.width == left.width);
+        REQUIRE(left.x == outer && right.x == left.x + left.width + inner);
+        REQUIRE(outer + left.width + inner + right.width + outer == output_bounds.width);
+        REQUIRE(check_split(to));
+        return true;
+    };
+    constexpr int span = output_bounds.width / 7;
+    REQUIRE(drag(half, half + span));
+    REQUIRE(drag(half + span, half));
+    observe_focus();
+    REQUIRE(focus_events == std::vector<std::optional<WindowId>>{b});
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
 bool run_scrolling(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -6473,6 +6600,12 @@ int main(int argc, char **argv) {
                        run_fixture(transaction, run_overlapping_openings<OpeningFinish::timeout>)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "paused-resize") {
+        config.window.gaps_outer = 4;
+        config.window.gaps_inner = 6;
+        config.window.border_width = 0;
+        return run_fixture(config, run_paused_client_resize) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "scrolling") {
         config.window.layout = seaside::Layout::scrolling;

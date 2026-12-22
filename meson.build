@@ -511,7 +511,7 @@ session_foundation = static_library(
   'seaside-session-foundation',
   ['src/media_playback.cpp', 'src/session_activation.cpp', 'src/session_bus.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
-   'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
+   'src/session_commands.cpp', 'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
   include_directories: include_directories('src'),
   dependencies: [systemd, pipewire, wayland_server, threads, xau, nlohmann_json],
   install: false,
@@ -535,6 +535,16 @@ startup_gate_tests = executable(
   install: false,
 )
 test('part3-startup-gate', startup_gate_tests, suite: ['unit', 'part3'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3,12.2b'},
+)
+
+session_commands_tests = executable(
+  'seaside-session-commands-tests', 'tests/unit/session_commands_test.cpp',
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, nlohmann_json],
+  link_with: session_foundation, install: false,
+)
+test('part3-session-commands', session_commands_tests, suite: ['unit', 'part3'], timeout: 30,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3,12.2b'},
 )
 
@@ -1045,6 +1055,10 @@ test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
 )
 test('part5-headless-dwindle', part4_fixture, args: ['dwindle'], suite: ['integration', 'part5'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.1,4.2,4.5,6.2,12.2b'},
+)
+test('part5-paused-client-resize', part4_fixture, args: ['paused-resize'],
+  suite: ['integration', 'part5'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.1,4.2,4.5,6.2'},
 )
 test('part5-headless-scrolling', part4_fixture, args: ['scrolling'], suite: ['integration', 'part5'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.3,4.4,5,6.2,12.2b'},

@@ -9,6 +9,7 @@
 #include "server.hpp"
 #include "session_activation.hpp"
 #include "session_browser.hpp"
+#include "session_commands.hpp"
 #include "session_control.hpp"
 #include "session_environment.hpp"
 #include "session_portal.hpp"
@@ -31,21 +32,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <optional>
-#include <spawn.h>
 #include <string>
 #include <string_view>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
-
-extern char **environ;
 
 namespace {
 using namespace std::chrono_literals;
@@ -122,158 +118,6 @@ seaside::LoadedConfig startup_defaults(seaside::Diagnostic error) {
     return {seaside::default_config(), std::string(seaside::default_template()),
             seaside::ConfigSource::defaults, std::move(error)};
 }
-
-class Commands {
-  public:
-    Commands(std::string_view socket, const std::string &control_socket,
-             const seaside::Satellite *satellite) {
-        for (auto **entry = environ; *entry; ++entry) {
-            const std::string_view value(*entry);
-            if (!value.starts_with("WAYLAND_SOCKET=") && !value.starts_with("WAYLAND_DISPLAY=") &&
-                !value.starts_with("SEASIDE_SOCKET=") && !value.starts_with("DISPLAY=") &&
-                !value.starts_with("XAUTHORITY=") && !value.starts_with("XDG_CURRENT_DESKTOP=") &&
-                !value.starts_with("XDG_SESSION_TYPE=") &&
-                !value.starts_with("DBUS_SESSION_BUS_ADDRESS=")) {
-                values_.emplace_back(value);
-            }
-        }
-        inherited_environment_size_ = values_.size();
-        values_.push_back("WAYLAND_DISPLAY=" + std::string(socket));
-        values_.push_back("SEASIDE_SOCKET=" + control_socket);
-        if (satellite) {
-            values_.push_back("DISPLAY=" + std::string(satellite->display_name()));
-            values_.push_back("XAUTHORITY=" + std::string(satellite->authority_path()));
-        }
-        values_.emplace_back("XDG_CURRENT_DESKTOP=Seaside");
-        values_.emplace_back("XDG_SESSION_TYPE=wayland");
-        values_.push_back("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" +
-                          std::to_string(getuid()) + "/bus");
-        for (auto &value : values_) {
-            environment_.push_back(value.data());
-        }
-        environment_.push_back(nullptr);
-    }
-
-    std::expected<pid_t, int> launch(const std::string &command, seaside::ColorScheme scheme) {
-        const char *line = command.c_str();
-        if (command == "foot") {
-            line = "exec foot";
-        } else if (command == "wofi --show drun" && !std::getenv("GTK_THEME")) {
-            // The GTK3 launcher does not consume the standard appearance key.
-            line = scheme == seaside::ColorScheme::dark ? "GTK_THEME=Adwaita:dark wofi --show drun"
-                                                        : "GTK_THEME=Adwaita wofi --show drun";
-        }
-        char *const argv[]{const_cast<char *>("sh"), const_cast<char *>("-c"),
-                           const_cast<char *>(line), nullptr};
-        return spawn("/bin/sh", argv, environment_.data());
-    }
-
-    std::expected<pid_t, int> launch_workspace(const IpcJson &command, int wayland_fd,
-                                               std::string_view runtime) {
-        std::vector<char *> argv;
-        for (const auto &part : command) {
-            argv.push_back(const_cast<char *>(part.get_ref<const std::string &>().c_str()));
-        }
-        argv.push_back(nullptr);
-        std::vector<char *> env;
-        for (std::size_t i = 0; i < inherited_environment_size_; ++i) {
-            const std::string_view variable(values_[i]);
-            if (!variable.starts_with("XDG_RUNTIME_DIR=") &&
-                !variable.starts_with("XDG_ACTIVATION_TOKEN=") &&
-                !variable.starts_with("DESKTOP_STARTUP_ID=") &&
-                !variable.starts_with("GTK_USE_PORTAL=") &&
-                !variable.starts_with("PIPEWIRE_REMOTE=") &&
-                !variable.starts_with("PULSE_SERVER=")) {
-                env.push_back(values_[i].data());
-            }
-        }
-        auto private_runtime = "XDG_RUNTIME_DIR=" + std::string(runtime);
-        std::string socket = "WAYLAND_SOCKET=3";
-        std::string display = "WAYLAND_DISPLAY=seaside-workspace";
-        std::string type = "XDG_SESSION_TYPE=wayland";
-        std::string bus = "DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null";
-        std::string portal = "GTK_USE_PORTAL=0";
-        for (auto *value : {&private_runtime, &socket, &display, &type, &bus, &portal}) {
-            env.push_back(value->data());
-        }
-        env.push_back(nullptr);
-        return spawn(argv.front(), argv.data(), env.data(), wayland_fd);
-    }
-
-    void reap() noexcept {
-        for (auto child = children_.begin(); child != children_.end();) {
-            int status = 0;
-            const auto reaped = waitpid(*child, &status, WNOHANG);
-            if (reaped == *child || (reaped < 0 && errno == ECHILD)) {
-                if (reaped == *child && (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
-                    std::fprintf(stderr, "seaside: command pid=%d wait-status=%d\n", reaped,
-                                 status);
-                }
-                child = children_.erase(child);
-            } else {
-                ++child;
-            }
-        }
-    }
-
-  private:
-    std::expected<pid_t, int> spawn(const char *program, char *const *argv, char *const *env,
-                                    int wayland_fd = -1) {
-        // Reserve the reaper slot before a child can start.
-        children_.push_back(0);
-        posix_spawn_file_actions_t actions;
-        posix_spawnattr_t attr;
-        const int attr_status = posix_spawnattr_init(&attr);
-        const int action_status = posix_spawn_file_actions_init(&actions);
-        int error = attr_status ? attr_status : action_status;
-        if (!error) {
-            sigset_t reset, unblocked;
-            sigemptyset(&reset);
-            sigemptyset(&unblocked);
-            for (const int signal : {SIGINT, SIGTERM, SIGHUP, SIGPIPE}) {
-                sigaddset(&reset, signal);
-            }
-            error = posix_spawnattr_setsigdefault(&attr, &reset);
-            if (!error) {
-                error = posix_spawnattr_setsigmask(&attr, &unblocked);
-            }
-            if (!error) {
-                error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF |
-                                                            POSIX_SPAWN_SETSIGMASK);
-            }
-            if (!error && wayland_fd >= 0) {
-                error = posix_spawn_file_actions_adddup2(&actions, wayland_fd, 3);
-            }
-            if (!error) {
-                error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
-                                                         O_RDONLY | O_NOCTTY, 0);
-            }
-            if (!error) {
-                // Close DRM, input and service descriptors in either launch mode.
-                error = posix_spawn_file_actions_addclosefrom_np(&actions, wayland_fd >= 0 ? 4 : 3);
-            }
-            if (!error) {
-                error = posix_spawnp(&children_.back(), program, &actions, &attr, argv, env);
-            }
-        }
-        if (!action_status) {
-            posix_spawn_file_actions_destroy(&actions);
-        }
-        if (!attr_status) {
-            posix_spawnattr_destroy(&attr);
-        }
-        if (error) {
-            children_.pop_back();
-            return std::unexpected(error);
-        }
-        return children_.back();
-    }
-
-    std::vector<std::string> values_;
-    std::size_t inherited_environment_size_ = 0;
-    std::vector<char *> environment_;
-    std::vector<pid_t> children_;
-};
 
 struct Outcome {
     const char *failure_stage = nullptr;
@@ -359,7 +203,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 }
             }
         }
-        startup_commands_ = config.config.autostart.commands;
+        autostart_ = seaside::Autostart(config.config.autostart.commands);
         remember_adaptive_sync(config.config.render.adaptive_sync);
         desktop_.apply_config(config.config);
         input_->set_sensitivity(config.config.input.mouse.sensitivity);
@@ -491,7 +335,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                     automation_->disconnect(owner);
                 }
             });
-        commands_.emplace(socket_, ipc_->path(), satellite_.get());
+        commands_.emplace(socket_, ipc_->path(),
+                          satellite_ ? satellite_->display_name() : std::string_view{},
+                          satellite_ ? satellite_->authority_path() : std::string_view{});
         const auto &browser = config_->transaction().active().applications.default_browser;
         browser_store_ = store;
         browser_status_ =
@@ -1241,17 +1087,11 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             std::fputs("seaside READY outputs=none\n", stderr);
         }
         config_->session_ready();
-        if (!startup_commands_.empty()) {
-            autostart_deadline_ = Clock::now() + probe_timeout;
-        }
+        autostart_.ready(Clock::now());
     }
 
     void run_autostart() noexcept {
-        autostart_deadline_.reset();
-        for (const auto &command : startup_commands_) {
-            launch(command);
-        }
-        startup_commands_.clear();
+        autostart_.run([this](const std::string &command) { launch(command); });
     }
 
     void report_external_fault(StartupService service, ServiceReport detail) noexcept {
@@ -1469,7 +1309,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             report_external_fault(StartupService::systemd_user, disconnected);
         }
         const auto now = Clock::now();
-        if (autostart_deadline_ && now >= *autostart_deadline_) {
+        if (autostart_.due(now)) {
             run_autostart();
         }
         if (portal_retry_.begin(now)) {
@@ -1625,9 +1465,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::string wayland_socket_path_;
     wl_event_loop *loop_;
     const seaside::ConfigPaths &paths_;
-    std::vector<std::string> startup_commands_;
+    seaside::Autostart autostart_;
     std::unique_ptr<seaside::Satellite> satellite_;
-    std::optional<Commands> commands_;
+    std::optional<seaside::SessionCommands> commands_;
     seaside::Desktop desktop_;
     std::optional<seaside::Automation> automation_;
     seaside::OutputConfig outputs_;
@@ -1659,7 +1499,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::array<std::optional<ServiceReport>, 5> integrations_{};
     std::optional<StartupService> portal_blocker_;
     RecoveryRetry portal_retry_, pipewire_retry_;
-    std::optional<Clock::time_point> appearance_deadline_, autostart_deadline_;
+    std::optional<Clock::time_point> appearance_deadline_;
     Outcome outcome_;
     bool attaching_startup_ = true;
     bool applying_config_ = false;
