@@ -613,6 +613,9 @@ pauses or ends. These limits come from sharing one X server:
   windows too. GLFW and SDL do not do this.
 - An X11 app may draw a hidden window only about once a second, and react to
   input as slowly, if it waits for the display.
+- Windows games on Wine or Proton take keys only while no other X11 window has
+  your focus. Clicks still arrive. While automation is open, such a game believes
+  it is active and may run at full speed.
 - The title bar that Seaside adds to an X11 window takes no background input.
 - If you bring a game into view while automation has its pointer captured, the
   game may move your pointer to where it wants it when it lets go.

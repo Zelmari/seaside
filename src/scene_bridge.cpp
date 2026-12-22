@@ -139,6 +139,9 @@ struct seaside_scene_bridge {
     void *input_flush_data;
     seaside_scene_adaptive_sync_fn adaptive_sync_done;
     void *adaptive_sync_data;
+    struct wl_event_source *parting_frames;
+    seaside_scene_is_xwayland_fn is_xwayland;
+    void *is_xwayland_data;
 };
 
 struct window_projection {
@@ -184,7 +187,9 @@ struct scene_view {
     struct wl_list projected_surfaces, popups;
     uint64_t id;
     uint32_t restore_serial, size_configure_serial;
+    unsigned parting_frames;
     bool mapped;
+    bool suspendable;
 };
 static_assert(std::is_standard_layout_v<scene_view>);
 
@@ -1824,6 +1829,13 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     }
     view->owner = scene;
     view->toplevel = toplevel;
+    if (scene->is_xwayland &&
+        toplevel->base->client->shell->version >= XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION) {
+        pid_t pid = 0;
+        wl_client_get_credentials(wl_resource_get_client(toplevel->resource), &pid, nullptr,
+                                  nullptr);
+        view->suspendable = scene->is_xwayland(scene->is_xwayland_data, pid);
+    }
     wl_list_init(&view->projected_surfaces);
     wl_list_init(&view->popups);
     view->tree = wlr_scene_tree_create(scene->windows);
@@ -3143,6 +3155,10 @@ static void detach(struct seaside_scene_bridge *scene) {
     }
     seaside_scene_drop_image(scene->wallpaper);
     scene->wallpaper = nullptr;
+    if (scene->parting_frames) {
+        wl_event_source_remove(scene->parting_frames);
+        scene->parting_frames = nullptr;
+    }
     wlr_scene_node_destroy(&scene->scene->tree.node);
     scene->scene = nullptr;
     scene->shell = nullptr;
@@ -3382,6 +3398,12 @@ void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
                                       seaside_scene_frame_fn callback, void *data) {
     scene->frame_observer = callback;
     scene->frame_observer_data = data;
+}
+
+void seaside_scene_set_xwayland(struct seaside_scene_bridge *scene,
+                                seaside_scene_is_xwayland_fn is_xwayland, void *data) {
+    scene->is_xwayland = is_xwayland;
+    scene->is_xwayland_data = data;
 }
 
 void seaside_scene_set_adaptive_sync_handler(struct seaside_scene_bridge *scene,
@@ -3801,6 +3823,51 @@ static void project_borders(struct scene_view *view) {
     project_border(view, 3, border_bounds(placement, clip, right, box.y, width, box.height));
 }
 
+// A game that waits for a frame callback before each frame stops on the first
+// frame after its window is hidden, with the focus loss still unread. It would
+// not pause, mute or slow down until shown again. Send hidden windows a few
+// more callbacks, enough to read their events, and then none.
+constexpr unsigned parting_frame_count = 4;
+constexpr int parting_frame_ms = 16;
+
+static int send_parting_frames(void *data) noexcept {
+    auto *scene = static_cast<seaside_scene_bridge *>(data);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    bool more = false;
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        if (!view->parting_frames) {
+            continue;
+        }
+        more |= --view->parting_frames > 0;
+        wlr_xdg_surface_for_each_surface(
+            view->toplevel->base,
+            [](struct wlr_surface *surface, int, int, void *when) {
+                if (!pacing_output(surface)) {
+                    wlr_surface_send_frame_done(surface, static_cast<const timespec *>(when));
+                }
+            },
+            &now);
+    }
+    if (more) {
+        wl_event_source_timer_update(scene->parting_frames, parting_frame_ms);
+    }
+    return 0;
+}
+
+static void start_parting_frames(struct scene_view *view) {
+    auto *scene = view->owner;
+    if (!scene->parting_frames) {
+        scene->parting_frames = wl_event_loop_add_timer(wl_display_get_event_loop(scene->display),
+                                                        send_parting_frames, scene);
+    }
+    if (scene->parting_frames &&
+        wl_event_source_timer_update(scene->parting_frames, parting_frame_ms) == 0) {
+        view->parting_frames = parting_frame_count;
+    }
+}
+
 void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
                                 const struct seaside_scene_window_placement *placement) {
     struct scene_view *view = find_view(scene, id);
@@ -3861,11 +3928,17 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
             struct wlr_xdg_popup *popup = wl_container_of(toplevel->base->popups.next, popup, link);
             wlr_xdg_popup_destroy(popup);
         }
+        if (view->mapped) {
+            start_parting_frames(view);
+        }
+    } else if (placement->visible) {
+        view->parting_frames = 0;
     }
     if (!toplevel->base->initialized) {
         return;
     }
     const bool maximized = placement->maximized && !placement->fullscreen;
+    const bool managed = maximized || placement->fullscreen || placement->tiled;
     if (toplevel->scheduled.maximized != maximized) {
         wlr_xdg_toplevel_set_maximized(toplevel, maximized);
     }
@@ -3874,6 +3947,18 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
     }
     if (toplevel->scheduled.activated != placement->activated) {
         wlr_xdg_toplevel_set_activated(toplevel, placement->activated);
+    }
+    if (view->suspendable && toplevel->scheduled.suspended == placement->visible) {
+        const struct wlr_box size = toplevel->base->geometry;
+        const bool resized =
+            size.width != toplevel->scheduled.width || size.height != toplevel->scheduled.height;
+        if (!managed && !placement->interactive_resize && resized &&
+            configure_applied(view, view->size_configure_serial)) {
+            // Every configure repeats the last requested size, but a floating
+            // window may have resized itself since. Zero lets it keep its size.
+            wlr_xdg_toplevel_set_size(toplevel, 0, 0);
+        }
+        wlr_xdg_toplevel_set_suspended(toplevel, !placement->visible);
     }
     const bool was_configured_tiled = toplevel->scheduled.tiled != 0;
     const uint32_t tiled =
@@ -3884,7 +3969,6 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
     if (toplevel->scheduled.resizing != placement->resizing) {
         wlr_xdg_toplevel_set_resizing(toplevel, placement->resizing);
     }
-    const bool managed = maximized || placement->fullscreen || placement->tiled;
     const bool restoring =
         !managed &&
         (previous.maximized || previous.fullscreen || previous.tiled || was_configured_tiled ||

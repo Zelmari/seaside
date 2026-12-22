@@ -322,6 +322,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             std::fprintf(stderr, "seaside: could not reserve an X11 display: %s\n",
                          std::strerror(satellite.error()));
         }
+        scene_.set_xwayland(
+            [](void *data, pid_t pid) {
+                const auto &satellite = static_cast<decltype(this)>(data)->satellite_;
+                return satellite && satellite->is_peer(pid);
+            },
+            this);
         automation_.emplace(
             server_.display(), desktop_, scene_,
             [this](pid_t pid) { return satellite_ && satellite_->is_peer(pid); }, input_);

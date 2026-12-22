@@ -455,8 +455,9 @@ IpcResult Automation::open(int owner, WindowId id) {
         return busy();
     }
     auto connection = std::make_unique<Connection>(client, id, family, input_, x11);
-    // The bridge finds the X11 devices of the seat by its name.
-    const auto name = x11 ? "seaside-automation-" + std::to_string(++x11_seats_)
+    // The bridge finds the X11 devices and the window of the seat by its name.
+    const auto name = x11 ? "seaside-automation-" + std::to_string(++x11_seats_) + "-" +
+                                std::to_string(wl_resource_get_id(surface->resource))
                           : std::string("seaside-automation");
     if (!connection->initialize(display_, name.c_str())) {
         return error("internal_error", "Could not create the private automation seat");

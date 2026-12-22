@@ -300,6 +300,10 @@ void Scene::set_input_flush(wlr_seat *seat, seaside_scene_input_flush_fn flush,
     seaside_scene_set_input_flush(bridge_.get(), seat, flush, data);
 }
 
+void Scene::set_xwayland(seaside_scene_is_xwayland_fn is_xwayland, void *data) noexcept {
+    seaside_scene_set_xwayland(bridge_.get(), is_xwayland, data);
+}
+
 void Scene::set_adaptive_sync_handler(seaside_scene_adaptive_sync_fn callback,
                                       void *data) noexcept {
     seaside_scene_set_adaptive_sync_handler(bridge_.get(), callback, data);

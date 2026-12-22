@@ -178,6 +178,12 @@ typedef void (*seaside_scene_input_flush_fn)(void *data);
  * seat's clients. The scene forgets both when the seat is destroyed. */
 void seaside_scene_set_input_flush(struct seaside_scene_bridge *scene, struct wlr_seat *seat,
                                    seaside_scene_input_flush_fn flush, void *data);
+typedef bool (*seaside_scene_is_xwayland_fn)(void *data, pid_t client);
+/* Hidden windows of the client this names get the "suspended" state. The X11
+ * bridge needs it to deactivate hidden games. Others do not get it, because
+ * toolkits may stop drawing a window that is still captured or automated. */
+void seaside_scene_set_xwayland(struct seaside_scene_bridge *scene,
+                                seaside_scene_is_xwayland_fn is_xwayland, void *data);
 void seaside_scene_set_adaptive_sync_handler(struct seaside_scene_bridge *scene,
                                              seaside_scene_adaptive_sync_fn callback, void *data);
 /* Apply adaptive sync on the output's next buffer commit, which stays a

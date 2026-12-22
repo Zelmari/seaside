@@ -36,6 +36,8 @@ def installed_payload(source, build, stage):
             "packaging/xwayland-bridge/tearing-control.patch",
         destination("datadir", "doc/seaside/xwayland-bridge/background-input.patch"):
             "packaging/xwayland-bridge/background-input.patch",
+        destination("datadir", "doc/seaside/xwayland-bridge/active-window.patch"):
+            "packaging/xwayland-bridge/active-window.patch",
         destination("datadir", "doc/seaside/config.example.toml"):
             "docs/config.example.toml",
         destination("datadir", "licenses/seaside/LICENSE"): "LICENSE",
@@ -104,7 +106,8 @@ def installed_payload(source, build, stage):
     assert private.read_bytes() == (build / private.name).read_bytes(), bridge
     build_version = run(build / private.name, "-version", check=True).stdout.strip()
     patches = (source / "packaging/xwayland-bridge" / f"{name}.patch"
-               for name in ("data-control", "tearing-control", "background-input"))
+               for name in ("data-control", "tearing-control", "background-input",
+                            "active-window"))
     hashes = ".".join(hashlib.sha256(patch.read_bytes()).hexdigest()[:12] for patch in patches)
     assert build_version == f"0.8.3+seaside.{hashes}", build_version
     assert run(private, "-version", check=True).stdout.strip() == build_version
