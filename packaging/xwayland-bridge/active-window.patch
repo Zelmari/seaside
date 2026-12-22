@@ -1,44 +1,358 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,6 +21,10 @@ pub trait XConnection: Sized + 'static {
+     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool);
+     fn focus_window(&mut self, window: x::Window, output_name: Option<String>);
+     fn send_take_focus(&mut self, window: x::Window);
++    /// Announce that no window is active, in a way that Wine does not ignore.
++    fn set_no_active_window(&mut self);
++    /// Announce that the window is not minimized, also if that did not change.
++    fn set_normal_state(&mut self, window: x::Window);
+     fn close_window(&mut self, window: x::Window);
+     fn unmap_window(&mut self, window: x::Window);
+     fn raise_to_top(&mut self, window: x::Window);
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -390,6 +390,8 @@ impl SurfaceEvents {
+                     let prev_fs = toplevel.fullscreen;
+                     toplevel.fullscreen =
+                         states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
++                    toplevel.suspended =
++                        states.contains(&(u32::from(xdg_toplevel::State::Suspended) as u8));
+                     if toplevel.fullscreen != prev_fs {
+                         state.connection.set_fullscreen(
+                             *data.get::<&x::Window>().unwrap(),
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -241,6 +241,8 @@ struct ToplevelData {
+     toplevel: XdgToplevel,
+     xdg: XdgSurfaceData,
+     fullscreen: bool,
++    /// Hidden, for example on another workspace.
++    suspended: bool,
+     decoration: decoration::DecorationsData,
+ }
+ 
+@@ -429,6 +431,12 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
+     fn send_take_focus(&mut self, _: x::Window) {
+         debug!("could not send take focus without XWayland initialized");
+     }
++    fn set_no_active_window(&mut self) {
++        debug!("could not reset the active window without XWayland initialized");
++    }
++    fn set_normal_state(&mut self, _: x::Window) {
++        debug!("could not set window state without XWayland initialized");
++    }
+     fn close_window(&mut self, _: x::Window) {
+         debug!("could not close window without XWayland initialized");
+     }
+@@ -476,6 +484,10 @@ pub struct InnerServerState<S: X11Selection> {
+     to_focus: Option<FocusData>,
+     unfocus: bool,
+     last_focused_toplevel: Option<x::Window>,
++    /// The toplevel with the keyboard focus. Unlike `last_focused_toplevel`, this ends with it.
++    focused_toplevel: Option<x::Window>,
++    /// The toplevel that lost the focus to something outside X11 and has not been hidden since.
++    unfocused_toplevel: Option<x::Window>,
+     last_hovered: Option<x::Window>,
+ 
+     xdg_wm_base: XdgWmBase,
+@@ -578,6 +590,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+             to_focus: None,
+             unfocus: false,
+             last_focused_toplevel: None,
++            focused_toplevel: None,
++            unfocused_toplevel: None,
+             last_hovered: None,
+             xdg_wm_base,
+             compositor,
+@@ -756,6 +770,10 @@ impl<C: XConnection> ServerState<C> {
+                     "focusing (take_focus={has_take_focus:?}) {} {window:?}",
+                     if is_popup { "popup" } else { "window" }
+                 );
++                if !is_popup {
++                    self.focused_toplevel = Some(window);
++                    self.unfocused_toplevel = None;
++                }
+                 if has_take_focus {
+                     self.connection.send_take_focus(window);
+                 } else {
+@@ -766,8 +784,18 @@ impl<C: XConnection> ServerState<C> {
+                 }
+             } else if self.unfocus {
+                 self.connection.focus_window(x::WINDOW_NONE, None);
++                self.unfocused_toplevel = self.focused_toplevel.take();
+             }
+             self.unfocus = false;
++
++            // A visible window may go on as if it were active, but a hidden one must not.
++            if self
++                .unfocused_toplevel
++                .is_some_and(|w| self.is_suspended(w))
++            {
++                self.connection.set_no_active_window();
++                self.unfocused_toplevel = None;
++            }
+         }
+ 
+         self.handle_selection_events();
+@@ -807,6 +835,14 @@ impl<C: XConnection> ServerState<C> {
+         }
+     }
+ 
++    /// Windows are never minimized. Say so to the focused window if it asks, because Wine ignores
++    /// everything else until it gets an answer. Others get it with the focus.
++    pub fn refuse_minimize(&mut self, window: x::Window) {
++        if self.focused_toplevel == Some(window) {
++            self.connection.set_normal_state(window);
++        }
++    }
++
+     fn close_x_window(&mut self, window: x::Window) {
+         debug!("sending close request to {window:?}");
+         self.connection.close_window(window);
+@@ -824,6 +860,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+         self.queue.as_fd()
+     }
+ 
++    fn is_suspended(&self, window: x::Window) -> bool {
++        self.windows
++            .get(&window)
++            .and_then(|entity| self.world.get::<&SurfaceRole>(*entity).ok())
++            .is_some_and(|role| matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.suspended))
++    }
++
+     fn handle_globals(&mut self) {
+         let globals = std::mem::take(&mut self.world.new_globals);
+         handle_new_globals::<S>(&mut self.globals_map, &self.dh, &globals);
+@@ -1178,6 +1221,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             if matches!(self.last_focused_toplevel, Some(x) if x == window) {
+                 self.last_focused_toplevel.take();
+             }
++            for focus in [&mut self.focused_toplevel, &mut self.unfocused_toplevel] {
++                focus.take_if(|w| *w == window);
++            }
+             if self.last_hovered == Some(window) {
+                 self.last_hovered.take();
+             }
+@@ -1591,6 +1637,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             },
+             toplevel,
+             fullscreen: false,
++            suspended: false,
+             decoration: DecorationsData {
+                 wl: wl_decoration,
+                 satellite: sat_decoration,
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -161,6 +161,8 @@ struct WindowData {
+ struct FakeXConnection {
+     focused_window: Option<Window>,
+     send_take_focus_window: Option<Window>,
++    no_active_window: usize,
++    normal_state_window: Option<Window>,
+     windows: HashMap<Window, WindowData>,
+     set_window_dims_counter: usize,
+ }
+@@ -229,7 +231,7 @@ impl super::XConnection for FakeXConnection {
+     #[track_caller]
+     fn focus_window(&mut self, window: Window, _output_name: Option<String>) {
+         assert!(
+-            self.windows.contains_key(&window),
++            window == x::WINDOW_NONE || self.windows.contains_key(&window),
+             "Unknown window: {window:?}"
+         );
+         self.focused_window = window.into();
+@@ -244,6 +246,14 @@ impl super::XConnection for FakeXConnection {
+         self.send_take_focus_window = window.into();
+     }
+ 
++    fn set_no_active_window(&mut self) {
++        self.no_active_window += 1;
++    }
++
++    fn set_normal_state(&mut self, window: x::Window) {
++        self.normal_state_window = Some(window);
++    }
++
+     fn raise_to_top(&mut self, window: Window) {
+         assert!(
+             self.windows.contains_key(&window),
+@@ -1888,6 +1898,75 @@ fn popup_send_take_focus_when_advertised() {
+     }
+ }
+ 
++#[test]
++fn no_active_window_only_after_hiding() {
++    use xdg_toplevel::State::{Activated, Suspended};
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let win = Window::new(1);
++    let (_, id) = f.create_toplevel(&comp, win);
++
++    // The focus moves to a Wayland window while this one stays visible.
++    f.testwl.unfocus_toplevel();
++    f.testwl.configure_toplevel(id, 100, 100, vec![]);
++    f.run();
++    assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
++    assert_eq!(f.connection().no_active_window, 0);
++
++    // It is hidden later.
++    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
++    f.run();
++    assert_eq!(f.connection().no_active_window, 1);
++    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
++    f.run();
++    assert_eq!(f.connection().no_active_window, 1);
++
++    // It is shown with the focus, whichever arrives first, and hidden again at once.
++    f.testwl.focus_toplevel(id);
++    f.run();
++    assert_eq!(f.connection().focused_window, Some(win));
++    f.testwl.configure_toplevel(id, 100, 100, vec![Activated]);
++    f.run();
++    assert_eq!(f.connection().no_active_window, 1);
++    f.testwl.unfocus_toplevel();
++    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
++    f.run();
++    assert_eq!(f.connection().no_active_window, 2);
++
++    // Hiding a window that did not have the focus changes nothing.
++    let win2 = Window::new(2);
++    f.create_toplevel(&comp, win2);
++    f.testwl.configure_toplevel(id, 100, 100, vec![]);
++    f.run();
++    f.testwl.configure_toplevel(id, 100, 100, vec![Suspended]);
++    f.run();
++    assert_eq!(f.connection().focused_window, Some(win2));
++    assert_eq!(f.connection().no_active_window, 2);
++
++    // Neither does closing one.
++    f.testwl.unfocus_toplevel();
++    f.run();
++    f.satellite.unmap_window(win2);
++    f.run();
++    assert_eq!(f.connection().no_active_window, 2);
++}
++
++#[test]
++fn refuse_minimize_only_when_focused() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let win = Window::new(1);
++    f.create_toplevel(&comp, win);
++    f.satellite.connection.normal_state_window = None;
++
++    f.satellite.refuse_minimize(win);
++    assert_eq!(f.connection().normal_state_window, Some(win));
++
++    f.testwl.unfocus_toplevel();
++    f.run();
++    f.satellite.connection.normal_state_window = None;
++    f.satellite.refuse_minimize(win);
++    assert_eq!(f.connection().normal_state_window, None);
++}
++
+ #[test]
+ fn popup_focus_on_map_with_input_hint() {
+     let (mut f, comp) = TestFixture::new_with_compositor();
 --- a/src/xstate/mod.rs
 +++ b/src/xstate/mod.rs
-@@ -284,7 +284,7 @@ impl XState {
-             .unwrap();
- 
-         self.set_root_property(self.atoms.wm_check, x::ATOM_WINDOW, &[self.wm_window]);
--        self.set_root_property(self.atoms.active_win, x::ATOM_WINDOW, &[x::Window::none()]);
-+        self.set_root_property(self.atoms.active_win, x::ATOM_WINDOW, &[self.root]);
-         self.set_root_property(
-             self.atoms.supported,
-             x::ATOM_ATOM,
-@@ -1388,12 +1388,17 @@ impl XConnection for RealConnection {
-             debug!("SetInputFocus failed ({window:?}: {e:?})");
-             return;
-         }
-+        // Name the root window when no X11 window has the focus. Wine 10 and later ignore an
-+        // active window of None and keep their foreground window, so games would never learn
-+        // that the focus went to a Wayland window or to an empty workspace.
-+        let root = self.root_window();
-+        let active = if window.is_none() { root } else { window };
-         if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
-             mode: x::PropMode::Replace,
--            window: self.root_window(),
-+            window: root,
-             property: self.atoms.active_win,
-             r#type: x::ATOM_WINDOW,
--            data: &[window],
-+            data: &[active],
+@@ -563,6 +563,14 @@ impl XState {
+             x if x == self.atoms.active_win => {
+                 server_state.activate_window(e.window());
+             }
++            x if x == self.atoms.wm_change_state => {
++                let x::ClientMessageData::Data32(data) = e.data() else {
++                    unreachable!();
++                };
++                if data[0] == WmState::Iconic as u32 {
++                    server_state.refuse_minimize(e.window());
++                }
++            }
+             x if x == self.atoms.moveresize => {
+                 let x::ClientMessageData::Data32(data) = e.data() else {
+                     unreachable!();
+@@ -898,6 +906,7 @@ xcb::atoms_struct! {
+         wm_delete_window => b"WM_DELETE_WINDOW" only_if_exists = false,
+         wm_transient_for => b"WM_TRANSIENT_FOR" only_if_exists = false,
+         wm_state => b"WM_STATE" only_if_exists = false,
++        wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
+         wm_s0 => b"WM_S0" only_if_exists = false,
+         net_wm_cm_s0 => b"_NET_WM_CM_S0" only_if_exists = false,
+         wm_check => b"_NET_SUPPORTING_WM_CHECK" only_if_exists = false,
+@@ -1397,15 +1406,7 @@ impl XConnection for RealConnection {
          }) {
              debug!("ChangeProperty failed ({window:?}: {e:?})");
          }
+-        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+-            mode: x::PropMode::Replace,
+-            window,
+-            property: self.atoms.wm_state,
+-            r#type: self.atoms.wm_state,
+-            data: &[WmState::Normal as u32, 0],
+-        }) {
+-            debug!("ChangeProperty failed ({window:?}: {e:?})");
+-        }
++        self.set_normal_state(window);
+ 
+         if let Some(name) = output_name {
+             let Some(output) = self.outputs.get(&name).copied() else {
+@@ -1453,6 +1454,33 @@ impl XConnection for RealConnection {
+         }));
+     }
+ 
++    fn set_no_active_window(&mut self) {
++        // Wine 10 and later take the foreground window from this property. They ignore None and
++        // would keep the old one, but the root window makes their desktop the foreground window.
++        let root = self.root_window();
++        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
++            mode: x::PropMode::Replace,
++            window: root,
++            property: self.atoms.active_win,
++            r#type: x::ATOM_WINDOW,
++            data: &[root],
++        }) {
++            debug!("ChangeProperty failed (no active window: {e:?})");
++        }
++    }
++
++    fn set_normal_state(&mut self, window: x::Window) {
++        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
++            mode: x::PropMode::Replace,
++            window,
++            property: self.atoms.wm_state,
++            r#type: self.atoms.wm_state,
++            data: &[WmState::Normal as u32, 0],
++        }) {
++            debug!("ChangeProperty failed ({window:?}: {e:?})");
++        }
++    }
++
+     fn close_window(&mut self, window: x::Window) {
+         let cookie = self.connection.send_request(&x::GetProperty {
+             window,
 --- a/tests/integration.rs
 +++ b/tests/integration.rs
-@@ -942,7 +942,9 @@ fn input_focus() {
-             long_length: 1,
-         });
+@@ -991,6 +991,23 @@ fn input_focus() {
+     std::thread::sleep(std::time::Duration::from_millis(10));
+     check_focus(x::WINDOW_NONE);
  
--        assert_eq!(&[win], reply.value::<x::Window>());
-+        // Wine ignores an active window of None, see focus_window.
-+        let active = if win.is_none() { connection.root } else { win };
-+        assert_eq!(&[active], reply.value::<x::Window>());
-     };
- 
-     let mut create_win = || {
++    // Hiding the window makes the root window active, because Wine ignores None.
++    f.testwl
++        .configure_toplevel(surface1, 100, 100, vec![xdg_toplevel::State::Suspended]);
++    std::thread::sleep(std::time::Duration::from_millis(10));
++    {
++        let connection = conn.borrow();
++        let reply = connection.get_reply(&x::GetProperty {
++            delete: false,
++            window: connection.root,
++            property: connection.atoms.net_active_window,
++            r#type: x::ATOM_WINDOW,
++            long_offset: 0,
++            long_length: 1,
++        });
++        assert_eq!(&[connection.root], reply.value::<x::Window>());
++    }
++
+     f.testwl.focus_toplevel(surface2);
+     std::thread::sleep(std::time::Duration::from_millis(10));
+     check_focus(win2);

@@ -1,6 +1,6 @@
 # Seaside’s private Xwayland bridge
 
-The helper installed as `seaside-xwayland-satellite` is xwayland-satellite 0.8.3 with support for transferring the clipboard and PRIMARY selection through `ext-data-control-v1`, forwarding Xwayland’s per-surface presentation hints through `tearing-control-v1`, and telling Wine games when a Wayland window or an empty workspace takes the focus. Seaside launches a private copy for its own X11 display. [Upstream project](https://github.com/Supreeeme/xwayland-satellite)
+The helper installed as `seaside-xwayland-satellite` is xwayland-satellite 0.8.3 with support for transferring the clipboard and PRIMARY selection through `ext-data-control-v1`, forwarding Xwayland’s per-surface presentation hints through `tearing-control-v1`, and telling Wine games when they are hidden. Seaside launches a private copy for its own X11 display. [Upstream project](https://github.com/Supreeeme/xwayland-satellite)
 
 The upstream authors license xwayland-satellite under the Mozilla Public License 2.0. The same license covers the modified bridge sources and the accompanying patches. The embedded Open Sans font is copyright 2020 The Open Sans Project Authors and is distributed under the SIL Open Font License 1.1. The package includes both license texts and the copyright and license notices for Rust libraries linked into the Arch executable. [Mozilla Public License](LICENSE) · [Open Sans license](OFL.txt) · [Linked library notices](THIRD-PARTY.txt)
 
