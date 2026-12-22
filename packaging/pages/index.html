@@ -12,9 +12,10 @@
 </head>
 <body>
 <h1>Install Seaside</h1>
-<p>Seaside is a Wayland compositor for Linux. On x86-64 Arch Linux or CachyOS, log in on a text console (TTY) as your normal user and type:</p>
+<p>Seaside is a tiling-first Wayland compositor for Linux. On x86-64 Arch Linux, CachyOS, Ubuntu 26.04 LTS or Fedora 45, log in on a text console (TTY) as your normal user and type:</p>
 <pre><code>curl -L zelmari.github.io/seaside/i | bash</code></pre>
-<p>The installer trusts the Seaside signing key after checking its fingerprint, adds the signed <code>[seaside]</code> pacman repository, and installs Seaside. Press Enter at each question to accept the default. Then type <code>seaside</code> to start it.</p>
-<p>Updates arrive with <code>sudo pacman -Syu</code>. <a href="https://github.com/Zelmari/seaside/blob/main/install.sh">Read the installer</a> · <a href="https://github.com/Zelmari/seaside">Source and other distributions</a></p>
+<p>Press Enter at each question to accept the default, then type <code>seaside</code> to start it. On Fedora's default console, use <code>kmscon-launch-gui seaside</code>.</p>
+<p>On Arch and CachyOS, the installer trusts the Seaside signing key after checking its fingerprint and adds the signed <code>[seaside]</code> pacman repository, so updates arrive with <code>sudo pacman -Syu</code>. On Ubuntu and Fedora, it installs the latest release's packages after checking them against the release's checksums; run the same command again to update.</p>
+<p><a href="https://github.com/Zelmari/seaside/blob/main/install.sh">Read the installer</a> · <a href="https://github.com/Zelmari/seaside">Seaside on GitHub</a></p>
 </body>
 </html>
