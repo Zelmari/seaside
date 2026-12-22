@@ -128,7 +128,8 @@ default_column_width = 0.5
 [input.mouse]
 # Pointer profile: "flat" only in v1 (no pointer acceleration).
 profile = "flat"
-# libinput normalized speed: -1.0..1.0; 0.0 = neutral default.
+# Pointer speed from -1.0 (slowest) to 1.0 (fastest). 0.0 is the Windows default;
+# -0.5 is half that speed and 1.0 is double.
 sensitivity = 0.0
 # "normal" (default) or "inverse" for mouse wheels and touchpad scrolling.
 scroll_direction = "normal"
