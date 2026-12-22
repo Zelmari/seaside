@@ -70,7 +70,16 @@ def installed_payload(source, build, stage):
     assert result.returncode == 0, result.stderr or result.stdout
     actual = {path.relative_to(stage) for path in stage.rglob("*")
               if path.is_file() or path.is_symlink()}
-    expected = set(data) | set(binaries.values()) | {bridge, screenshot, wlroots, notices}
+    # The theme's contents are checked against the artwork in part6-cursor-theme.
+    theme = destination("datadir", "icons/Seaside")
+    cursors = {path for path in actual if path.is_relative_to(theme)}
+    for name in ("index.theme", "cursors/default", "cursors/left_ptr", "cursors/all-resize"):
+        assert theme / name in cursors, name
+    for path in cursors:
+        installed = stage / path
+        assert installed.resolve().is_relative_to(stage / theme), path
+        assert stat.S_IMODE(installed.stat().st_mode) == 0o644, path
+    expected = cursors | set(data) | set(binaries.values()) | {bridge, screenshot, wlroots, notices}
     assert actual == expected, f"Missing {expected - actual}; unexpected {actual - expected}"
     text = (stage / notices).read_text()
     for cursor in ("xcursor/xcursor.c", "xcursor/wlr_xcursor.c", "include/xcursor/cursor_data.h"):

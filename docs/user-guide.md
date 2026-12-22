@@ -163,6 +163,66 @@ their own appearance setting can override the session preference. Set
 `[window].active_border_color` and `inactive_border_color` to quoted
 `"#RRGGBB"` hex colors.
 
+### Change the pointer
+
+Seaside includes a complete cursor set, also called `Seaside`. The packages
+install it as an ordinary theme in `/usr/share/icons/Seaside`, so apps that draw
+their own pointer use the same shapes. The compositor draws it without those
+files. To use another installed theme or another size, set either value in
+`config.toml`, or change it from a terminal:
+
+```toml
+[cursor]
+theme = "Adwaita"
+size = 32
+```
+
+```sh
+seasidectl settings set cursor.theme Adwaita
+seasidectl settings set cursor.size 32
+seasidectl settings set cursor.theme auto
+```
+
+Both ways apply at once, and the command saves the value in the config. Sizes
+are nominal sizes in logical pixels from 8 to 128, and the default is 24.
+
+With `"auto"`, the default for both, Seaside uses the first of these:
+
+1. `XCURSOR_THEME` and `XCURSOR_SIZE` in the environment that starts Seaside,
+   for example from `~/.zprofile`.
+2. For the theme, your own default in `~/.local/share/icons/default` or
+   `~/.icons/default`. Tools such as `nwg-look` write an `index.theme` there.
+3. The built-in set at size 24.
+
+The distribution's default in `/usr/share/icons/default` does not replace the
+built-in set. If the chosen theme is not installed, Seaside uses the built-in
+set. `seasidectl status` shows the theme and size in use, where they came from,
+and the reason for a fallback under `cursor`. The log has the same message.
+
+Seaside sets `XCURSOR_THEME` and `XCURSOR_SIZE` for apps started by shortcuts,
+autostart, systemd and D-Bus. It also publishes `cursor-theme` and
+`cursor-size` through the Settings portal. After a live change:
+
+- The pointer over the desktop changes at once, and so does the pointer in apps
+  that ask the compositor for a named shape, such as current releases of
+  Firefox, `foot`, and GTK 3 and 4 apps on Wayland.
+- Apps that draw their own pointer and follow the Settings portal can update
+  while they run.
+- Other running apps, including X11 apps, keep their pointer until you restart
+  them. The pointer over X11 windows that do not set their own changes at the
+  next Seaside start. A shell in an open terminal still passes the old values
+  to the apps you start from it.
+
+GTK 3 apps that draw their own pointer can prefer the GNOME setting over the
+environment. Set it once with
+`gsettings set org.gnome.desktop.interface cursor-theme Seaside`.
+
+The pointer is drawn for each display's scale. Seaside always uses the
+hardware cursor plane, which on many graphics cards holds 64 by 64 physical
+pixels. A larger pointer is reduced to fit. Animated themes show their
+first frame, because a moving pointer image would wake the display for every
+frame. The built-in set is not animated.
+
 Under `[input.mouse]`, choose `scroll_direction = "normal"` or `"inverse"`
 for wheel and touchpad scrolling. Set `auto_center_on_lock = true` to center
 the cursor in the visible content of a focused app when its pointer lock
@@ -312,9 +372,10 @@ to remap the action or remove its line to disable it.
 Run `seasidectl bindings` to see the shortcuts the running session is using.
 [Binding examples and action names](config.example.toml)
 
-The default pointer is a 16-pixel black arrow with a white outline. Seaside
-passes that size to apps that read `XCURSOR_SIZE` unless the session already
-has a value. Apps can request their own pointer shapes. Tiled, floating, and maximized windows use
+The default pointer is a black arrow with a white outline from Seaside's own
+cursor set. [Change the pointer](#change-the-pointer) explains how to use
+another theme or size. Apps can request their own pointer shapes. Tiled,
+floating, and maximized windows use
 `window.border_width`. A brighter border marks the focused window, and
 fullscreen windows are borderless. Focusing a tile puts the workspace's
 tiles above ordinary floating windows and reveals the selected tile over a
@@ -448,6 +509,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl tearing toggle` | Swap `client` and `always`, or leave `off` for the last mode used |
 | `seasidectl settings` | Read editable values and the settings revision |
 | `seasidectl settings set power.profile balanced` | Save and apply a power profile. Use `system` to follow system policy. |
+| `seasidectl settings set cursor.theme Adwaita` | Save and apply a pointer theme. Use `cursor.size` for the size and `auto` to follow the environment. |
 | `seasidectl settings set idle.display_off_after_minutes 15` | Set the shared display idle timeout |
 | `seasidectl keybind set Super+N 'night_light toggle'` | Save and apply a shortcut. Use `keybind unset CHORD` to remove it or `keybind reset` for defaults. |
 | `seasidectl debug render` | Show rendering, presentation, and trace status |

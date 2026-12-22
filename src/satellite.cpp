@@ -1,12 +1,15 @@
 #include "satellite.hpp"
 
 #include "bridge_paths.hpp"
+#include "cursor_environment.hpp"
 
 #include <X11/Xauth.h>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -37,6 +40,7 @@ constexpr int retry_delay_ms = 250;
 constexpr int backlog = 32;
 constexpr int first_child_fd = STDERR_FILENO + 1;
 constexpr int child_listener_count = 2;
+constexpr std::string_view authority_prefix = "seaside-xauth-";
 
 class Fd {
   public:
@@ -129,7 +133,7 @@ int write_authority(OwnedPath &authority, std::string_view runtime_dir,
     if (gethostname(hostname, sizeof(hostname)) < 0) {
         return errno;
     }
-    authority.path = std::string(runtime_dir) + "/seaside-xauth-XXXXXX";
+    authority.path = std::string(runtime_dir) + "/" + std::string(authority_prefix) + "XXXXXX";
     Fd fd(mkostemp(authority.path.data(), O_CLOEXEC));
     if (!fd || fstat(fd.get(), &authority.identity) < 0) {
         return errno;
@@ -182,6 +186,28 @@ std::string private_bridge_path() {
 }
 
 using EventSource = std::unique_ptr<wl_event_source, decltype(&wl_event_source_remove)>;
+// The theme's directory in a cursor search path. Another part of a theme, such
+// as its icons, may be installed in an earlier one.
+std::filesystem::path find_cursor_theme(std::string_view path, std::string_view theme) {
+    std::filesystem::path without_cursors;
+    while (!path.empty()) {
+        const auto end = std::min(path.find(':'), path.size());
+        std::string root(path.substr(0, end));
+        path.remove_prefix(std::min(end + 1, path.size()));
+        if (const char *home = std::getenv("HOME"); home && root.starts_with("~/")) {
+            root.replace(0, 1, home);
+        }
+        std::error_code error;
+        const auto directory = std::filesystem::absolute(root, error) / theme;
+        if (std::filesystem::is_directory(directory / "cursors", error)) {
+            return directory;
+        }
+        if (without_cursors.empty() && std::filesystem::exists(directory / "index.theme", error)) {
+            without_cursors = directory;
+        }
+    }
+    return without_cursors;
+}
 } // namespace
 
 struct Satellite::Impl {
@@ -193,6 +219,9 @@ struct Satellite::Impl {
     OwnedPath lock;
     OwnedPath file_socket;
     OwnedPath authority;
+    // Holds only the "default" theme that the bridge reads before the others.
+    std::string cursor_directory;
+    std::string cursor_path;
     Fd lock_file;
     Fd local;
     Fd abstract;
@@ -220,6 +249,10 @@ struct Satellite::Impl {
                 poll(&exited, 1, retry_delay_ms);
             }
             reap();
+        }
+        if (!cursor_directory.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove_all(cursor_directory, ignored);
         }
     }
 
@@ -281,10 +314,50 @@ struct Satellite::Impl {
             }
         }
         environment.push_back("WAYLAND_DISPLAY=" + std::string(wayland));
+        index_environment();
+    }
+
+    void index_environment() {
+        envp.clear();
         for (auto &value : environment) {
             envp.push_back(value.data());
         }
         envp.push_back(nullptr);
+    }
+
+    // The bridge draws the pointer over the X11 root and over windows without
+    // their own. Its cursor library ignores XCURSOR_THEME and loads "default",
+    // so put the chosen theme first in its search path under that name. A link
+    // works for any theme name, unlike a list of inherited themes.
+    void set_cursor(std::string_view theme, int size) {
+        if (cursor_directory.empty()) {
+            const std::filesystem::path file(authority.path);
+            std::string name = file.filename().string();
+            name.replace(0, authority_prefix.size(), "seaside-cursors-");
+            cursor_directory = file.parent_path() / name;
+            const auto path = std::ranges::find_if(
+                environment, [](const auto &item) { return item.starts_with("XCURSOR_PATH="); });
+            if (path != environment.end()) {
+                cursor_path = path->substr(path->find('=') + 1);
+                environment.erase(path);
+            } else {
+                const char *data = std::getenv("XDG_DATA_HOME");
+                cursor_path = std::string(data && *data == '/' ? data : "~/.local/share") +
+                              "/icons:~/.icons:/usr/share/icons:/usr/share/pixmaps";
+            }
+            environment.push_back("XCURSOR_PATH=" + cursor_directory + ":" + cursor_path);
+        }
+        const auto link = std::filesystem::path(cursor_directory) / "default";
+        std::error_code error;
+        std::filesystem::remove(link, error);
+        // The user's own "default" is found without help.
+        if (const auto target = find_cursor_theme(cursor_path, theme);
+            theme != "default" && !target.empty()) {
+            std::filesystem::create_directory(cursor_directory, error);
+            std::filesystem::create_directory_symlink(target, link, error);
+        }
+        set_cursor_variables(environment, theme, size);
+        index_environment();
     }
 
     bool set_watch(bool enabled) noexcept {
@@ -476,6 +549,10 @@ Satellite::reserve(wl_event_loop *loop, std::string_view wayland_display,
 
 Satellite::Satellite(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 Satellite::~Satellite() noexcept = default;
+
+void Satellite::set_cursor(std::string_view theme, int size) {
+    impl_->set_cursor(theme, size);
+}
 
 std::string_view Satellite::display_name() const noexcept {
     return impl_->display;

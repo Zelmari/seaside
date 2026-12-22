@@ -2,8 +2,10 @@
 #include "tty_drm.hpp"
 #include "cursor_generation.hpp"
 #include "cursor_layout.hpp"
+#include "cursor_theme.hpp"
 #include "wlr_compat.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <drm_fourcc.h>
 #include <errno.h>
@@ -13,6 +15,7 @@
 #include <math.h>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +35,7 @@ extern "C" {
 #include <wlr/backend/multi.h>
 #include <wlr/backend/session.h>
 #include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/interfaces/wlr_output.h>
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/wlr_texture.h>
@@ -40,7 +44,6 @@ extern "C" {
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/log.h>
 #include <wlr/util/transform.h>
-#include <wlr/xcursor.h>
 }
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -49,13 +52,26 @@ namespace seaside {
 
 enum {
     SEAT_WAIT_MS = 2000,
-    CURSOR_SIZE = default_cursor_size,
-    MAX_CURSOR_IMAGE = 64,
-    MAX_CLIENT_CURSOR_TEXTURE = 128,
+    FIXTURE_CURSOR_SIZE = 16,
+    MAX_CURSOR_IMAGE = 256,
+    // Every KMS cursor plane takes this size.
+    COMMON_CURSOR_PLANE = 64,
+    MAX_STAGED_SHAPES = 128,
+    // Larger client images are shrunk to the cursor plane.
+    MAX_CLIENT_CURSOR = 512,
     MAX_ACTIVE_OUTPUTS = 2,
     MAX_KMS_CARDS = 64,
     MAX_KMS_PLANES = 256,
     MAX_PLANE_PROPERTIES = 64,
+};
+
+// A shape in the physical pixels of an output scale, ready for a cursor plane.
+struct staged_shape {
+    const CursorShape *shape;
+    float scale;
+    int limit;
+    int hotspot_x, hotspot_y;
+    std::unique_ptr<wlr_buffer, decltype(&wlr_buffer_drop)> buffer;
 };
 
 struct TtyDrmState {
@@ -72,9 +88,13 @@ struct TtyDrmState {
     TtyDrmObservation evidence;
     struct wlr_buffer *visible_buffer;
     struct wlr_buffer *transparent_buffer;
-    struct wlr_xcursor_theme *cursor_theme;
-    struct wlr_buffer *client_cursor;
-    int cursor_hotspot_x, cursor_hotspot_y;
+    CursorTheme cursor_theme{builtin_cursor_theme, default_cursor_size};
+    std::vector<staged_shape> staged_shapes;
+    const CursorShape *cursor_shape = find_cursor_shape("default");
+    // A client's own image replaces the shape. The image keeps the client's
+    // resolution, and its hotspot and this size are in logical pixels.
+    std::optional<CursorImage> client_cursor;
+    int client_cursor_width, client_cursor_height;
     uint64_t cursor_generation;
     double cursor_x;
     double cursor_y;
@@ -168,45 +188,37 @@ static struct cursor_buffer *new_cursor_buffer(int width, int height) noexcept {
     }
 }
 
-static struct wlr_buffer *make_cursor_buffer(bool visible, bool fixture) {
-    struct cursor_buffer *buffer = new_cursor_buffer(CURSOR_SIZE, CURSOR_SIZE);
+static struct cursor_buffer *new_cursor_buffer(const CursorImage &image) noexcept {
+    struct cursor_buffer *buffer = new_cursor_buffer(image.width, image.height);
+    if (buffer) {
+        std::ranges::copy(image.pixels, buffer->pixels.begin());
+    }
+    return buffer;
+}
+
+/* Hides the pointer, or marks it with a cross that keeps the qualification
+ * fixture independent of the desktop artwork. */
+static struct wlr_buffer *make_cursor_buffer(bool cross) {
+    struct cursor_buffer *buffer = new_cursor_buffer(FIXTURE_CURSOR_SIZE, FIXTURE_CURSOR_SIZE);
     if (!buffer) {
         return nullptr;
     }
-    if (visible && fixture) {
-        /* Keep the qualification fixture independent of the desktop artwork. */
-        for (size_t i = 0; i < CURSOR_SIZE; ++i) {
-            buffer->pixels[CURSOR_SIZE * i + CURSOR_SIZE / 2] = UINT32_C(0xffffffff);
-            buffer->pixels[CURSOR_SIZE * (CURSOR_SIZE / 2) + i] = UINT32_C(0xffffffff);
-        }
-    } else if (visible) {
-        /* The arrow tip at (0, 0) is also its hardware hotspot. */
-        static const char arrow[CURSOR_SIZE][CURSOR_SIZE + 1] = {
-            "W...............", "WW..............", "WBW.............", "WBBW............",
-            "WBBBW...........", "WBBBBW..........", "WBBBBBW.........", "WBBBBBBW........",
-            "WBBBBBBBW.......", "WBBBBBBBBW......", "WBBBBBWWWWW.....", "WBBWBBW.........",
-            "WBW.WBBW........", "WW..WBBW........", "W....WW.........", "................",
-        };
-        for (size_t y = 0; y < CURSOR_SIZE; ++y) {
-            for (size_t x = 0; x < CURSOR_SIZE; ++x) {
-                const char pixel = arrow[y][x];
-                buffer->pixels[y * CURSOR_SIZE + x] = pixel == 'W'   ? UINT32_C(0xffffffff)
-                                                      : pixel == 'B' ? UINT32_C(0xff000000)
-                                                                     : 0;
-            }
-        }
+    for (size_t i = 0; cross && i < FIXTURE_CURSOR_SIZE; ++i) {
+        buffer->pixels[FIXTURE_CURSOR_SIZE * i + FIXTURE_CURSOR_SIZE / 2] = UINT32_C(0xffffffff);
+        buffer->pixels[FIXTURE_CURSOR_SIZE * (FIXTURE_CURSOR_SIZE / 2) + i] = UINT32_C(0xffffffff);
     }
     return &buffer->base;
 }
 
-static struct cursor_buffer *copy_cursor_surface(struct wlr_surface *surface) {
-    const int width = surface->current.width;
-    const int height = surface->current.height;
+static std::optional<CursorImage> copy_cursor_surface(struct wlr_surface *surface) {
+    const int logical_width = surface->current.width;
+    const int logical_height = surface->current.height;
     struct wlr_texture *texture = wlr_surface_get_texture(surface);
-    if (!texture || width <= 0 || height <= 0 || width > MAX_CURSOR_IMAGE ||
-        height > MAX_CURSOR_IMAGE || texture->width == 0 || texture->height == 0 ||
-        texture->width > MAX_CLIENT_CURSOR_TEXTURE || texture->height > MAX_CLIENT_CURSOR_TEXTURE) {
-        return nullptr;
+    if (!texture || logical_width <= 0 || logical_height <= 0 ||
+        logical_width > MAX_CLIENT_CURSOR || logical_height > MAX_CLIENT_CURSOR ||
+        texture->width == 0 || texture->height == 0 || texture->width > MAX_CLIENT_CURSOR ||
+        texture->height > MAX_CLIENT_CURSOR) {
+        return std::nullopt;
     }
     struct wlr_linux_drm_syncobj_surface_v1_state *sync =
         wlr_linux_drm_syncobj_v1_get_surface_state(surface);
@@ -215,35 +227,38 @@ static struct cursor_buffer *copy_cursor_surface(struct wlr_surface *surface) {
         if (!wlr_drm_syncobj_timeline_check(sync->acquire_timeline, sync->acquire_point, 0,
                                             &ready) ||
             !ready) {
-            return nullptr;
+            return std::nullopt;
         }
     }
-    uint32_t pixels[MAX_CLIENT_CURSOR_TEXTURE * MAX_CLIENT_CURSOR_TEXTURE];
+    std::vector<uint32_t> pixels((size_t)texture->width * texture->height);
     uint32_t format = wlr_texture_preferred_read_format(texture);
     if (format != DRM_FORMAT_ARGB8888 && format != DRM_FORMAT_ABGR8888 &&
         format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_XBGR8888) {
         format = DRM_FORMAT_ARGB8888;
     }
     wlr_texture_read_pixels_options read_options{};
-    read_options.data = pixels;
+    read_options.data = pixels.data();
     read_options.format = format;
     read_options.stride = texture->width * static_cast<uint32_t>(sizeof(pixels[0]));
     if (!wlr_texture_read_pixels(texture, &read_options)) {
-        return nullptr;
+        return std::nullopt;
     }
     struct wlr_fbox source;
     wlr_surface_get_buffer_source_box(surface, &source);
     if (!(source.x >= 0 && source.y >= 0 && source.width > 0 && source.height > 0 &&
           source.x + source.width <= texture->width &&
           source.y + source.height <= texture->height)) {
-        return nullptr;
-    }
-    struct cursor_buffer *image = new_cursor_buffer(width, height);
-    if (!image) {
-        return nullptr;
+        return std::nullopt;
     }
     const enum wl_output_transform transform =
         wlr_output_transform_invert(surface->current.transform);
+    int width = std::max(1, (int)lround(source.width));
+    int height = std::max(1, (int)lround(source.height));
+    if (transform & WL_OUTPUT_TRANSFORM_90) {
+        std::swap(width, height);
+    }
+    CursorImage image{width, height, 0, 0, {}};
+    image.pixels.resize((size_t)width * (size_t)height);
     const bool bgr = format == DRM_FORMAT_ABGR8888 || format == DRM_FORMAT_XBGR8888;
     const bool opaque = format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888;
     for (int y = 0; y < height; ++y) {
@@ -258,7 +273,7 @@ static struct cursor_buffer *copy_cursor_surface(struct wlr_surface *surface) {
                 pixel = (pixel & UINT32_C(0xff00ff00)) | ((pixel & UINT32_C(0xff0000)) >> 16) |
                         ((pixel & UINT32_C(0xff)) << 16);
             }
-            image->pixels[(size_t)y * width + x] = opaque ? pixel | UINT32_C(0xff000000) : pixel;
+            image.pixels[(size_t)y * width + x] = opaque ? pixel | UINT32_C(0xff000000) : pixel;
         }
     }
     return image;
@@ -841,10 +856,6 @@ TtyDrm::~TtyDrm() noexcept {
     }
     wlr_buffer_drop(drm->visible_buffer);
     wlr_buffer_drop(drm->transparent_buffer);
-    wlr_buffer_unlock(drm->client_cursor);
-    if (drm->cursor_theme) {
-        wlr_xcursor_theme_destroy(drm->cursor_theme);
-    }
     unlink_listener(&drm->session_destroy);
     unlink_listener(&drm->session_active);
     if (drm->session) {
@@ -1000,13 +1011,13 @@ static void disable_output(struct tty_output *view) {
 }
 
 static bool prepare_cursor_buffers(TtyDrmState *drm) {
-    if (!drm->visible_buffer) {
-        drm->visible_buffer = make_cursor_buffer(true, drm->fixture_mode);
+    if (drm->fixture_mode && !drm->visible_buffer) {
+        drm->visible_buffer = make_cursor_buffer(true);
     }
     if (!drm->transparent_buffer) {
-        drm->transparent_buffer = make_cursor_buffer(false, drm->fixture_mode);
+        drm->transparent_buffer = make_cursor_buffer(false);
     }
-    if (!drm->visible_buffer || !drm->transparent_buffer) {
+    if ((drm->fixture_mode && !drm->visible_buffer) || !drm->transparent_buffer) {
         fail(drm, "could not allocate the hardware cursor images");
         return false;
     }
@@ -1017,77 +1028,107 @@ static bool cursor_should_show(const TtyDrmState *drm) {
     return drm->cursor_visible && !drm->client_cursor_hidden;
 }
 
-static struct cursor_buffer *scale_cursor_buffer(struct wlr_buffer *buffer, double scale) {
-    const int width = (int)ceil(buffer->width * scale);
-    const int height = (int)ceil(buffer->height * scale);
-    struct cursor_buffer *image = new_cursor_buffer(width, height);
-    if (!image) {
-        return nullptr;
+/* The largest image that some cursor plane size of the output can hold. */
+static int cursor_plane_limit(struct wlr_output *output) {
+    size_t count = 0;
+    const struct wlr_output_cursor_size *sizes =
+        output->impl->get_cursor_sizes ? output->impl->get_cursor_sizes(output, &count) : nullptr;
+    int limit = 0;
+    for (size_t i = 0; i < count; ++i) {
+        limit = std::max(limit, std::min(sizes[i].width, sizes[i].height));
     }
-    void *data;
-    uint32_t format;
-    size_t stride;
-    if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ, &data, &format,
-                                          &stride)) {
-        wlr_buffer_drop(&image->base);
-        return nullptr;
-    }
-    if (format != DRM_FORMAT_ARGB8888) {
-        wlr_buffer_end_data_ptr_access(buffer);
-        wlr_buffer_drop(&image->base);
-        return nullptr;
-    }
-    for (int y = 0; y < height; ++y) {
-        const unsigned sy = (unsigned)(y * buffer->height / height);
-        const unsigned char *row = (const unsigned char *)data + sy * stride;
-        for (int x = 0; x < width; ++x) {
-            const unsigned sx = (unsigned)(x * buffer->width / width);
-            memcpy(&image->pixels[(size_t)y * width + x], row + sx * sizeof(image->pixels[0]),
-                   sizeof(image->pixels[0]));
-        }
-    }
-    wlr_buffer_end_data_ptr_access(buffer);
-    return image;
+    return limit > 0 ? std::min(limit, (int)MAX_CURSOR_IMAGE) : COMMON_CURSOR_PLANE;
 }
 
+/* The buffer and hotspot are in the output's physical pixels. */
 static bool stage_cursor_buffer(struct tty_output *view, struct wlr_buffer *buffer, int hotspot_x,
                                 int hotspot_y) {
     const double scale = view->output->scale;
-    if (!view->owner->fixture_mode && scale != 1.0) {
-        struct cursor_buffer *scaled = scale_cursor_buffer(buffer, scale);
-        if (scaled) {
-            const bool displayed =
-                seaside_output_cursor_set_buffer(view->cursor, &scaled->base,
-                                                 (int32_t)ceil(hotspot_x * scale),
-                                                 (int32_t)ceil(hotspot_y * scale)) &&
-                has_hardware_cursor(view);
-            wlr_buffer_drop(&scaled->base);
-            if (displayed) {
-                return true;
-            }
-        }
-    }
-    return buffer->width >= scale && buffer->height >= scale &&
+    return buffer && buffer->width >= scale && buffer->height >= scale &&
            seaside_output_cursor_set_buffer(view->cursor, buffer, hotspot_x, hotspot_y) &&
            has_hardware_cursor(view);
 }
 
-static bool load_cursor_image(struct tty_output *view, bool visible) {
+static bool stage_client_cursor(struct tty_output *view, int limit) {
     const TtyDrmState *drm = view->owner;
-    const int hotspot = drm->fixture_mode ? CURSOR_SIZE / 2 : 0;
-    if (!visible || !drm->client_cursor ||
-        !stage_cursor_buffer(view, drm->client_cursor, drm->cursor_hotspot_x,
-                             drm->cursor_hotspot_y)) {
-        // An unsupported client image must never force software cursor presentation
-        // or disable a display that can show the built-in hardware cursor.
-        struct wlr_buffer *buffer = visible ? drm->visible_buffer : drm->transparent_buffer;
-        if (!stage_cursor_buffer(view, buffer, hotspot, hotspot)) {
+    const CursorImage image =
+        scale_client_cursor(*drm->client_cursor, drm->client_cursor_width,
+                            drm->client_cursor_height, view->output->scale, limit);
+    struct cursor_buffer *buffer = new_cursor_buffer(image);
+    if (!buffer) {
+        return false;
+    }
+    const bool displayed =
+        stage_cursor_buffer(view, &buffer->base, image.hotspot_x, image.hotspot_y);
+    wlr_buffer_drop(&buffer->base);
+    return displayed;
+}
+
+/* Changing shapes under the pointer reuses finished images. */
+static bool stage_cursor_shape(struct tty_output *view, const CursorShape *shape, int limit) {
+    TtyDrmState *drm = view->owner;
+    const float scale = view->output->scale;
+    auto staged = std::ranges::find_if(drm->staged_shapes, [&](const staged_shape &entry) {
+        return entry.shape == shape && entry.scale == scale && entry.limit == limit;
+    });
+    if (staged == drm->staged_shapes.end()) {
+        const CursorImage image = drm->cursor_theme.image(*shape, scale, limit);
+        struct cursor_buffer *buffer = new_cursor_buffer(image);
+        if (!buffer) {
             return false;
         }
+        staged_shape entry{shape,           scale,           limit,
+                           image.hotspot_x, image.hotspot_y, {&buffer->base, wlr_buffer_drop}};
+        if (drm->staged_shapes.size() == MAX_STAGED_SHAPES) {
+            drm->staged_shapes.clear();
+        }
+        drm->staged_shapes.push_back(std::move(entry));
+        staged = drm->staged_shapes.end() - 1;
+    }
+    return stage_cursor_buffer(view, staged->buffer.get(), staged->hotspot_x, staged->hotspot_y);
+}
+
+static bool stage_visible_cursor(struct tty_output *view) noexcept {
+    const TtyDrmState *drm = view->owner;
+    if (drm->fixture_mode) {
+        return stage_cursor_buffer(view, drm->visible_buffer, FIXTURE_CURSOR_SIZE / 2,
+                                   FIXTURE_CURSOR_SIZE / 2);
+    }
+    try {
+        // An image the plane refuses must never force software cursor presentation
+        // or disable a display that can show a smaller hardware cursor.
+        const int limit = cursor_plane_limit(view->output);
+        return (drm->client_cursor && stage_client_cursor(view, limit)) ||
+               stage_cursor_shape(view, drm->cursor_shape, limit) ||
+               stage_cursor_shape(view, find_cursor_shape("default"),
+                                  std::min(limit, (int)COMMON_CURSOR_PLANE));
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool load_cursor_image(struct tty_output *view, bool visible) {
+    const TtyDrmState *drm = view->owner;
+    if (!(visible ? stage_visible_cursor(view)
+                  : stage_cursor_buffer(view, drm->transparent_buffer, 0, 0))) {
+        return false;
     }
     view->cursor_visible = visible;
     view->cursor_generation = drm->cursor_generation;
     return true;
+}
+
+/* Read theme files when an output's scale is set, not when the pointer
+ * first enters the output. */
+static void prepare_cursor_theme(TtyDrmState *drm, double scale) noexcept {
+    if (drm->fixture_mode) {
+        return;
+    }
+    try {
+        drm->cursor_theme.prepare(scale);
+    } catch (...) {
+        fprintf(stderr, "TTY DRM: could not load the cursor theme\n");
+    }
 }
 
 static char *output_identity(const struct wlr_output *output) {
@@ -1125,6 +1166,7 @@ static bool enable_output(struct tty_output *view, struct wlr_allocator *allocat
         return false;
     }
 
+    prepare_cursor_theme(drm, output->scale);
     const bool initial_pointer = !drm->cursor_position_set;
     view->cursor = wlr_output_cursor_create(output);
     if (!view->cursor || !wlr_output_cursor_move(view->cursor, view->width / 2, view->height / 2) ||
@@ -1376,6 +1418,7 @@ bool TtyDrm::apply_settings(wlr_output &output, const DrmOutputSettings &setting
         view->movement_verified = false;
         view->cursor_plane_id = 0;
         view->cursor_generation = drm->cursor_generation - 1;
+        prepare_cursor_theme(drm, output.scale);
     }
     view->x = settings.x;
     view->y = settings.y;
@@ -1604,76 +1647,29 @@ bool TtyDrm::set_cursor_visible(bool visible) noexcept {
     return refresh_cursor_image(drm);
 }
 
-static bool set_cursor_image(TtyDrmState *drm, struct wlr_buffer *buffer, int32_t hotspot_x,
-                             int32_t hotspot_y, bool hidden) {
-    if (drm->client_cursor != buffer || drm->cursor_hotspot_x != hotspot_x ||
-        drm->cursor_hotspot_y != hotspot_y || drm->client_cursor_hidden != hidden) {
-        if (buffer) {
-            wlr_buffer_lock(buffer);
-        }
-        wlr_buffer_unlock(drm->client_cursor);
-        drm->client_cursor = buffer;
-        drm->cursor_hotspot_x = hotspot_x;
-        drm->cursor_hotspot_y = hotspot_y;
-        drm->client_cursor_hidden = hidden;
-        ++drm->cursor_generation;
-    }
+static bool show_new_cursor(TtyDrmState *drm) {
+    ++drm->cursor_generation;
     return refresh_cursor_image(drm);
 }
 
-static bool resize_cursor_ink(int x, int y, int direction) {
-    const int dx = x - CURSOR_SIZE / 2;
-    const int dy = y - CURSOR_SIZE / 2;
-    int along = abs(dx);
-    int across = abs(dy);
-    if (direction == 1) {
-        along = abs(dy);
-        across = abs(dx);
-    } else if (direction == 2) {
-        along = abs(dx + dy) / 2;
-        across = abs(dx - dy) / 2;
-    } else if (direction == 3) {
-        along = abs(dx - dy) / 2;
-        across = abs(dx + dy) / 2;
+bool TtyDrm::set_cursor_theme(std::string_view theme, int size) noexcept {
+    auto *drm = state_.get();
+    if (drm->evidence.failed || drm->fixture_mode) {
+        return false;
     }
-    return along <= 6 && (across <= 1 || (along >= 2 && across <= 6 - along));
-}
-
-static struct cursor_buffer *make_resize_cursor(const char *shape) {
-    static const char *const names[][2] = {
-        {"ew-resize", "col-resize"},
-        {"ns-resize", "row-resize"},
-        {"nwse-resize", nullptr},
-        {"nesw-resize", nullptr},
-    };
-    for (int direction = 0; direction < 4; ++direction) {
-        if (strcmp(shape, names[direction][0]) != 0 &&
-            (!names[direction][1] || strcmp(shape, names[direction][1]) != 0)) {
-            continue;
-        }
-        struct cursor_buffer *buffer = new_cursor_buffer(CURSOR_SIZE, CURSOR_SIZE);
-        if (!buffer) {
-            return nullptr;
-        }
-        // Keep the common bidirectional resize shapes available even when
-        // the installed Xcursor theme provides only the legacy side shapes.
-        for (int y = 0; y < CURSOR_SIZE; ++y) {
-            for (int x = 0; x < CURSOR_SIZE; ++x) {
-                uint32_t pixel = 0;
-                if (resize_cursor_ink(x, y, direction)) {
-                    pixel = UINT32_C(0xff000000);
-                } else if (resize_cursor_ink(x - 1, y, direction) ||
-                           resize_cursor_ink(x + 1, y, direction) ||
-                           resize_cursor_ink(x, y - 1, direction) ||
-                           resize_cursor_ink(x, y + 1, direction)) {
-                    pixel = UINT32_C(0xffffffff);
-                }
-                buffer->pixels[CURSOR_SIZE * y + x] = pixel;
-            }
-        }
-        return buffer;
+    try {
+        drm->cursor_theme = CursorTheme(theme, size);
+    } catch (...) {
+        return false;
     }
-    return nullptr;
+    drm->staged_shapes.clear();
+    struct tty_output *view;
+    wl_list_for_each(view, &drm->outputs, link) {
+        if (available(view)) {
+            prepare_cursor_theme(drm, view->output->scale);
+        }
+    }
+    return show_new_cursor(drm);
 }
 
 bool TtyDrm::set_cursor_shape(const char *shape) noexcept {
@@ -1681,39 +1677,17 @@ bool TtyDrm::set_cursor_shape(const char *shape) noexcept {
     if (drm->evidence.failed || drm->fixture_mode) {
         return false;
     }
-    if (shape && strcmp(shape, "default") != 0) {
-        if (!drm->cursor_theme) {
-            drm->cursor_theme = wlr_xcursor_theme_load(nullptr, CURSOR_SIZE);
-        }
-        struct wlr_xcursor *cursor =
-            drm->cursor_theme ? wlr_xcursor_theme_get_cursor(drm->cursor_theme, shape) : nullptr;
-        // cursor-shape v2's all_resize is not a CSS name; few themes carry it.
-        // Themes that lack it usually have the four-way move arrow.
-        if (!cursor && drm->cursor_theme && strcmp(shape, "all-resize") == 0) {
-            for (const char *alias : {"move", "fleur"}) {
-                if ((cursor = wlr_xcursor_theme_get_cursor(drm->cursor_theme, alias))) {
-                    break;
-                }
-            }
-        }
-        if (cursor && cursor->image_count > 0) {
-            struct wlr_xcursor_image *image = cursor->images[0];
-            if (image->width <= MAX_CURSOR_IMAGE && image->height <= MAX_CURSOR_IMAGE &&
-                image->hotspot_x < image->width && image->hotspot_y < image->height) {
-                return set_cursor_image(drm, wlr_xcursor_image_get_buffer(image),
-                                        (int32_t)image->hotspot_x, (int32_t)image->hotspot_y,
-                                        false);
-            }
-        }
-        struct cursor_buffer *resize = make_resize_cursor(shape);
-        if (resize) {
-            const bool displayed =
-                set_cursor_image(drm, &resize->base, CURSOR_SIZE / 2, CURSOR_SIZE / 2, false);
-            wlr_buffer_drop(&resize->base);
-            return displayed;
-        }
+    const CursorShape *next = find_cursor_shape(shape ? shape : "default");
+    if (!next) {
+        next = find_cursor_shape("default");
     }
-    return set_cursor_image(drm, nullptr, 0, 0, false);
+    if (drm->cursor_shape == next && !drm->client_cursor && !drm->client_cursor_hidden) {
+        return refresh_cursor_image(drm);
+    }
+    drm->cursor_shape = next;
+    drm->client_cursor.reset();
+    drm->client_cursor_hidden = false;
+    return show_new_cursor(drm);
 }
 
 bool TtyDrm::set_cursor_surface(wlr_surface *surface, int32_t hotspot_x,
@@ -1723,19 +1697,35 @@ bool TtyDrm::set_cursor_surface(wlr_surface *surface, int32_t hotspot_x,
         return false;
     }
     if (!surface || !wlr_surface_has_buffer(surface)) {
-        return set_cursor_image(drm, nullptr, 0, 0, true);
+        if (!drm->client_cursor_hidden) {
+            drm->client_cursor.reset();
+            drm->client_cursor_hidden = true;
+            return show_new_cursor(drm);
+        }
+        return refresh_cursor_image(drm);
     }
-    if (hotspot_x < -MAX_CURSOR_IMAGE || hotspot_x > MAX_CURSOR_IMAGE ||
-        hotspot_y < -MAX_CURSOR_IMAGE || hotspot_y > MAX_CURSOR_IMAGE) {
+    if (hotspot_x < -MAX_CLIENT_CURSOR || hotspot_x > MAX_CLIENT_CURSOR ||
+        hotspot_y < -MAX_CLIENT_CURSOR || hotspot_y > MAX_CLIENT_CURSOR) {
         return set_cursor_shape(nullptr);
     }
-    struct cursor_buffer *image = copy_cursor_surface(surface);
+    std::optional<CursorImage> image;
+    try {
+        image = copy_cursor_surface(surface);
+    } catch (...) {
+        // Show the arrow below.
+    }
     if (!image) {
         return set_cursor_shape(nullptr);
     }
-    const bool displayed = set_cursor_image(drm, &image->base, hotspot_x, hotspot_y, false);
-    wlr_buffer_drop(&image->base);
-    return displayed;
+    image->hotspot_x = hotspot_x;
+    image->hotspot_y = hotspot_y;
+    drm->client_cursor = std::move(image);
+    drm->client_cursor_width = surface->current.width;
+    drm->client_cursor_height = surface->current.height;
+    drm->client_cursor_hidden = false;
+    // A client image the plane refuses falls back to the arrow.
+    drm->cursor_shape = find_cursor_shape("default");
+    return show_new_cursor(drm);
 }
 
 static struct seaside_cursor_point route_relative_cursor(const TtyDrmState *drm,

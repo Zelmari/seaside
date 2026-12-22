@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "cursor_art.hpp"
 #include "state.hpp"
 
 #include <algorithm>
@@ -666,9 +667,9 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         Validator v(path);
         Config config = default_config();
         v.keys(parsed,
-               {"autostart", "wallpaper", "window", "appearance", "applications", "audio", "power",
-                "workspaces", "monitors", "dwindle", "scrolling", "input", "idle", "render",
-                "night_light", "keybinds"},
+               {"autostart", "wallpaper", "window", "appearance", "cursor", "applications", "audio",
+                "power", "workspaces", "monitors", "dwindle", "scrolling", "input", "idle",
+                "render", "night_light", "keybinds"},
                "");
         if (auto *table = v.table(parsed, "autostart", "autostart")) {
             v.keys(*table, {"commands"}, "autostart");
@@ -722,6 +723,24 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
             v.enumeration(*table, "color_scheme", "appearance.color_scheme",
                           config.appearance.color_scheme,
                           {{"dark", ColorScheme::dark}, {"light", ColorScheme::light}});
+        }
+        if (auto *table = v.table(parsed, "cursor", "cursor")) {
+            v.keys(*table, {"theme", "size"}, "cursor");
+            auto *node = table->get("theme");
+            if (auto value = v.string(node, "cursor.theme"); value && *value != "auto") {
+                // A directory name, listed with colons in the X11 search path.
+                if (value->empty() || value->size() > 255 || value->front() == '.' ||
+                    value->find_first_of("/:") != value->npos ||
+                    std::ranges::any_of(*value, [](unsigned char c) { return c < ' '; }))
+                    v.fail(node, "cursor.theme", "Expected auto or the name of a cursor theme");
+                else
+                    config.cursor.theme = std::move(*value);
+            }
+            node = table->get("size");
+            if (node && node->value<std::string_view>() != "auto")
+                v.integer(*table, "size", "cursor.size",
+                          config.cursor.size.emplace(default_cursor_size), min_cursor_size,
+                          max_cursor_size);
         }
         if (auto *table = v.table(parsed, "applications", "applications")) {
             v.keys(*table, {"default_browser", "open_with"}, "applications");

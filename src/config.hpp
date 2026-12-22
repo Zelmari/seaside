@@ -88,6 +88,12 @@ struct Config {
         ColorScheme color_scheme = ColorScheme::dark;
         bool operator==(const Appearance &) const = default;
     } appearance;
+    struct Cursor {
+        // Unset follows the environment, then the user's default theme.
+        std::optional<std::string> theme;
+        std::optional<std::int32_t> size;
+        bool operator==(const Cursor &) const = default;
+    } cursor;
     struct Applications {
         std::string default_browser = "firefox";
         // Applications by the MIME type they open. Unlike an absent table, an

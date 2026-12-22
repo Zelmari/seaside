@@ -1,4 +1,5 @@
 #include "ipc_protocol.hpp"
+#include "cursor_art.hpp"
 
 #include "bindings.hpp"
 #include "state.hpp"
@@ -367,6 +368,21 @@ std::expected<SettingEdit, IpcError> decode_setting_edit(const IpcJson &params) 
             edit.value = value.get<std::string>();
         else if (!value.is_null())
             return invalid("Expected saver, balanced, performance, or null for system policy");
+        break;
+    case Setting::cursor_theme:
+        // The config parser checks the name.
+        if (!value.is_string())
+            return invalid("Expected the name of a cursor theme, or auto");
+        edit.value = value.get<std::string>();
+        break;
+    case Setting::cursor_size:
+        if (integer_in_range(value, min_cursor_size, max_cursor_size))
+            edit.value = value.get<int>();
+        else if (value == "auto")
+            edit.value = std::string("auto");
+        else
+            return invalid("Expected a cursor size in " + std::to_string(min_cursor_size) + ".." +
+                           std::to_string(max_cursor_size) + ", or auto");
         break;
     case Setting::tearing:
         if (!value.is_string() ||

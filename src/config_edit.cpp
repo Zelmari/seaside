@@ -22,6 +22,8 @@ constexpr std::array settings{
     SettingName{Setting::allow_edge_drag, "window.allow_edge_drag"},
     SettingName{Setting::adaptive_sync, "render.adaptive_sync"},
     SettingName{Setting::tearing, "render.tearing"},
+    SettingName{Setting::cursor_theme, "cursor.theme"},
+    SettingName{Setting::cursor_size, "cursor.size"},
 };
 
 SettingError invalid(std::string message) {
@@ -326,6 +328,15 @@ std::expected<std::optional<Scalar>, SettingError> scalar_value(const Config &ac
                 tearing_mode_name(toggle_tearing_mode(active.render.tearing, TearingMode::client)));
         if (const auto *value = std::get_if<std::string>(&edit.value);
             value && parse_tearing_mode(*value))
+            return *value;
+        break;
+    case Setting::cursor_size:
+        if (const auto *value = std::get_if<int>(&edit.value))
+            return *value;
+        [[fallthrough]];
+    case Setting::cursor_theme:
+        // "auto" is written like any other value.
+        if (const auto *value = std::get_if<std::string>(&edit.value))
             return *value;
         break;
     case Setting::keybinds:

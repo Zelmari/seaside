@@ -176,6 +176,36 @@ TEST_F(SatelliteTest, ReservesIndependentDisplaysAndPrivateAuthority) {
     EXPECT_TRUE(std::filesystem::exists(directory.path() / ".X11-unix/X2"));
 }
 
+TEST_F(SatelliteTest, GivesTheBridgeADefaultCursorThemeWhileItLives) {
+    namespace fs = std::filesystem;
+    const auto data = directory.path() / "data", home = directory.path() / "home";
+    ASSERT_EQ(setenv("XDG_DATA_HOME", data.c_str(), 1), 0);
+    ASSERT_EQ(setenv("HOME", home.c_str(), 1), 0);
+    ASSERT_EQ(unsetenv("XCURSOR_PATH"), 0);
+    fs::create_directories(data / "icons/Two Words/cursors");
+    // Only the icons of this theme are in the first directory.
+    fs::create_directories(data / "icons/Split");
+    std::ofstream(data / "icons/Split/index.theme") << "[Icon Theme]\n";
+    fs::create_directories(home / ".icons/Split/cursors");
+    auto created = reserve();
+    ASSERT_TRUE(created) << created.error_or(0);
+    satellite = std::move(*created);
+    std::string cursors(satellite->authority_path());
+    cursors.replace(cursors.rfind("xauth"), 5, "cursors");
+    const auto link = fs::path(cursors) / "default";
+    satellite->set_cursor("Two Words", 24);
+    EXPECT_EQ(fs::read_symlink(link), data / "icons/Two Words");
+    satellite->set_cursor("Split", 32);
+    EXPECT_EQ(fs::read_symlink(link), home / ".icons/Split");
+    // The user's own default theme needs no help, and must not hide itself.
+    satellite->set_cursor("default", 32);
+    EXPECT_FALSE(fs::is_symlink(link));
+    satellite->set_cursor("Two Words", 24);
+    satellite.reset();
+    EXPECT_FALSE(fs::exists(cursors));
+    EXPECT_TRUE(fs::is_directory(data / "icons/Two Words/cursors"));
+}
+
 TEST_F(SatelliteTest, FirstConnectionsActivateOnceAndCanRestartAfterCrash) {
     auto created = reserve();
     ASSERT_TRUE(created) << created.error_or(0);

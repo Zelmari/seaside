@@ -51,6 +51,11 @@ For a new build directory, rerun the original `meson setup` command instead.
 The bundled archive and current patch recreate the source tree offline. Any
 local edits remain in the backup for comparison or reapplication.
 
+The built-in cursors are drawn by `src/cursor_art.cpp`. The compositor calls it
+directly, and `seaside-cursor-theme` writes the same shapes as an XCursor theme
+when Meson installs. After changing a shape, look at all of them on light and
+dark backgrounds with `build/seaside-cursor-theme --sheet cursors.png`.
+
 Handwritten sources use C++23. Meson also compiles Wayland scanner output as C.
 The `wlr_*_compat.hpp` headers adapt wlroots and generated layer-shell headers
 for C++ consumers. Keep the compatibility macros scoped to those includes.

@@ -15,7 +15,9 @@ enum class Setting {
     idle_minutes,
     allow_edge_drag,
     adaptive_sync,
-    tearing
+    tearing,
+    cursor_theme,
+    cursor_size
 };
 
 // toggle resolves against the active mode when the edit is applied. restore

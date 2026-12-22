@@ -348,12 +348,26 @@ if grim.found()
   )
 endif
 
+cairo = dependency('cairo', include_type: 'system')
+cursor_art = static_library(
+  'seaside-cursor-art', 'src/cursor_art.cpp',
+  dependencies: cairo, install: false,
+)
+# Writes the same artwork as an XCursor theme for applications.
+cursor_theme_tool = executable(
+  'seaside-cursor-theme', 'tools/cursor-theme.cpp',
+  include_directories: include_directories('src'),
+  dependencies: cairo, link_with: cursor_art, install: false,
+)
+meson.add_install_script(cursor_theme_tool,
+  get_option('prefix') / get_option('datadir') / 'icons' / 'Seaside')
+
 tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon, glib, systemd,
                     cpp.find_library('m')]
 tty_foundation = static_library(
-  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp'],
+  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp', 'src/cursor_theme.cpp'],
   include_directories: include_directories('src'),
-  dependencies: tty_dependencies, install: false,
+  dependencies: tty_dependencies, link_with: cursor_art, install: false,
 )
 
 # GCC's data-flow warnings differ between debug, -O2 and -O3. Exercise the DRM
@@ -375,6 +389,16 @@ cursor_layout_tests = executable(
 )
 test('part6-cursor-layout', cursor_layout_tests, suite: ['unit', 'part6'], timeout: 10,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '5.2,6.2,12.2b'},
+)
+
+cursor_theme_tests = executable(
+  'seaside-cursor-theme-tests', 'tests/unit/cursor_theme_test.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [gtest, wlroots, wayland_server], link_with: tty_foundation, install: false,
+)
+test('part6-cursor-theme', cursor_theme_tests, suite: ['unit', 'part6'], timeout: 20,
+  env: {'SEASIDE_CURSOR_THEME_TOOL': cursor_theme_tool.full_path(), 'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '5.2,12.2b'},
+  depends: cursor_theme_tool,
 )
 
 drm_mode_tests = executable(
@@ -709,7 +733,8 @@ seaside = executable(
   link_with: [core, tty_foundation, config_foundation, capture_foundation, session_foundation,
               desktop_foundation, ipc_foundation, idle_foundation, trace_foundation,
               automation_foundation],
-  link_depends: bridge_binary,
+  # Installation runs the cursor theme tool.
+  link_depends: [bridge_binary, cursor_theme_tool],
   install_rpath: '$ORIGIN' / fs.relative_to(get_option('prefix') / get_option('libdir') / 'seaside',
                                            get_option('prefix') / get_option('bindir')),
   install: true,

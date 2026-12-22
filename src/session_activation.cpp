@@ -128,6 +128,13 @@ ServiceReport call_error(BusError code, int native = 0) {
 }
 } // namespace
 
+namespace {
+std::string environment_or_empty(const char *name) {
+    const char *value = std::getenv(name);
+    return value ? value : "";
+}
+} // namespace
+
 struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
     struct Unit {
         std::string name;
@@ -142,6 +149,8 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
     std::array<Unit, lifetime_index + 1> units{};
     std::array<int, 2> pipe{-1, -1};
     std::string executable, display, authority;
+    std::string cursor_theme = environment_or_empty("XCURSOR_THEME");
+    std::string cursor_size = environment_or_empty("XCURSOR_SIZE");
     std::string wayland;
     std::string bus_address;
     std::array<std::string, xdg_keys.size()> xdg;
@@ -181,7 +190,8 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
         // Private unit names keep concurrent failed attempts from stopping each
         // other's processes. The bus names remain the official portal names.
         executable = std::filesystem::read_symlink("/proc/self/exe").string();
-        if (pipe2(pipe.data(), O_CLOEXEC) < 0) {
+        // A cursor update must never wait for the helper to read it.
+        if (pipe2(pipe.data(), O_CLOEXEC) < 0 || fcntl(pipe[1], F_SETFL, O_NONBLOCK) < 0) {
             return {ServiceFailure::internal_error, -errno};
         }
         std::uint64_t nonce = 0;
@@ -222,7 +232,6 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
 
     int append_lifetime(sd_bus_message *message) const {
         const auto *cmd = executable.c_str();
-        const auto *cursor_size = std::getenv("XCURSOR_SIZE");
         // systemd starts the portal units only after this helper has published
         // the session's environment. Pipe EOF also reaches it after SIGKILL.
         return sd_bus_message_append(
@@ -230,9 +239,9 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
             "notify", "CollectMode", "s", "inactive-or-failed", "Before", "as", 1, graphical_target,
             "StandardInputFileDescriptor", "h", pipe[0], "TimeoutStartUSec", "t",
             static_cast<std::uint64_t>(5'000'000), "TimeoutStopUSec", "t",
-            static_cast<std::uint64_t>(3'000'000), "ExecStart", "a(sasb)", 1, cmd, 6, cmd,
+            static_cast<std::uint64_t>(3'000'000), "ExecStart", "a(sasb)", 1, cmd, 7, cmd,
             "--activation-environment", wayland.c_str() + sizeof("WAYLAND_DISPLAY=") - 1,
-            display.c_str(), authority.c_str(), cursor_size ? cursor_size : "", 0, 0);
+            display.c_str(), authority.c_str(), cursor_theme.c_str(), cursor_size.c_str(), 0, 0);
     }
 
     int append_launch(sd_bus_message *message) const {
@@ -654,6 +663,18 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
         return ok;
     }
 
+    void set_cursor(std::string theme, std::string size) {
+        cursor_theme = std::move(theme);
+        cursor_size = std::move(size);
+        // The helper reads these after it published the values on its command
+        // line, so the last record always wins.
+        const auto record = cursor_theme + '\0' + cursor_size + '\0';
+        if (pipe[1] >= 0 &&
+            write(pipe[1], record.data(), record.size()) != static_cast<ssize_t>(record.size())) {
+            std::fputs("seaside: could not update the cursor for activated services\n", stderr);
+        }
+    }
+
     bool stop() noexcept {
         if (std::exchange(stopped, true)) {
             return true;
@@ -783,6 +804,7 @@ PortalActivation::recover(SessionBus &bus, Completion completion,
         }
         impl_->stopped = true; // Its units are already bound to the closed pipe.
         impl_.swap((*next)->impl_);
+        impl_->set_cursor((*next)->impl_->cursor_theme, (*next)->impl_->cursor_size);
         return {};
     }
     impl_->bus = &bus;
@@ -801,6 +823,12 @@ PortalActivation::recover(SessionBus &bus, Completion completion,
 
 std::string_view PortalActivation::gtk_owner() const noexcept {
     return impl_->units[1].owner;
+}
+
+void PortalActivation::set_cursor(std::string_view theme, int size) noexcept try {
+    impl_->set_cursor(std::string(theme), std::to_string(size));
+} catch (...) {
+    std::fputs("seaside: could not update the cursor for activated services\n", stderr);
 }
 
 void PortalActivation::replace_bus(SessionBus &replacement) noexcept {

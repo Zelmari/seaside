@@ -552,6 +552,27 @@ TEST(IpcProtocol, AdaptiveSyncSettingAcceptsModesAndToggle) {
     }
 }
 
+TEST(IpcSettings, CursorAcceptsANameAndASizeOrAuto) {
+    const auto decode = [](const char *setting, const IpcJson &value) {
+        return ipc::decode_setting_edit({{"setting", setting}, {"value", value}});
+    };
+    const auto theme = decode("cursor.theme", "Bibata Modern");
+    ASSERT_TRUE(theme);
+    EXPECT_EQ(theme->setting, Setting::cursor_theme);
+    EXPECT_EQ(std::get<std::string>(theme->value), "Bibata Modern");
+    const auto size = decode("cursor.size", 32U);
+    ASSERT_TRUE(size);
+    EXPECT_EQ(size->setting, Setting::cursor_size);
+    EXPECT_EQ(std::get<int>(size->value), 32);
+    const auto automatic = decode("cursor.size", "auto");
+    ASSERT_TRUE(automatic);
+    EXPECT_EQ(std::get<std::string>(automatic->value), "auto");
+    EXPECT_FALSE(decode("cursor.theme", 3));
+    for (const auto &value : {IpcJson(7U), IpcJson(129U), IpcJson("32"), IpcJson(nullptr)}) {
+        EXPECT_FALSE(decode("cursor.size", value)) << value.dump();
+    }
+}
+
 TEST(IpcSettings, TearingModeAcceptsOnlyTheThreeModes) {
     for (const auto *mode : {"off", "client", "always", "toggle"}) {
         const auto edit =
