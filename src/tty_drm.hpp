@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <string_view>
 
 struct timespec;
 struct wl_display;
@@ -16,8 +17,6 @@ struct wlr_renderer;
 struct wlr_surface;
 
 namespace seaside {
-
-inline constexpr int default_cursor_size = 16;
 
 struct DrmOutputSettings {
     wlr_output_mode *mode;
@@ -150,6 +149,8 @@ class TtyDrm final : public DrmOutputControl {
     bool absolute_delta(double x, double y, double &dx, double &dy) const noexcept;
     bool place_cursor(double x, double y) noexcept;
     bool set_cursor_visible(bool visible) noexcept;
+    // Takes effect at once. The name must be a usable theme or the built-in set.
+    bool set_cursor_theme(std::string_view theme, int size) noexcept;
     // A null shape restores the arrow. A null surface hides the cursor.
     bool set_cursor_shape(const char *shape) noexcept;
     bool set_cursor_surface(wlr_surface *surface, std::int32_t hotspot_x,

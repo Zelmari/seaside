@@ -365,9 +365,9 @@ meson.add_install_script(cursor_theme_tool,
 tty_dependencies = [wlroots, wayland_server, pixman, libdrm, libinput, xkbcommon, glib, systemd,
                     cpp.find_library('m')]
 tty_foundation = static_library(
-  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp'],
+  'seaside-tty-foundation', ['src/tty_drm.cpp', 'src/tty_input.cpp', 'src/text_input.cpp', 'src/cursor_layout.cpp', 'src/cursor_theme.cpp'],
   include_directories: include_directories('src'),
-  dependencies: tty_dependencies, install: false,
+  dependencies: tty_dependencies, link_with: cursor_art, install: false,
 )
 
 # GCC's data-flow warnings differ between debug, -O2 and -O3. Exercise the DRM
@@ -394,7 +394,7 @@ test('part6-cursor-layout', cursor_layout_tests, suite: ['unit', 'part6'], timeo
 cursor_theme_tests = executable(
   'seaside-cursor-theme-tests', 'tests/unit/cursor_theme_test.cpp',
   include_directories: include_directories('src'),
-  dependencies: [gtest, wlroots, wayland_server], link_with: cursor_art, install: false,
+  dependencies: [gtest, wlroots, wayland_server], link_with: tty_foundation, install: false,
 )
 test('part6-cursor-theme', cursor_theme_tests, suite: ['unit', 'part6'], timeout: 20,
   env: {'SEASIDE_CURSOR_THEME_TOOL': cursor_theme_tool.full_path(), 'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '5.2,12.2b'},

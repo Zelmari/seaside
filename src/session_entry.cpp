@@ -1,5 +1,6 @@
 #include "automation.hpp"
 #include "build_info.hpp"
+#include "cursor_theme.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
 #include "media_playback.hpp"

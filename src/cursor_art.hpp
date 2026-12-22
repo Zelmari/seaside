@@ -12,6 +12,8 @@ namespace seaside {
 
 inline constexpr char builtin_cursor_theme[] = "Seaside";
 inline constexpr int default_cursor_size = 24;
+inline constexpr int min_cursor_size = 8;
+inline constexpr int max_cursor_size = 128;
 
 // Premultiplied ARGB8888 in native byte order, without row padding.
 struct CursorImage {
