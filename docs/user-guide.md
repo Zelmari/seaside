@@ -680,7 +680,7 @@ menu and a dialog worked at scales 1, 1.5 and 2. SDL ignores a click within
 give every seat its own devices, otherwise X11 windows report
 `unsupported_client`.
 
-Shells such as Quickshell and Conch can use `query.settings`,
+Shells such as Quickshell and Minnow can use `query.settings`,
 `action.settings_update`, and the `settings.changed` event over the same local
 socket. Send `setting` and `value` with each update, and include `revision`
 to reject an update based on an older settings query. For an individual
