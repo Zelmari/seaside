@@ -13,6 +13,7 @@ struct WindowFlags {
     bool maximized;
     bool pinned;
     bool always_on_top;
+    bool attention;
 
     bool operator==(const WindowFlags &) const = default;
 };
@@ -76,11 +77,15 @@ class WindowManager final {
     std::optional<WindowId> focused_window() const noexcept { return focused_window_; }
     bool ordinary_focus_pair(WindowId previous) const;
     bool click(WindowId id);
+    // Shows the window first when its workspace or the scratchpad is hidden.
+    bool focus_window(WindowId id);
     bool focus_direction(Direction direction);
     bool cycle_focus(bool held);
     bool focus_cycle_active() const noexcept { return cycle_.has_value(); }
     void finish_focus_cycle();
     void record_seat_focus(std::optional<WindowId> id) noexcept;
+    // Keyboard focus or unmapping clears the request.
+    bool request_attention(WindowId id) noexcept;
 
     bool select_workspace(WorkspaceId id);
     bool move_to_workspace(WindowId id, WorkspaceId destination);
@@ -141,6 +146,7 @@ class WindowManager final {
         bool fullscreen = false;
         bool pinned = false;
         bool always_on_top = false;
+        bool attention = false;
     };
 
     struct FocusCycle {
@@ -163,6 +169,7 @@ class WindowManager final {
     };
 
     bool show_workspace(std::string_view output, WorkspaceId workspace);
+    bool show_scratchpad();
     WorkspaceId numbered_focus() const noexcept;
     bool reconcile_workspaces(WorkspaceId previous_workspace, bool scratchpad_focused);
     bool set_focused_output(std::string_view id);

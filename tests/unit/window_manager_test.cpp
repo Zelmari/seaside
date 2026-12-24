@@ -273,6 +273,166 @@ TEST(WindowManager, MovingAPinnedWindowFollowsAndFocusesItOverFullscreen) {
     EXPECT_FALSE(manager.view(pinned).visible);
 }
 
+TEST(WindowManager, FocusingAHiddenWindowShowsItsWorkspaceOnItsOwnOutput) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_TRUE(manager.select_workspace(3));
+    const auto parent = open_window(manager);
+    const auto dialog = open_window(manager, parent);
+    ASSERT_TRUE(manager.select_workspace(2));
+    const auto neighbour = open_window(manager);
+    ASSERT_TRUE(manager.select_workspace(8));
+    const auto other = open_window(manager);
+    ASSERT_FALSE(manager.view(parent).visible);
+
+    ASSERT_TRUE(manager.focus_window(parent));
+    EXPECT_EQ(manager.focused_output(), "left");
+    EXPECT_EQ(manager.focused_workspace(), 3U);
+    EXPECT_EQ(manager.focused_window(), parent);
+    EXPECT_TRUE(manager.view(parent).visible);
+    EXPECT_FALSE(manager.view(neighbour).visible);
+    EXPECT_EQ(manager.state().output("right")->shown, 8U);
+
+    // An already visible window changes no workspace.
+    ASSERT_TRUE(manager.focus_window(other));
+    EXPECT_EQ(manager.focused_output(), "right");
+    EXPECT_EQ(manager.focused_window(), other);
+    EXPECT_EQ(manager.state().output("left")->shown, 3U);
+
+    ASSERT_TRUE(manager.select_workspace(2));
+    ASSERT_TRUE(manager.focus_window(dialog));
+    EXPECT_EQ(manager.focused_workspace(), 3U);
+    EXPECT_EQ(manager.focused_window(), dialog);
+    EXPECT_TRUE(manager.state().valid());
+}
+
+TEST(WindowManager, FocusingAWindowCrossesTheScratchpadInBothDirections) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_TRUE(manager.select_workspace(3));
+    const auto normal = open_window(manager);
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    const auto scratch = open_window(manager);
+    const auto recent = open_window(manager);
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_FALSE(manager.view(scratch).visible);
+
+    ASSERT_TRUE(manager.focus_window(scratch));
+    EXPECT_EQ(manager.focused_output(), "left");
+    EXPECT_EQ(manager.focused_workspace(), scratchpad_workspace);
+    EXPECT_EQ(manager.focused_window(), scratch);
+    EXPECT_TRUE(manager.view(recent).visible);
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    EXPECT_EQ(manager.focused_workspace(), 3U);
+
+    ASSERT_TRUE(manager.focus_window(scratch));
+    ASSERT_TRUE(manager.focus_window(normal));
+    EXPECT_EQ(manager.focused_workspace(), 3U);
+    EXPECT_EQ(manager.focused_window(), normal);
+    EXPECT_FALSE(manager.view(scratch).visible);
+    // Leaving through a window still lets the next toggle open the scratchpad.
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    EXPECT_EQ(manager.focused_window(), scratch);
+    EXPECT_TRUE(manager.state().valid());
+}
+
+TEST(WindowManager, FocusingAPinnedWindowKeepsTheNumberedWorkspaceItFollows) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    const auto pinned = open_window(manager);
+    ASSERT_TRUE(manager.toggle_pin(pinned));
+    ASSERT_TRUE(manager.select_workspace(4));
+    const auto fullscreen = open_window(manager);
+    ASSERT_TRUE(manager.focus_window(pinned));
+    EXPECT_EQ(manager.focused_workspace(), 4U);
+
+    ASSERT_TRUE(manager.set_fullscreen(fullscreen, true));
+    ASSERT_TRUE(manager.click(fullscreen));
+    ASSERT_FALSE(manager.view(pinned).visible);
+    ASSERT_TRUE(manager.focus_window(pinned));
+    EXPECT_EQ(manager.focused_workspace(), 4U);
+    EXPECT_EQ(manager.focused_window(), pinned);
+    EXPECT_TRUE(manager.view(pinned).visible);
+    EXPECT_GT(manager.view(pinned).stacking, manager.view(fullscreen).stacking);
+
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    ASSERT_FALSE(manager.view(pinned).visible);
+    ASSERT_TRUE(manager.focus_window(pinned));
+    EXPECT_EQ(manager.focused_workspace(), 4U);
+    EXPECT_EQ(manager.focused_window(), pinned);
+
+    // A fullscreen pinned window appears only on its home workspace.
+    ASSERT_TRUE(manager.set_fullscreen(pinned, true));
+    ASSERT_TRUE(manager.select_workspace(5));
+    ASSERT_TRUE(manager.focus_window(pinned));
+    EXPECT_EQ(manager.focused_workspace(), manager.state().window(pinned)->home_workspace);
+    EXPECT_EQ(manager.focused_window(), pinned);
+    EXPECT_TRUE(manager.view(pinned).visible);
+    EXPECT_TRUE(manager.state().valid());
+}
+
+TEST(WindowManager, FocusingAWindowRaisesItOverFullscreenAndOtherFloats) {
+    WindowManager manager(false);
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    const auto first = open_window(manager);
+    const auto second = open_window(manager);
+    ASSERT_GT(manager.view(second).stacking, manager.view(first).stacking);
+    ASSERT_TRUE(manager.focus_window(first));
+    EXPECT_GT(manager.view(first).stacking, manager.view(second).stacking);
+
+    ASSERT_TRUE(manager.set_fullscreen(second, true));
+    ASSERT_TRUE(manager.click(second));
+    ASSERT_FALSE(manager.click(first));
+    ASSERT_TRUE(manager.focus_window(first));
+    EXPECT_EQ(manager.focused_window(), first);
+    EXPECT_TRUE(manager.view(first).visible);
+    EXPECT_GT(manager.view(first).stacking, manager.view(second).stacking);
+}
+
+TEST(WindowManager, FocusingAWindowEndsAHeldCycleAndRejectsUnavailableWindows) {
+    WindowManager manager;
+    EXPECT_FALSE(manager.focus_window(1));
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    const auto first = open_window(manager);
+    const auto second = open_window(manager);
+    const auto third = open_window(manager);
+    ASSERT_TRUE(manager.cycle_focus(true));
+    ASSERT_TRUE(manager.focus_cycle_active());
+    ASSERT_TRUE(manager.focus_window(first));
+    EXPECT_FALSE(manager.focus_cycle_active());
+    EXPECT_EQ(manager.focused_window(), first);
+
+    ASSERT_TRUE(manager.unmap_window(third));
+    EXPECT_FALSE(manager.focus_window(third));
+    EXPECT_FALSE(manager.focus_window(9999));
+    EXPECT_EQ(manager.focused_window(), first);
+    ASSERT_TRUE(manager.remove_output("left"));
+    EXPECT_FALSE(manager.focus_window(second));
+    EXPECT_TRUE(manager.state().valid());
+}
+
+TEST(WindowManager, RemembersAttentionUntilTheWindowIsFocusedOrUnmapped) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    const auto first = open_window(manager);
+    const auto second = open_window(manager);
+    const auto third = open_window(manager);
+    ASSERT_TRUE(manager.request_attention(first));
+    ASSERT_TRUE(manager.request_attention(second));
+    EXPECT_TRUE(manager.window_flags(first).attention);
+    ASSERT_TRUE(manager.focus_window(second));
+    EXPECT_TRUE(manager.window_flags(first).attention);
+    EXPECT_FALSE(manager.window_flags(second).attention);
+    ASSERT_TRUE(manager.unmap_window(first));
+    EXPECT_FALSE(manager.window_flags(first).attention);
+    EXPECT_FALSE(manager.request_attention(first));
+    EXPECT_FALSE(manager.request_attention(9999));
+    EXPECT_FALSE(manager.window_flags(third).attention);
+}
+
 TEST(WindowManager, BackgroundMapDoesNotStealFocusAndRemapRetainsIdentity) {
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left, true));

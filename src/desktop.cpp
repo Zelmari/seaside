@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <linux/input-event-codes.h>
+#include <tuple>
 #include <utility>
 #include <wayland-server-core.h>
 
@@ -822,8 +823,11 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         break;
     case SEASIDE_WINDOW_ATTENTION_REQUESTED:
         if (const auto *window = windows_.state().window(event.id);
-            !launch && attention_ && window && window->mapped && keyboard_window_ != event.id) {
-            attention_(event.id, window->home_workspace);
+            !launch && window && window->mapped && keyboard_window_ != event.id) {
+            windows_.request_attention(event.id);
+            if (attention_) {
+                attention_(event.id, window->home_workspace);
+            }
         }
         return 0;
     case SEASIDE_WINDOW_FULLSCREEN_REQUESTED:
@@ -1094,6 +1098,35 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         project_window(subject, resized != 0, resized && !had_drag && !focus_changed);
     }
     return changed;
+} catch (...) {
+    failed_ = true;
+    return std::unexpected(DesktopActionError::invalid_state);
+}
+
+std::expected<bool, DesktopActionError> Desktop::focus_window(WindowId id) noexcept try {
+    const auto *window = windows_.state().window(id);
+    if (!window) {
+        return std::unexpected(DesktopActionError::not_found);
+    }
+    if (!window->mapped) {
+        return std::unexpected(DesktopActionError::invalid_state);
+    }
+    const auto focus = [this] {
+        return std::tuple{windows_.focused_window(), windows_.focused_output(),
+                          windows_.focused_workspace(), keyboard_window_};
+    };
+    const auto previous = focus();
+    finish_focus_cycle();
+    const bool restore_drag = discard_drag();
+    if (!windows_.focus_window(id)) {
+        if (restore_drag) {
+            project();
+        }
+        return std::unexpected(DesktopActionError::invalid_state);
+    }
+    scene_.select_layer(nullptr);
+    project_window(id);
+    return focus() != previous;
 } catch (...) {
     failed_ = true;
     return std::unexpected(DesktopActionError::invalid_state);

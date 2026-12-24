@@ -498,13 +498,17 @@ bool WindowManager::toggle_scratchpad() {
         }
         return true;
     }
-    const auto previous = state_.output(primary)->shown;
-    if (!previous || !state_.show_scratchpad(primary)) {
+    return show_scratchpad() && focus_on_output(primary, true);
+}
+
+bool WindowManager::show_scratchpad() {
+    const auto previous = state_.output(*primary_output_)->shown;
+    if (!previous || !state_.show_scratchpad(*primary_output_)) {
         return false;
     }
     scratchpad_restore_ = previous;
     update_layout_area(scratchpad_workspace);
-    return focus_on_output(primary, true);
+    return true;
 }
 
 std::optional<WindowId> WindowManager::create_window(std::optional<WindowId> parent,
@@ -617,6 +621,7 @@ bool WindowManager::unmap_window(WindowId id) {
     window.fullscreen = false;
     window.pinned = false;
     window.always_on_top = false;
+    window.attention = false;
     (void)state_.set_tiling_override(id, {});
     if (focused_window_ == id || (focused_window_ && !is_visible(*focused_window_))) {
         restore_after_removal(preferred, workspace);
@@ -998,8 +1003,8 @@ WindowFlags WindowManager::window_flags(WindowId id) const {
         return {};
     }
     const auto &window = found->second;
-    return {is_tiled(id, window), window.fullscreen, window.maximized, window.pinned,
-            window.always_on_top};
+    return {is_tiled(id, window), window.fullscreen,    window.maximized,
+            window.pinned,        window.always_on_top, window.attention};
 }
 
 WindowView WindowManager::view(WindowId id) const {
@@ -1097,6 +1102,9 @@ void WindowManager::promote_seat_focus() noexcept {
 }
 
 void WindowManager::record_seat_focus(std::optional<WindowId> id) noexcept {
+    if (const auto found = id ? windows_.find(*id) : windows_.end(); found != windows_.end()) {
+        found->second.attention = false;
+    }
     if (seat_focus_window_ != id) {
         seat_focus_window_ = id;
         if (!cycle_) {
@@ -1174,6 +1182,51 @@ bool WindowManager::click(WindowId id) {
     finish_focus_cycle();
     set_focused_output(output);
     auto &window = windows_.at(id);
+    if (focused_window_ == id && !is_tiled(id, window)) {
+        raise_subtree(id);
+    }
+    set_focus(id);
+    return true;
+}
+
+bool WindowManager::request_attention(WindowId id) noexcept {
+    const auto *entry = state_.window(id);
+    if (!entry || !entry->mapped) {
+        return false;
+    }
+    windows_.at(id).attention = true;
+    return true;
+}
+
+bool WindowManager::focus_window(WindowId id) {
+    const auto *entry = state_.window(id);
+    const auto output = window_output(id);
+    if (!entry || !entry->mapped || !output) {
+        return false;
+    }
+    finish_focus_cycle();
+    const auto shown = state_.output(*output)->shown;
+    const auto &window = windows_.at(id);
+    // A pinned window follows whichever numbered workspace its output shows.
+    const bool follows_output = is_pinned(id) && !window.fullscreen;
+    if (shown != entry->home_workspace && (!follows_output || shown == scratchpad_workspace)) {
+        cancel_active_move();
+        const auto workspace =
+            follows_output && scratchpad_restore_ ? *scratchpad_restore_ : entry->home_workspace;
+        if (workspace == scratchpad_workspace ? !show_scratchpad()
+                                              : !show_workspace(*output, workspace)) {
+            return false;
+        }
+    }
+    if (!set_focused_output(*output)) {
+        return false;
+    }
+    // Focus reveals a pinned window that a fullscreen client currently hides.
+    // A tile that no longer fits its workspace cannot be shown.
+    if (!is_pinned(id) && !is_visible(id)) {
+        restore_focus();
+        return true;
+    }
     if (focused_window_ == id && !is_tiled(id, window)) {
         raise_subtree(id);
     }

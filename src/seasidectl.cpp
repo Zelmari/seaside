@@ -34,6 +34,7 @@ constexpr std::string_view usage =
     "       seasidectl scratchpad toggle\n"
     "       seasidectl window toggle-tiling|toggle-pin|toggle-maximize|toggle-fullscreen|close\n"
     "       seasidectl window toggle-always-on-top [ID]\n"
+    "       seasidectl window focus ID\n"
     "       seasidectl window move|swap DIR\n"
     "       seasidectl window resize DIR [DELTA]\n"
     "       seasidectl window to-workspace ID | to-scratchpad\n"
@@ -103,6 +104,9 @@ std::optional<Command> window_command(Args args) {
         std::string_view(args[2]) == "--workspace") {
         return Command{"action.window_move_background",
                        {{"window_id", integer(args[1])}, {"workspace_id", integer(args[3])}}};
+    }
+    if (args.size() == 2 && operation == "focus") {
+        return Command{"action.window_focus", IpcJson{{"window_id", integer(args[1])}}};
     }
     if (args.size() == 2 && operation == "icon") {
         return Command{"query.window_icon", IpcJson{{"window_id", integer(args[1])}}};

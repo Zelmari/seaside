@@ -396,6 +396,31 @@ TEST(Part5WindowManager, LeavingMaximizeRestoresFocusWhenTileNoLongerFits) {
     EXPECT_EQ(windows.focused_window(), first);
 }
 
+TEST(Part5WindowManager, FocusingAWindowRevealsItsTileAndSkipsOneThatDoesNotFit) {
+    WindowManager scrolling(layout_config(Layout::scrolling));
+    ASSERT_TRUE(scrolling.add_output("main", output, output));
+    const auto column = open(scrolling);
+    open(scrolling);
+    open(scrolling);
+    open(scrolling);
+    ASSERT_LT(scrolling.view(column).geometry.x, 0);
+    ASSERT_TRUE(scrolling.focus_window(column));
+    EXPECT_EQ(scrolling.focused_window(), column);
+    EXPECT_GE(scrolling.view(column).geometry.x, 0);
+
+    WindowManager windows(layout_config());
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const auto first = open(windows);
+    const auto second = open(windows);
+    constexpr WindowRect tiny{0, 0, 1, 1};
+    ASSERT_TRUE(windows.update_output("main", tiny, tiny));
+    ASSERT_TRUE(windows.select_workspace(2));
+    ASSERT_TRUE(windows.focus_window(second));
+    EXPECT_EQ(windows.focused_workspace(), 1U);
+    EXPECT_FALSE(windows.view(second).visible);
+    EXPECT_EQ(windows.focused_window(), first);
+}
+
 TEST(Part5WindowManager, RestoringAParentRevealsItsFocusedDialog) {
     WindowManager windows(layout_config(Layout::scrolling));
     ASSERT_TRUE(windows.add_output("main", output, output));

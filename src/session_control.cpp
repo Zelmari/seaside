@@ -240,7 +240,8 @@ IpcJson SessionControl::PublishedWindow::json() const {
                                                {"fullscreen", flags.fullscreen},
                                                {"maximized", flags.maximized},
                                                {"pinned", flags.pinned},
-                                               {"always_on_top", flags.always_on_top}});
+                                               {"always_on_top", flags.always_on_top},
+                                               {"attention", flags.attention}});
 }
 
 IpcJson SessionControl::windows() const {
