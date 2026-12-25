@@ -172,7 +172,15 @@ def show(windows):
 
 
 seaside = Seaside()
-seaside.request("events.subscribe")
+seaside.request(
+    "events.subscribe",
+    events=[
+        "window.mapped",
+        "window.unmapped",
+        "window.destroyed",
+        "window.metadata_changed",
+    ],
+)
 reply = seaside.request("query.windows")
 windows = {row["id"]: row for row in reply["result"]["windows"]}
 show(windows)
@@ -182,16 +190,15 @@ while True:
     if event["seq"] <= reply["seq"]:
         continue  # the query already included this change
     name, data = event["event"], event["data"]
+    window_id = data["window_id"]
     if name == "window.mapped":
-        # A window opened. Ask for the list again to get its title.
-        reply = seaside.request("query.windows")
-        windows = {row["id"]: row for row in reply["result"]["windows"]}
-    elif name == "window.unmapped" and data["window_id"] in windows:
-        windows[data["window_id"]]["mapped"] = False
+        windows[window_id] = data
     elif name == "window.destroyed":
-        windows.pop(data["window_id"], None)
-    else:
-        continue
+        windows.pop(window_id, None)
+    elif name == "window.unmapped" and window_id in windows:
+        windows[window_id]["mapped"] = False
+    elif name == "window.metadata_changed" and window_id in windows:
+        windows[window_id].update(data)
     show(windows)
 ```
 
@@ -344,6 +351,39 @@ Each audio entry has `requested`, the configured device name or `auto`,
         "application/xhtml+xml":"firefox.desktop"},
       "message":null},
     "open_with":{}}}}
+```
+
+### `query.version`
+
+Tells which Seaside is running and what its socket can do.
+
+No parameters. Command: `seasidectl version`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | string | The version of the running session |
+| `revision` | string | The Git commit it was built from, or `unknown` |
+| `protocol` | integer | The protocol version, `1`, to send as `v` |
+| `methods` | array of strings | Every method this session knows |
+| `events` | array of strings | Every event this session can send |
+
+A script that should also work with other versions of Seaside can look for a
+name in `methods` or `events` before using it. Versions that do not have this
+method yet answer with `unknown_method`.
+
+```json
+{"v":1,"id":15,"method":"query.version","params":{}}
+```
+
+This reply is shortened to two methods and two events.
+
+```json
+{"v":1,"id":15,"seq":57,"ok":true,"result":{
+  "version":"2.2.1",
+  "revision":"5ce98c9f4b1f0c5d3a7e2b8c6d9f0a1b2c3d4e5f",
+  "protocol":1,
+  "methods":["query.status","query.version"],
+  "events":["window.mapped","window.unmapped"]}}
 ```
 
 ### `query.config`
@@ -590,6 +630,9 @@ No parameters. Command: `seasidectl windows`
 | `windows[].icon_name` | string or null | The icon's name in the icon theme, if the app set one, at most 255 bytes |
 | `windows[].has_icon_bitmap` | boolean | Whether the app supplied a picture. Get it with [`query.window_icon`](#querywindow_icon). |
 | `windows[].workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
+| `windows[].output_id` | string or null | The monitor its workspace belongs to, also while the workspace is hidden. Null without a monitor. |
+| `windows[].identifier` | string or null | The ID the same window has in the `ext_foreign_toplevel_list_v1` Wayland protocol, for live thumbnails. Null while it is not mapped. |
+| `windows[].sandbox` | object or null | The sandbox the app runs in, see below. Null if none is known. |
 | `windows[].mapped` | boolean | Whether the window has something to show |
 | `windows[].floating` | boolean | Whether it is outside the tiling layout |
 | `windows[].fullscreen` | boolean | Whether it is fullscreen |
@@ -597,6 +640,12 @@ No parameters. Command: `seasidectl windows`
 | `windows[].pinned` | boolean | Whether it stays visible on every workspace of its monitor |
 | `windows[].always_on_top` | boolean | Whether it stays above other windows |
 | `windows[].attention` | boolean | Whether the app asked for attention and you have not looked yet |
+
+`sandbox` has two fields: `engine`, such as `org.flatpak`, and `app_id`, the
+name the sandbox knows the app by. The sandbox sets them, so the app cannot fake
+them, unlike the `app_id` of the window. A null `sandbox` does not prove that an
+app is not sandboxed. A sandboxed app that connects over X11 is not recognised,
+for example.
 
 ```json
 {"v":1,"id":7,"method":"query.windows","params":{}}
@@ -610,6 +659,9 @@ No parameters. Command: `seasidectl windows`
   "icon_name":null,
   "has_icon_bitmap":false,
   "workspace_id":2,
+  "output_id":"out-1",
+  "identifier":"3f2a9c51d07be84692ac04be71d5f038",
+  "sandbox":{"engine":"org.flatpak","app_id":"org.example.Editor"},
   "mapped":true,
   "floating":false,
   "fullscreen":false,
@@ -664,7 +716,7 @@ picture as a PNG file.
 |---|---|---|
 | `window_id` | integer | The window ID |
 | `display` | string | Path of the Wayland socket to connect to |
-| `identifier` | string | The window's ID in the `ext_foreign_toplevel_list_v1` protocol |
+| `identifier` | string | The window's ID in the `ext_foreign_toplevel_list_v1` protocol, as in [`query.windows`](#querywindows) |
 | `frame_id` | integer | Number of the current capture geometry. It changes when the size or position of the content changes and when the window is mapped again. [Automation](#automation) asks for it. |
 | `surface_x`, `surface_y` | integer | Top left corner of the captured area within the window's main surface, in logical pixels |
 | `surface_width`, `surface_height` | integer | Size of the captured area, in logical pixels |
@@ -1695,18 +1747,29 @@ gets no events for what already exists, so
 
 Starts sending events on this connection, until it closes.
 
-No parameters. Command: `seasidectl events` prints events until you stop it.
+| Parameter | Required | Value |
+|---|---|---|
+| `events` | no | array of event names, at least one. Without it, all events are sent. |
+
+Command: `seasidectl events [NAME...]` prints events until you stop it.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `subscribed` | boolean | Always true |
+
+Name only the events you need, and Seaside does not wake your program for the
+others. A name that does not exist fails with `invalid_args`. Subscribing again
+on the same connection replaces the earlier choice.
+
+`seq` counts every event, also those you did not ask for. A gap between two
+numbers is normal and does not mean that something was lost.
 
 The reply comes before the first event. You can keep sending requests on the
 same connection. Replies and events are then mixed, so look at each line: events
 have an `event` field and replies have an `id`.
 
 ```json
-{"v":1,"id":51,"method":"events.subscribe","params":{}}
+{"v":1,"id":51,"method":"events.subscribe","params":{"events":["window.focused","workspace.changed"]}}
 ```
 
 ```json
@@ -1720,12 +1783,28 @@ A window has appeared, possibly on a hidden workspace.
 | Field | Type | Meaning |
 |---|---|---|
 | `window_id` | integer | The window ID |
-| `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
+| all others | | The whole row of the window in [`query.windows`](#querywindows), without `id` |
 
 The same window can appear and disappear several times.
 
 ```json
-{"v":1,"event":"window.mapped","seq":58,"data":{"window_id":13,"workspace_id":2}}
+{"v":1,"event":"window.mapped","seq":58,"data":{
+  "window_id":13,
+  "title":"build",
+  "app_id":"foot",
+  "icon_name":null,
+  "has_icon_bitmap":false,
+  "workspace_id":2,
+  "output_id":"out-1",
+  "identifier":"a81c5d2e90f3476bb1d0e6427fc83915",
+  "sandbox":null,
+  "mapped":true,
+  "floating":false,
+  "fullscreen":false,
+  "maximized":false,
+  "pinned":false,
+  "always_on_top":false,
+  "attention":false}}
 ```
 
 ### `window.unmapped`
@@ -1765,6 +1844,7 @@ A window has moved to another workspace, or one of its states has changed.
 |---|---|---|
 | `window_id` | integer | The window ID |
 | `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
+| `output_id` | string or null | As in [`query.windows`](#querywindows) |
 | `mapped` | boolean | As in [`query.windows`](#querywindows) |
 | `floating` | boolean | As in [`query.windows`](#querywindows) |
 | `fullscreen` | boolean | As in [`query.windows`](#querywindows) |
@@ -1773,12 +1853,37 @@ A window has moved to another workspace, or one of its states has changed.
 | `always_on_top` | boolean | As in [`query.windows`](#querywindows) |
 | `attention` | boolean | As in [`query.windows`](#querywindows) |
 
-All fields are always present, not only the changed ones.
+All fields are always present, not only the changed ones. A new title or icon is
+reported by [`window.metadata_changed`](#windowmetadata_changed).
 
 ```json
 {"v":1,"event":"window.changed","seq":61,"data":{
-  "window_id":12,"workspace_id":3,"mapped":true,"floating":true,"fullscreen":false,
+  "window_id":12,"workspace_id":3,"output_id":"out-1","mapped":true,"floating":true,"fullscreen":false,
   "maximized":false,"pinned":false,"always_on_top":false,"attention":false}}
+```
+
+### `window.metadata_changed`
+
+A window has a new title, app name or icon.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window_id` | integer | The window ID |
+| `title` | string | As in [`query.windows`](#querywindows) |
+| `app_id` | string | As in [`query.windows`](#querywindows) |
+| `icon_name` | string or null | As in [`query.windows`](#querywindows) |
+| `has_icon_bitmap` | boolean | As in [`query.windows`](#querywindows). If it is true, ask for [`query.window_icon`](#querywindow_icon) again, because the picture may be new. |
+
+All fields are always present. This is only sent while the window is mapped.
+
+Some apps change their title many times a second.
+The first change is reported at once, and then at most ten a second for each
+window. The last one is always reported.
+
+```json
+{"v":1,"event":"window.metadata_changed","seq":62,"data":{
+  "window_id":12,"title":"notes.txt (changed)","app_id":"org.example.Editor",
+  "icon_name":null,"has_icon_bitmap":false}}
 ```
 
 ### `window.focused`
@@ -1795,7 +1900,7 @@ changed.
 The fields are those of [`query.focus`](#queryfocus).
 
 ```json
-{"v":1,"event":"window.focused","seq":62,"data":{"window_id":12,"output_id":"out-1","workspace_id":3}}
+{"v":1,"event":"window.focused","seq":63,"data":{"window_id":12,"output_id":"out-1","workspace_id":3}}
 ```
 
 ### `window.attention`
@@ -1812,7 +1917,7 @@ This is sent for each request. The window's `attention` state only changes with
 the first one, which `window.changed` reports.
 
 ```json
-{"v":1,"event":"window.attention","seq":63,"data":{"window_id":13,"workspace_id":4}}
+{"v":1,"event":"window.attention","seq":64,"data":{"window_id":13,"workspace_id":4}}
 ```
 
 ### `workspace.changed`
@@ -1829,7 +1934,7 @@ Switching workspaces sends two of these, one for the old workspace and one for
 the new. Which workspace is active is in `window.focused`.
 
 ```json
-{"v":1,"event":"workspace.changed","seq":64,"data":{"workspace_id":3,"output_id":"out-1","visible":true}}
+{"v":1,"event":"workspace.changed","seq":65,"data":{"workspace_id":3,"output_id":"out-1","visible":true}}
 ```
 
 ### `output.changed`
@@ -1850,7 +1955,7 @@ sync state changes. Those are not in the event, so ask for
 [`query.outputs`](#queryoutputs).
 
 ```json
-{"v":1,"event":"output.changed","seq":65,"data":{
+{"v":1,"event":"output.changed","seq":66,"data":{
   "output_id":"out-1","connected":true,"enabled":true,"primary":true,"power_state":"awake"}}
 ```
 
@@ -1866,7 +1971,7 @@ This is sent for changes through the socket and for edits to the file. Ask for
 [`query.settings`](#querysettings) to see the new values.
 
 ```json
-{"v":1,"event":"settings.changed","seq":66,"data":{"revision":6}}
+{"v":1,"event":"settings.changed","seq":67,"data":{"revision":6}}
 ```
 
 ### `settings.effective_changed`
@@ -1883,7 +1988,7 @@ The two `applications` events are also sent after every `settings.changed`, once
 the default apps have been checked, even if nothing is different.
 
 ```json
-{"v":1,"event":"settings.effective_changed","seq":67,"data":{
+{"v":1,"event":"settings.effective_changed","seq":68,"data":{
   "setting":"power.profile",
   "status":{"requested":"balanced","effective":"saver",
     "available":["saver","balanced","performance"],"state":"changed-externally"}}}
@@ -1903,7 +2008,7 @@ configuration stays in effect.
 [`query.config`](#queryconfig) also names the setting.
 
 ```json
-{"v":1,"event":"config.error","seq":68,"data":{
+{"v":1,"event":"config.error","seq":69,"data":{
   "path":"/home/sam/.config/seaside/config.toml","message":"Expected an integer","line":14}}
 ```
 
@@ -1918,7 +2023,7 @@ The configuration file is valid again after a `config.error`.
 `settings.changed` follows.
 
 ```json
-{"v":1,"event":"config.recovered","seq":69,"data":{"source":"user"}}
+{"v":1,"event":"config.recovered","seq":70,"data":{"source":"user"}}
 ```
 
 ### `integration.failed`
@@ -1931,7 +2036,7 @@ A service that Seaside works with is not available.
 | `message` | string | The reason, one of those listed in `query.status` |
 
 ```json
-{"v":1,"event":"integration.failed","seq":70,"data":{"name":"pipewire","message":"disconnected"}}
+{"v":1,"event":"integration.failed","seq":71,"data":{"name":"pipewire","message":"disconnected"}}
 ```
 
 ### `integration.recovered`
@@ -1943,5 +2048,5 @@ A service is available again after an `integration.failed`.
 | `name` | string | The integration |
 
 ```json
-{"v":1,"event":"integration.recovered","seq":71,"data":{"name":"pipewire"}}
+{"v":1,"event":"integration.recovered","seq":72,"data":{"name":"pipewire"}}
 ```
