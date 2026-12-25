@@ -15,6 +15,7 @@
 #include <string.h>
 #include <time.h>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -36,6 +37,7 @@ extern "C" {
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/util/region.h>
 }
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -72,6 +74,7 @@ struct TtyInputState {
     uint32_t gesture_button;
     bool gesture_released;
     bool attached;
+    bool locked;
     bool focus_cycle;
     uint8_t modifiers;
     size_t consumed_button_count;
@@ -100,7 +103,9 @@ struct TtyInputState {
     int32_t cursor_hotspot_x, cursor_hotspot_y;
     struct wl_listener pointer_grab_begin;
     struct wl_listener pointer_grab_end;
+    struct wl_listener keyboard_grab_begin;
     struct wl_listener keyboard_grab_end;
+    struct wl_listener keyboard_focus_change;
     struct wl_listener request_selection;
     struct wl_listener request_primary_selection;
     struct wl_listener request_drag;
@@ -138,8 +143,10 @@ struct tty_device {
     struct wlr_keyboard *keyboard;
     struct libinput_device *pointer_device;
     bool invert_axis;
+    bool held_buttons[KEY_CNT];
     bool consumed_buttons[KEY_CNT];
-    bool suppressed_drag_buttons[KEY_CNT];
+    // The next release belongs to nobody, and so do presses until then.
+    bool suppressed_buttons[KEY_CNT];
     bool drag_release_pending;
     uint32_t drag_release_button, drag_release_time;
     bool direct_key;
@@ -147,6 +154,13 @@ struct tty_device {
 static_assert(std::is_standard_layout_v<tty_device>);
 
 static void refresh_pointer_focus(TtyInputState *input) noexcept;
+
+// While locked, only these surfaces can have the pointer or the keyboard. A lock
+// that was refused has none: wlroots leaves its surfaces without a role object.
+static bool accepts_input(const TtyInputState *input, struct wlr_surface *surface) {
+    return !input->locked || !surface ||
+           wlr_session_lock_surface_v1_try_from_wlr_surface(wlr_surface_get_root_surface(surface));
+}
 
 static void flush_input_clients(void *data) noexcept {
     auto *input = static_cast<TtyInputState *>(data);
@@ -724,6 +738,17 @@ static void handle_pointer_focus_change(struct wl_listener *listener, void *data
     if (input->constraint && input->constraint->surface != event->new_surface) {
         leave_constraint(input, true);
     }
+    if (!accepts_input(input, event->new_surface)) {
+        wlr_seat_pointer_clear_focus(input->seat);
+    }
+}
+
+static void handle_keyboard_focus_change(struct wl_listener *listener, void *data) noexcept {
+    TtyInputState *input = wl_container_of(listener, input, keyboard_focus_change);
+    auto *event = static_cast<const wlr_seat_keyboard_focus_change_event *>(data);
+    if (!accepts_input(input, event->new_surface)) {
+        wlr_seat_keyboard_clear_focus(input->seat);
+    }
 }
 
 static void handle_new_constraint(struct wl_listener *listener, void *data) noexcept {
@@ -814,7 +839,15 @@ static void set_keyboard_focus(TtyInputState *input, wlr_surface *surface) noexc
 }
 
 void TtyInput::set_focus(wlr_surface *surface) noexcept {
-    set_keyboard_focus(state_.get(), surface);
+    if (!state_->locked) {
+        set_keyboard_focus(state_.get(), surface);
+    }
+}
+
+void TtyInput::set_lock_focus(wlr_surface *surface) noexcept {
+    if (state_->locked && accepts_input(state_.get(), surface)) {
+        set_keyboard_focus(state_.get(), surface);
+    }
 }
 
 static void handle_focus_destroy(struct wl_listener *listener, void *data) noexcept {
@@ -977,7 +1010,8 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
     }
     if (!input->constraint) {
         target.surface = implicit_grab ? seat->pointer_state.focused_surface : nullptr;
-        if ((!implicit_grab || target.surface) && !input->observer->pointer_target(target)) {
+        if (((!implicit_grab || target.surface) && !input->observer->pointer_target(target)) ||
+            !accepts_input(input, target.surface)) {
             target = TtyPointerTarget{};
         }
     }
@@ -1057,7 +1091,20 @@ void TtyInput::set_focus_cycle(bool active, bool committed) noexcept {
 static void handle_pointer_grab_begin(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     TtyInputState *input = wl_container_of(listener, input, pointer_grab_begin);
+    if (input->locked) {
+        // A hidden app opened a menu. Its grab would choose who gets input.
+        wlr_seat_pointer_end_grab(input->seat);
+        return;
+    }
     refresh_constraint(input);
+}
+
+static void handle_keyboard_grab_begin(struct wl_listener *listener, void *data) noexcept {
+    (void)data;
+    TtyInputState *input = wl_container_of(listener, input, keyboard_grab_begin);
+    if (input->locked) {
+        wlr_seat_keyboard_end_grab(input->seat);
+    }
 }
 
 static void handle_pointer_grab_end(struct wl_listener *listener, void *data) noexcept {
@@ -1114,7 +1161,7 @@ static void handle_drag_request(struct wl_listener *listener, void *data) noexce
     struct wlr_seat *seat = input->seat;
     const bool unused_source =
         drag->source && drag->source != seat->selection_source && drag->source != seat->drag_source;
-    if (event->origin && input->pointer_grab_device && !input->constraint &&
+    if (!input->locked && event->origin && input->pointer_grab_device && !input->constraint &&
         !wlr_seat_pointer_has_grab(seat) && !wlr_seat_keyboard_has_grab(seat) &&
         wlr_seat_validate_pointer_grab_serial(seat, event->origin, event->serial) &&
         seat->pointer_state.buttons[0].n_pressed == 1 && (!drag->source || unused_source)) {
@@ -1281,13 +1328,16 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) noex
     if (pressed) {
         input->observer->input_activity(true);
     }
-    if (button < KEY_CNT && device->suppressed_drag_buttons[button]) {
-        device->suppressed_drag_buttons[button] = pressed;
+    if (button < KEY_CNT) {
+        device->held_buttons[button] = pressed;
+    }
+    if (button < KEY_CNT && device->suppressed_buttons[button]) {
+        device->suppressed_buttons[button] = pressed;
         return;
     }
     if (seat->drag && (pressed || device != input->pointer_grab_device)) {
         if (pressed && button < KEY_CNT) {
-            device->suppressed_drag_buttons[button] = true;
+            device->suppressed_buttons[button] = true;
         }
         return;
     }
@@ -1328,8 +1378,8 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) noex
     struct wlr_surface *hovered = seat->pointer_state.focused_surface;
     struct wlr_surface *root = hovered ? wlr_surface_get_root_surface(hovered) : nullptr;
     const bool input_popup = root && wlr_input_popup_surface_v2_try_from_wlr_surface(root);
-    if (input->options.pointer_targets && !wlr_seat_pointer_has_grab(seat) && !input->constraint &&
-        !input_popup && (seat->pointer_state.button_count == 0 || !pressed)) {
+    if (input->options.pointer_targets && !input->locked && !wlr_seat_pointer_has_grab(seat) &&
+        !input->constraint && !input_popup && (seat->pointer_state.button_count == 0 || !pressed)) {
         // The desktop may change focus before reporting that the press started a drag.
         input->dispatching_button_press = pressed;
         const bool consumed =
@@ -1355,6 +1405,83 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) noex
     if (!pressed && seat->pointer_state.button_count == 0) {
         update_pointer_target(input, event->time_msec, true);
     }
+}
+
+// Whatever is held down changes owner here. Neither side may see the release, or
+// the desktop would get the Enter that sent the password.
+static void drop_held_input(TtyInputState *input) {
+    struct wlr_seat *seat = input->seat;
+    cancel_seat_drag(seat);
+    wlr_seat_pointer_end_grab(seat);
+    wlr_seat_keyboard_end_grab(seat);
+    leave_constraint(input, true, false);
+    cancel_hint_refresh(input);
+    input->restore_fullscreen_lock = nullptr;
+    input->focus_cycle = false;
+
+    // Without a focused client, wlroots only counts these releases.
+    wlr_seat_pointer_clear_focus(seat);
+    while (seat->pointer_state.button_count > 0) {
+        wlr_seat_pointer_notify_button(seat, monotonic_msec(),
+                                       seat->pointer_state.buttons[0].button,
+                                       WL_POINTER_BUTTON_STATE_RELEASED);
+    }
+    struct tty_device *device;
+    wl_list_for_each(device, &input->devices, link) {
+        for (size_t button = 0; button < KEY_CNT; ++button) {
+            device->suppressed_buttons[button] = device->held_buttons[button];
+            device->consumed_buttons[button] = false;
+        }
+        device->drag_release_pending = false;
+    }
+    input->consumed_button_count = 0;
+    input->pointer_grab_device = nullptr;
+    input->gesture_released = false;
+    if (std::exchange(input->gesture_device, nullptr)) {
+        input->observer->pointer_cancelled();
+    }
+
+    set_keyboard_focus(input, nullptr);
+    wlr_seat_keyboard_clear_focus(seat);
+    struct wlr_keyboard *keyboard = &input->client_keyboard;
+    while (keyboard->num_keycodes > 0) {
+        struct wlr_keyboard_key_event release{.time_msec = monotonic_msec(),
+                                              .keycode = keyboard->keycodes[0],
+                                              .update_state = false,
+                                              .state = WL_KEYBOARD_KEY_STATE_RELEASED};
+        wlr_keyboard_notify_key(keyboard, &release);
+    }
+    const struct wlr_keyboard *held = &input->group->keyboard;
+    for (size_t i = 0; i < held->num_keycodes; ++i) {
+        if (held->keycodes[i] < KEY_CNT) {
+            input->consumed[held->keycodes[i]] = true;
+        }
+    }
+    if (input->options.client_cursor) {
+        leave_cursor_surface(input);
+        input->observer->cursor_shape(nullptr);
+    }
+}
+
+void TtyInput::set_locked(bool locked) noexcept {
+    auto *input = state_.get();
+    if (!input->seat || !input->attached || input->locked == locked) {
+        return;
+    }
+    // Refuse new input for the desktop before the old one ends, and let it back
+    // in only after the lock screen's input has.
+    if (locked) {
+        input->locked = true;
+        seaside_text_input_block(input->text_input, true);
+    }
+    drop_held_input(input);
+    if (!locked) {
+        input->locked = false;
+        seaside_text_input_block(input->text_input, false);
+        // The desktop didn't hear about keys that changed in the meantime.
+        input->observer->modifiers_changed(input->modifiers);
+    }
+    refresh_pointer_focus(input);
 }
 
 static void handle_pointer_axis(struct wl_listener *listener, void *data) noexcept {
@@ -1419,7 +1546,7 @@ static void handle_cursor_fixture_key(struct wl_listener *listener, void *data) 
 
 static bool launch_shortcut(TtyInputState *input, uint32_t keycode) {
     struct wlr_keyboard *keyboard = &input->group->keyboard;
-    return input->options.fixture_launch &&
+    return input->options.fixture_launch && !input->locked &&
            wlr_keyboard_get_modifiers(keyboard) == WLR_MODIFIER_LOGO &&
            xkb_state_key_get_one_sym(keyboard->xkb_state, keycode + 8) == XKB_KEY_Return;
 }
@@ -1483,6 +1610,15 @@ static bool configured_shortcut(TtyInputState *input, uint32_t keycode) {
            input->observer->shortcut_pressed(modifiers, opposite);
 }
 
+static bool shortcut(TtyInputState *input, uint32_t keycode) {
+    if (!input->locked) {
+        return configured_shortcut(input, keycode);
+    }
+    return input->shortcut_state &&
+           input->observer->locked_shortcut_pressed(
+               xkb_state_key_get_one_sym(input->shortcut_state, keycode + 8));
+}
+
 static void update_binding_modifiers(TtyInputState *input) {
     if (!input->shortcut_state) {
         return;
@@ -1490,7 +1626,7 @@ static void update_binding_modifiers(TtyInputState *input) {
     const uint8_t modifiers = binding_modifiers(shortcut_modifiers(input));
     if (input->modifiers != modifiers) {
         input->modifiers = modifiers;
-        if (input->attached) {
+        if (input->attached && !input->locked) {
             input->observer->modifiers_changed(modifiers);
         }
     }
@@ -1545,7 +1681,7 @@ static void handle_group_key(struct wl_listener *listener, void *data) noexcept 
         input->observer->input_activity(false);
     }
     const bool handled =
-        pressed && !input->consumed[event->keycode] && configured_shortcut(input, event->keycode);
+        pressed && !input->consumed[event->keycode] && shortcut(input, event->keycode);
     if (input->shortcut_state) {
         /* Device modifier masks can outlive a removed group member. Shortcuts
          * follow the aggregate key transitions, including synthetic releases. */
@@ -1803,7 +1939,9 @@ static void handle_seat_destroy(struct wl_listener *listener, void *data) noexce
     }
     wl_list_remove(&input->pointer_grab_begin.link);
     wl_list_remove(&input->pointer_grab_end.link);
+    wl_list_remove(&input->keyboard_grab_begin.link);
     wl_list_remove(&input->keyboard_grab_end.link);
+    wl_list_remove(&input->keyboard_focus_change.link);
     wl_list_remove(&input->request_selection.link);
     wl_list_remove(&input->request_primary_selection.link);
     wl_list_remove(&input->request_drag.link);
@@ -1892,7 +2030,9 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
     input->pointer_focus_change.notify = handle_pointer_focus_change;
     input->pointer_grab_begin.notify = handle_pointer_grab_begin;
     input->pointer_grab_end.notify = handle_pointer_grab_end;
+    input->keyboard_grab_begin.notify = handle_keyboard_grab_begin;
     input->keyboard_grab_end.notify = handle_keyboard_grab_end;
+    input->keyboard_focus_change.notify = handle_keyboard_focus_change;
     input->request_selection.notify = handle_selection;
     input->request_primary_selection.notify = handle_primary_selection;
     input->request_drag.notify = handle_drag_request;
@@ -1907,7 +2047,9 @@ bool TtyInput::enable_keyboard(struct wl_display *display) noexcept {
     wl_signal_add(&seat->pointer_state.events.focus_change, &input->pointer_focus_change);
     wl_signal_add(&seat->events.pointer_grab_begin, &input->pointer_grab_begin);
     wl_signal_add(&seat->events.pointer_grab_end, &input->pointer_grab_end);
+    wl_signal_add(&seat->events.keyboard_grab_begin, &input->keyboard_grab_begin);
     wl_signal_add(&seat->events.keyboard_grab_end, &input->keyboard_grab_end);
+    wl_signal_add(&seat->keyboard_state.events.focus_change, &input->keyboard_focus_change);
     wl_signal_add(&seat->events.request_set_selection, &input->request_selection);
     wl_signal_add(&seat->events.request_set_primary_selection, &input->request_primary_selection);
     wl_signal_add(&seat->events.request_start_drag, &input->request_drag);

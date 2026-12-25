@@ -34,6 +34,7 @@ struct seaside_text_input {
     uint64_t grab_generation;
     uint64_t grabbed_keys[KEY_CNT];
     TtyInputObserver *observer;
+    bool blocked;
 };
 static_assert(std::is_standard_layout_v<seaside_text_input>);
 
@@ -203,7 +204,7 @@ static void text_enable(struct wl_listener *listener, void *data) noexcept {
     struct text_input *binding = wl_container_of(listener, binding, enable);
     struct seaside_text_input *relay = binding->relay;
     struct wlr_text_input_v3 *input = binding->input;
-    if (!input->focused_surface || input->focused_surface != relay->focus ||
+    if (relay->blocked || !input->focused_surface || input->focused_surface != relay->focus ||
         (relay->active && relay->active != input)) {
         reset_text_state(input);
         return;
@@ -252,17 +253,16 @@ static void text_destroy(struct wl_listener *listener, void *data) noexcept {
 }
 
 static void enter(struct text_input *binding, struct wlr_surface *focus) {
-    if (focus && wl_resource_get_client(binding->input->resource) ==
-                     wl_resource_get_client(focus->resource)) {
+    if (focus && !binding->relay->blocked &&
+        wl_resource_get_client(binding->input->resource) ==
+            wl_resource_get_client(focus->resource)) {
         wlr_text_input_v3_send_enter(binding->input, focus);
     }
 }
 
-static void focus_change(struct wl_listener *listener, void *data) noexcept {
-    struct seaside_text_input *relay = wl_container_of(listener, relay, focus_change);
-    auto *event = static_cast<const wlr_seat_keyboard_focus_change_event *>(data);
+static void move_text_focus(struct seaside_text_input *relay, struct wlr_surface *focus) {
     deactivate(relay);
-    relay->focus = event->new_surface;
+    relay->focus = focus;
     struct text_input *binding;
     wl_list_for_each(binding, &relay->inputs, link) {
         if (binding->input->focused_surface) {
@@ -271,6 +271,22 @@ static void focus_change(struct wl_listener *listener, void *data) noexcept {
         reset_text_state(binding->input);
         enter(binding, relay->focus);
     }
+}
+
+static void focus_change(struct wl_listener *listener, void *data) noexcept {
+    struct seaside_text_input *relay = wl_container_of(listener, relay, focus_change);
+    auto *event = static_cast<const wlr_seat_keyboard_focus_change_event *>(data);
+    move_text_focus(relay, event->new_surface);
+}
+
+void seaside_text_input_block(struct seaside_text_input *relay, bool blocked) {
+    if (!relay || relay->blocked == blocked) {
+        return;
+    }
+    relay->blocked = blocked;
+    move_text_focus(relay, relay->seat->keyboard_state.focused_surface);
+    // The caller drops every held key, so no release will clear these.
+    memset(relay->grabbed_keys, 0, sizeof(relay->grabbed_keys));
 }
 
 static void new_text_input(struct wl_listener *listener, void *data) noexcept {

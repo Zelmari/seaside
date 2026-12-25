@@ -51,6 +51,9 @@ class TtyInputObserver {
     // Returning true consumes both the press and release.
     virtual bool shortcut_pressed(std::uint8_t, std::uint32_t) noexcept { return false; }
     virtual void modifiers_changed(std::uint8_t) noexcept {}
+    // The only shortcuts there are while the session is locked. It gets keysyms
+    // that already include their modifiers, such as XF86Switch_VT_1.
+    virtual bool locked_shortcut_pressed(std::uint32_t) noexcept { return false; }
     // Hit-test for a null surface. Otherwise locate the exact surface even outside its bounds.
     virtual bool pointer_target(TtyPointerTarget &) noexcept { return false; }
     virtual bool pointer_target_at(double, double, TtyPointerTarget &) noexcept { return false; }
@@ -110,7 +113,15 @@ class TtyInput final {
     void set_inverse_scroll(bool inverse) noexcept;
     void set_auto_center_on_lock(bool enabled) noexcept;
     void set_focus_cycle(bool active, bool committed = false) noexcept;
+    // Ignored while locked. Set the focus again after unlocking.
     void set_focus(wlr_surface *surface) noexcept;
+    // While locked, keys, buttons and motion reach only the lock screen, no
+    // shortcut or drag starts, and input methods and virtual keyboards are cut
+    // off. Whatever is held down during a change is dropped for both sides.
+    // Lock after the scene has, and unlock after it has.
+    void set_locked(bool locked) noexcept;
+    // Gives the keyboard to a lock surface. Ignored for any other surface.
+    void set_lock_focus(wlr_surface *surface) noexcept;
     wlr_seat *seat() const noexcept;
     bool has_focus_grab() const noexcept;
     // Whether the focused client locked or confined the user's pointer.
