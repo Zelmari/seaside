@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <sys/un.h>
+#include <vector>
 
 namespace seaside::ipc {
 
@@ -20,6 +22,16 @@ struct ParsedRecord {
     std::optional<std::uint64_t> id;
     std::string_view error;
 };
+
+struct ParameterInfo {
+    std::string_view name;
+    bool required;
+};
+
+// Everything a client can call or hear. docs/ipc.md describes each of them.
+std::span<const std::string_view> method_names() noexcept;
+std::span<const std::string_view> event_names() noexcept;
+std::vector<ParameterInfo> method_parameters(std::string_view method);
 
 ParsedRecord parse_record(std::string_view record);
 std::optional<IpcError> validate_request(const ParsedRecord &record);
