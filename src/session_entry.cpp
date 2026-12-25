@@ -745,6 +745,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             scene_.set_frame_observer(nullptr, nullptr);
             return trace_->stop();
         }
+        if (method == "action.window_focus") {
+            return seaside::desktop_action_result(
+                desktop_.focus_window(params.at("window_id").get<seaside::WindowId>()));
+        }
         if (method == "action.window_move_background") {
             return seaside::desktop_action_result(desktop_.move_background_window(
                 params.at("window_id").get<seaside::WindowId>(),
@@ -1086,6 +1090,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     void attention(seaside::WindowId window, seaside::WorkspaceId workspace) noexcept try {
         ipc_->event("window.attention",
                     seaside::ipc_workspace_reference(workspace, {{"window_id", window}}));
+        // The request changes no placement, so no projection reports the new flag.
+        publish();
     } catch (const std::exception &error) {
         std::fprintf(stderr, "seaside: could not publish attention event: %s\n", error.what());
     }

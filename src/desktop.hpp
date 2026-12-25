@@ -44,6 +44,8 @@ class Desktop final {
     std::expected<bool, DesktopActionError> dispatch(const Action &action,
                                                      std::uint8_t modifiers = 0,
                                                      std::optional<WindowId> window = {}) noexcept;
+    // Shows the window's workspace if needed and takes the keyboard from any panel.
+    std::expected<bool, DesktopActionError> focus_window(WindowId id) noexcept;
     std::expected<bool, DesktopActionError> move_background_window(WindowId id,
                                                                    WorkspaceId workspace) noexcept;
     void modifiers_changed(std::uint8_t modifiers) noexcept;

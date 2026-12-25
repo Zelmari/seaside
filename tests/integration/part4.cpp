@@ -3253,6 +3253,13 @@ bool run_layer_shell(const Fixture &fixture) {
     seat.key(KEY_A);
     REQUIRE(connection.wait(client, [&] { return client.keys == 1; }));
 
+    // A panel that picks the already focused window hands the keyboard back.
+    REQUIRE(desktop.windows().focused_window() == id && !desktop.keyboard_window());
+    REQUIRE(desktop.focus_window(id).value_or(false));
+    REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == client.surface; }));
+    seat.click(4, 5);
+    REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == panel.surface; }));
+
     Popup popup;
     REQUIRE(connection.open_popup(client, popup, &panel, client.button_serial));
     REQUIRE(client.keyboard_surface == popup.surface);
@@ -3290,6 +3297,10 @@ bool run_layer_shell(const Fixture &fixture) {
     REQUIRE(explicit_target && !*explicit_target);
     REQUIRE(connection.wait(client, [&] { return client.close_requested; }));
     REQUIRE(client.keyboard_surface == overlay.surface);
+    // An exclusive layer keeps the keyboard when a window is focused by ID.
+    const auto exclusive = desktop.focus_window(id);
+    REQUIRE(exclusive && !*exclusive);
+    REQUIRE(connection.roundtrip(client) && client.keyboard_surface == overlay.surface);
 
     overlay.destroy();
     REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == client.surface; }));
@@ -7016,9 +7027,22 @@ bool run_attention(const Fixture &fixture) {
     REQUIRE(attention->count == 1 && attention->target == *first_id &&
             attention->workspace == *original_workspace);
     REQUIRE(windows.focused_window() == second_id && windows.focused_workspace() == 4);
+    REQUIRE(windows.window_flags(*first_id).attention);
     xdg_activation_v1_activate(first.activation, token.c_str(), first.surface);
     REQUIRE(connection.roundtrip(first) && attention->count == 1);
     desktop.on_attention({});
+
+    REQUIRE(desktop.focus_window(*first_id).value_or(false));
+    REQUIRE(desktop.keyboard_window() == first_id &&
+            windows.focused_workspace() == original_workspace);
+    REQUIRE(windows.view(*first_id).visible && !windows.window_flags(*first_id).attention);
+    REQUIRE(connection.wait(first, [&] { return first.configured.activated; }));
+    REQUIRE(connection.wait(second, [&] { return !second.configured.activated; }));
+    const auto repeated = desktop.focus_window(*first_id);
+    REQUIRE(repeated && !*repeated);
+    const auto missing = desktop.focus_window(9999);
+    REQUIRE(!missing && missing.error() == seaside::DesktopActionError::not_found);
+    REQUIRE(desktop.action(action(ActionKind::workspace, 4)));
 
     const seaside::Diagnostic error{.path = "/tmp/café.toml",
                                     .line = 4,

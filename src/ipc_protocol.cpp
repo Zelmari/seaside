@@ -96,6 +96,7 @@ constexpr std::array methods{
     Method{"action.focus", direction},
     Method{"action.cycle_focus_mru"},
     Method{"action.workspace_select", workspace},
+    Method{"action.window_focus", window},
     Method{"action.window_to_workspace", workspace, window},
     Method{"action.window_move_background", workspace | window},
     Method{"action.launch_workspace", workspace | argv},

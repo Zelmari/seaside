@@ -130,6 +130,7 @@ def main():
         (["window", "toggle-always-on-top"], "action.window_toggle_always_on_top", {}),
         (["window", "toggle-always-on-top", "42"], "action.window_toggle_always_on_top",
          {"window_id": 42}),
+        (["window", "focus", "42"], "action.window_focus", {"window_id": 42}),
         (["window", "toggle-maximize"], "action.window_toggle_maximize", {}),
         (["window", "toggle-fullscreen"], "action.window_toggle_fullscreen", {}),
         (["window", "close"], "action.window_close", {}),

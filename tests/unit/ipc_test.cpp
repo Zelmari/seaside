@@ -295,6 +295,8 @@ TEST_F(IpcFixture, ValidatesWorkspaceLaunchAndBackgroundMoveArguments) {
         request(4, "action.launch_workspace",
                 {{"workspace_id", 2}, {"argv", {std::string("foo\0bar", 7)}}}),
         request(5, "action.window_move_background", {{"workspace_id", 2}}),
+        request(6, "action.window_focus"),
+        request(7, "action.window_focus", {{"window_id", "42"}}),
     };
     for (const auto &command : invalid) {
         send_all(fd, command);

@@ -539,6 +539,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl window screenshot ID --output FILE` | Save a mapped window as a PNG using its ID |
 | `seasidectl focus` | Inspect the focused output, workspace, and window |
 | `seasidectl workspace 2` | Show workspace 2 |
+| `seasidectl window focus 42` | Focus window 42, first showing its workspace or the scratchpad if hidden |
 | `seasidectl window to-workspace 2` | Move the focused window to workspace 2 and follow it |
 | `seasidectl window move-background 42 --workspace 2` | Move window 42 and its dialog family between hidden workspaces |
 | `seasidectl launch --workspace 2 -- foot` | Place a standalone Wayland app on hidden workspace 2 |
@@ -716,7 +717,16 @@ can show an existing mapped window yourself by selecting its workspace.
 
 `window.changed` reports a window’s new workspace and flags. Its data includes
 `window_id`, `workspace_id`, `mapped`, `floating`, `fullscreen`, `maximized`,
-`pinned`, and `always_on_top`. Mapping, unmapping, and destruction have their own events.
+`pinned`, `always_on_top`, and `attention`. Mapping, unmapping, and destruction
+have their own events.
+
+`attention` becomes true when an app asks for attention while another window or a
+panel has the keyboard. It clears when the window gets keyboard focus or is
+unmapped. `window.attention` still reports each request.
+
+Shells can use the `action.window_focus` method with a `window_id` to focus any
+mapped window. It also takes the keyboard back from a panel, unless that panel
+asked for exclusive keyboard use.
 
 ## Use applications and sharing
 
