@@ -1460,12 +1460,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
     }
 
-    void recover_integrations() noexcept {
-        if (pipewire_) {
-            pipewire_->refresh_audio_routes();
-        }
-    }
-
     bool attach_desktop_output(const seaside::OutputConfig::Output &output,
                                seaside::WindowRect bounds) noexcept {
         if (!desktop_.add_output(output.handle, output.id, bounds)) {
@@ -1586,7 +1580,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
         }
         if (session.ready_) {
-            session.recover_integrations();
             session.power_.tick(display.active);
         }
         session.idle_->set_active(session.ready_ && display.active);
