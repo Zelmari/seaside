@@ -139,6 +139,8 @@ struct seaside_scene_size_limits {
 struct seaside_scene_window_metadata {
     const char *app_id, *title;
     const char *icon_name, *icon_png_base64;
+    /* Counts icon changes. */
+    uint64_t icon_revision;
 };
 
 struct seaside_scene_snapshot {

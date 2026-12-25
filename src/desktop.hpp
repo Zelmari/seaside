@@ -36,7 +36,7 @@ class Desktop final {
     void on_attention(std::function<void(WindowId, WorkspaceId)> notify) {
         attention_ = std::move(notify);
     }
-    // A mapped window changed its title or app ID.
+    // A mapped window changed its title, app ID or icon.
     void on_metadata(std::function<void(WindowId)> notify) { metadata_ = std::move(notify); }
     wlr_output *focused_output_handle() const noexcept;
     // The monitor that owns the window's workspace, also while it is hidden.
