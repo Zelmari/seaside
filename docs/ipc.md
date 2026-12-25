@@ -202,6 +202,24 @@ while True:
     show(windows)
 ```
 
+## While the session is locked
+
+A lock screen hides the desktop. From that moment until it is unlocked, the
+socket gives away nothing about your windows and changes nothing:
+
+- These methods still work: `query.status`, `query.version` and
+  `events.subscribe`. Every other one fails with `locked`, also `action.exit`.
+- These events are still sent: `session.lock_changed`, `settings.changed`,
+  `settings.effective_changed`, `config.error`, `config.recovered`,
+  `integration.failed` and `integration.recovered`. All others wait.
+- When the session is unlocked, `session.lock_changed` comes first. Then come
+  the events for what has changed behind the lock. A window that asked for
+  attention shows that in `window.changed` only. There is no `window.attention` for it.
+- A query that was refused has told you nothing. Send it again after
+  `session.lock_changed` says that `locked` is false.
+
+[How to lock the session](user-guide.md#lock-the-screen)
+
 ## Limits
 
 | Limit | Value | What happens beyond it |
@@ -240,6 +258,7 @@ Actions, automation and tracing also use these:
 | Code | Meaning |
 |---|---|
 | `not_ready` | The session is still starting or already ending. Queries work even then, and so does `action.exit`. |
+| `locked` | The session is [locked](#while-the-session-is-locked). Most queries fail with this too. |
 | `no_target` | There is nothing to act on, such as no focused window or no monitor |
 | `not_found` | No window has the given ID |
 | `invalid_state` | The target exists but cannot do this now |
@@ -288,7 +307,9 @@ make decisions from them, unless this page lists their values.
 ## Queries
 
 Queries read the state and change nothing. They work from the moment the socket
-exists until the session has ended.
+exists until the session has ended. While the session is
+[locked](#while-the-session-is-locked), only `query.status` and `query.version`
+do.
 
 ### `query.status`
 
@@ -301,6 +322,8 @@ No parameters. Command: `seasidectl status`
 |---|---|---|
 | `ready` | boolean | Whether actions are accepted |
 | `phase` | string | `starting`, `ready` or `stopping` |
+| `locked` | boolean | Whether the session is locked and no monitor shows the desktop any more. It is then safe to suspend the computer. |
+| `lock_screen` | boolean | Whether a lock screen is running. If `locked` is true and this is false, the lock screen has crashed, and a new one has to be started. |
 | `config` | object | The same as the result of [`query.config`](#queryconfig) |
 | `last_error` | object or null | The last problem with the configuration, a monitor's settings or the recovery copy. Has the fields of `config.error`. |
 | `integrations` | object | One entry each for `systemd`, `pipewire`, `portal-frontend`, `gtk-backend` and `capture-backend` |
@@ -327,6 +350,8 @@ Each audio entry has `requested`, the configured device name or `auto`,
 {"v":1,"id":1,"seq":57,"ok":true,"result":{
   "ready":true,
   "phase":"ready",
+  "locked":false,
+  "lock_screen":false,
   "config":{"path":"/home/sam/.config/seaside/config.toml","source":"user",
     "active_layout":"dwindle","active_tiling":true,"recovery_persisted":true,"error":null},
   "last_error":null,
@@ -1966,6 +1991,24 @@ sync state changes. Those are not in the event, so ask for
 ```json
 {"v":1,"event":"output.changed","seq":66,"data":{
   "output_id":"out-1","connected":true,"enabled":true,"primary":true,"power_state":"awake"}}
+```
+
+### `session.lock_changed`
+
+A lock screen has started, has locked the session, has crashed or has unlocked
+the session.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `locked` | boolean | As in [`query.status`](#querystatus) |
+| `lock_screen` | boolean | As in `query.status` |
+
+When a lock screen starts, the desktop disappears at once, and `lock_screen`
+becomes true. `locked` follows as soon as every monitor has shown that, usually
+within a few hundredths of a second.
+
+```json
+{"v":1,"event":"session.lock_changed","seq":67,"data":{"locked":true,"lock_screen":true}}
 ```
 
 ### `settings.changed`

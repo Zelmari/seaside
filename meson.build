@@ -668,7 +668,7 @@ seasidectl = executable(
   dependencies: nlohmann_json, link_with: ipc_foundation, install: true,
 )
 ipc_tests = executable(
-  'seaside-ipc-tests', 'tests/unit/ipc_test.cpp',
+  'seaside-ipc-tests', ['tests/unit/ipc_test.cpp', 'tests/unit/lock_policy_test.cpp'],
   include_directories: include_directories('src', 'tests/unit'),
   dependencies: [gtest, nlohmann_json, wayland_server], link_with: ipc_foundation, install: false,
 )

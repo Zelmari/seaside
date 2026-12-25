@@ -16,7 +16,6 @@ using Modifier = std::pair<std::string_view, std::uint8_t>;
 constexpr std::array modifiers{Modifier{"Super", 1}, Modifier{"Ctrl", 2}, Modifier{"Alt", 4},
                                Modifier{"Shift", 8}};
 
-using ActionName = std::pair<std::string_view, ActionKind>;
 constexpr std::array actions{
     ActionName{"toggle_window_tiling", ActionKind::toggle_window_tiling},
     ActionName{"focus", ActionKind::focus},
@@ -153,12 +152,12 @@ std::expected<Action, Diagnostic> parse_action(std::string_view value, const Cho
         return std::unexpected(error("keybinds", "Expected an action"));
     }
     const auto command = tokens[0];
-    const auto operation = std::ranges::find(actions, command, &ActionName::first);
+    const auto operation = std::ranges::find(actions, command, &ActionName::name);
     if (operation == actions.end()) {
         return std::unexpected(error("keybinds", "Unknown action or invalid argument count"));
     }
     Action result;
-    result.kind = operation->second;
+    result.kind = operation->kind;
     const bool keyboard = chord.kind == ChordKind::keyboard;
     if (result.kind == ActionKind::exec) {
         auto position = value.find(command) + command.size();
@@ -266,9 +265,13 @@ std::string format_chord(const Chord &chord) {
     return result;
 }
 
+std::span<const ActionName> action_names() noexcept {
+    return actions;
+}
+
 std::string format_action(const Action &action) {
-    const auto operation = std::ranges::find(actions, action.kind, &ActionName::second);
-    std::string result(operation->first);
+    const auto operation = std::ranges::find(actions, action.kind, &ActionName::kind);
+    std::string result(operation->name);
     if (action.direction != Direction::none) {
         const auto named = std::ranges::find(directions, action.direction, &DirectionName::second);
         result += ' ';

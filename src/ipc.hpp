@@ -27,6 +27,8 @@ struct IpcError {
 using IpcResult = std::expected<IpcJson, IpcError>;
 
 inline constexpr std::string_view ipc_busy = "busy";
+// The error of everything that is refused while the session is locked.
+IpcError ipc_locked_error();
 
 inline constexpr auto ipc_event_names = std::to_array<std::string_view>({
     "window.mapped",
@@ -44,6 +46,7 @@ inline constexpr auto ipc_event_names = std::to_array<std::string_view>({
     "config.recovered",
     "integration.failed",
     "integration.recovered",
+    "session.lock_changed",
 });
 // Each listener keeps its choice of events in a 64-bit mask.
 static_assert(ipc_event_names.size() <= 64);
@@ -91,6 +94,9 @@ class IpcServer final {
 
     const std::string &path() const noexcept;
     void event(IpcEvent event, IpcJson data) noexcept;
+    // While locked, only the methods and events in lock_policy.hpp work. This is
+    // the one place that every request passes before anything handles it.
+    void set_locked(bool locked) noexcept;
     // Automation keeps state for the lifetime of one control connection.
     void on_automation(PeerHandler handler, PeerClosed closed);
 

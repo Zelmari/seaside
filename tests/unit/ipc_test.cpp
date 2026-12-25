@@ -927,5 +927,95 @@ TEST_F(IpcFixture, FlushesExitAcknowledgementBeforeRequestingShutdown) {
     EXPECT_EQ(exits, 1);
 }
 
+TEST_F(IpcFixture, LockedSessionRefusesEveryMethodThatIsNotOnItsShortList) {
+    const std::map<std::string_view, IpcJson> samples{{"direction", "left"},
+                                                      {"workspace_id", 1},
+                                                      {"window_id", 1},
+                                                      {"enabled", true},
+                                                      {"frame_id", 1},
+                                                      {"x", 1.0},
+                                                      {"y", 1.0},
+                                                      {"button", 272},
+                                                      {"pressed", true},
+                                                      {"keycode", 30},
+                                                      {"axis", "vertical"},
+                                                      {"steps", 1},
+                                                      {"argv", {"true"}},
+                                                      {"setting", "clipboard.history"},
+                                                      {"value", true}};
+    int deferred = 0, automation = 0;
+    auto created = make_server("wayland-12", [&](std::string_view, const IpcJson &, auto) {
+        ++deferred;
+        return IpcResult{IpcJson{{"accepted", true}}};
+    });
+    ASSERT_TRUE(created) << created.error();
+    server = std::move(*created);
+    server->on_automation(
+        [&](int, std::string_view, const IpcJson &) {
+            ++automation;
+            return IpcResult{IpcJson::object()};
+        },
+        [](int) {});
+    const int client = connect_to();
+    std::uint64_t id = 0;
+    const auto ask = [&](std::string_view method) {
+        IpcJson params = IpcJson::object();
+        for (const auto &parameter : ipc::method_parameters(method)) {
+            if (parameter.required) {
+                params[parameter.name] = samples.at(parameter.name);
+            }
+        }
+        send_all(client, request(++id, method, params));
+        return receive(client);
+    };
+
+    // The samples are good: without the lock, no method complains about them.
+    for (const auto method : ipc::method_names()) {
+        if (method != "action.exit" && method != "query.windows") {
+            const auto answer = ask(method);
+            EXPECT_TRUE(answer["ok"]) << method << answer.dump();
+        }
+    }
+    EXPECT_GT(std::exchange(deferred, 0), 0);
+    EXPECT_GT(std::exchange(automation, 0), 0);
+    calls = 0;
+
+    server->set_locked(true);
+    for (const auto method : ipc::method_names()) {
+        const auto answer = ask(method);
+        const bool works =
+            method == "query.version" || method == "query.status" || method == "events.subscribe";
+        EXPECT_EQ(answer["ok"], works) << method;
+        if (!works) {
+            EXPECT_EQ(answer["error"]["code"], "locked") << method;
+        }
+    }
+    EXPECT_EQ(calls, 2) << "Only the two allowed queries reached the session";
+    EXPECT_EQ(deferred, 0);
+    EXPECT_EQ(automation, 0);
+    EXPECT_EQ(exits, 0);
+
+    server->set_locked(false);
+    EXPECT_TRUE(ask("query.focus")["ok"]);
+}
+
+TEST_F(IpcFixture, LockedSessionHoldsEventsAboutWindows) {
+    const int client = connect_to();
+    send_all(client, request(1, "events.subscribe"));
+    ASSERT_TRUE(receive(client)["ok"]);
+    server->set_locked(true);
+    server->event("window.mapped", {{"title", "private"}});
+    server->event("window.metadata_changed", {{"title", "private"}});
+    server->event("window.focused", {{"window_id", 1}});
+    server->event("workspace.changed", {{"workspace_id", 1}});
+    server->event("session.lock_changed", {{"locked", true}});
+    EXPECT_EQ(receive(client)["event"], "session.lock_changed");
+    server->set_locked(false);
+    server->event("window.focused", {{"window_id", 2}});
+    const auto next = receive(client);
+    EXPECT_EQ(next["event"], "window.focused");
+    EXPECT_EQ(next["data"]["window_id"], 2);
+}
+
 } // namespace
 } // namespace seaside
