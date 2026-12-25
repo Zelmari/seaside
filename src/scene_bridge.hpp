@@ -141,6 +141,8 @@ struct seaside_scene_window_metadata {
     const char *icon_name, *icon_png_base64;
     /* Counts icon changes. */
     uint64_t icon_revision;
+    /* Names the window in ext_foreign_toplevel_list_v1. Null while unmapped. */
+    const char *identifier;
 };
 
 struct seaside_scene_snapshot {

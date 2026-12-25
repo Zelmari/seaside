@@ -172,6 +172,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             return false;
         }
         capture_.emplace(std::move(*capture));
+        control_.set_sandboxes(capture_->sandboxes());
         if (!scene_.enable_window_capture(server_.allocator(), server_.renderer(),
                                           capture_->copy_manager())) {
             return false;

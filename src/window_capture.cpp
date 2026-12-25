@@ -324,6 +324,10 @@ void seaside_window_capture_commit(struct seaside_window_source *target) {
     target->transform = root->current.transform;
 }
 
+const char *seaside_window_capture_identifier(const struct seaside_window_source *target) {
+    return target ? target->handle->identifier : nullptr;
+}
+
 bool seaside_window_capture_get_info(const struct seaside_window_source *target,
                                      struct seaside_window_capture_info *info) {
     if (!target || !target->info.frame_id)

@@ -1,9 +1,15 @@
 #include "session_control.hpp"
 #include "trace.hpp"
+#include "wlr_compat.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+
+extern "C" {
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_security_context_v1.h>
+}
 
 namespace seaside {
 namespace {
@@ -235,7 +241,8 @@ IpcJson SessionControl::scratchpad() const {
 }
 
 IpcJson SessionControl::PublishedWindow::json() const {
-    return ipc_workspace_reference(workspace, {{"mapped", mapped},
+    return ipc_workspace_reference(workspace, {{"output_id", nullable(output)},
+                                               {"mapped", mapped},
                                                {"floating", !flags.tiled},
                                                {"fullscreen", flags.fullscreen},
                                                {"maximized", flags.maximized},
@@ -261,12 +268,36 @@ IpcJson SessionControl::WindowMetadata::json() const {
             {"has_icon_bitmap", has_icon_bitmap}};
 }
 
+SessionControl::PublishedWindow SessionControl::window_state(WindowId id,
+                                                             const WindowState &window) const {
+    const auto &desktop = desktop_.windows();
+    return {window.home_workspace, desktop.window_flags(id), window.mapped,
+            std::optional<OutputId>(desktop.window_output(id))};
+}
+
 IpcJson SessionControl::window_row(WindowId id, const WindowState &window) const {
-    const PublishedWindow state{window.home_workspace, desktop_.windows().window_flags(id),
-                                window.mapped};
-    auto row = state.json();
+    auto row = window_state(id, window).json();
     row.update(window_metadata(id).json());
+    const char *identifier = scene_.window_metadata(id).identifier;
+    row["identifier"] = identifier ? Json(identifier) : Json(nullptr);
+    row["sandbox"] = window_sandbox(id);
     return row;
+}
+
+IpcJson SessionControl::window_sandbox(WindowId id) const {
+    auto *surface = scene_.window_surface(id);
+    const auto *sandbox = surface && sandboxes_
+                              ? wlr_security_context_manager_v1_lookup_client(
+                                    sandboxes_, wl_resource_get_client(surface->resource))
+                              : nullptr;
+    if (!sandbox) {
+        return nullptr;
+    }
+    // Set by the sandbox, not by the app inside it.
+    const auto text = [](const char *value) {
+        return value ? Json(bounded_utf8(value, 1024)) : Json(nullptr);
+    };
+    return {{"engine", text(sandbox->sandbox_engine)}, {"app_id", text(sandbox->app_id)}};
 }
 
 IpcJson SessionControl::windows() const {
@@ -502,17 +533,21 @@ void SessionControl::publish(IpcServer &ipc) {
         old = published_windows_.erase(old);
     }
     for (const auto &[id, window] : desktop.state().windows()) {
-        const PublishedWindow next{window.home_workspace, desktop.window_flags(id), window.mapped};
+        const auto next = window_state(id, window);
         auto [previous, inserted] = published_windows_.try_emplace(id, next);
         const bool was_mapped = !inserted && previous->second.mapped;
         if (was_mapped != next.mapped) {
             if (next.mapped) {
+                // The whole row, so a listener needs no query for a new window.
+                auto data = window_row(id, window);
+                data["window_id"] = id;
+                ipc.event("window.mapped", std::move(data));
                 published_metadata_.insert_or_assign(id, window_metadata(id));
             } else {
+                ipc.event("window.unmapped",
+                          ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
                 published_metadata_.erase(id);
             }
-            ipc.event(window.mapped ? IpcEvent("window.mapped") : IpcEvent("window.unmapped"),
-                      ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
         } else if (!inserted && previous->second != next) {
             auto data = next.json();
             data["window_id"] = id;

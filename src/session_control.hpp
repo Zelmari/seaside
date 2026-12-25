@@ -5,6 +5,8 @@
 #include "live_config.hpp"
 #include "output_config.hpp"
 
+struct wlr_security_context_manager_v1;
+
 namespace seaside {
 
 class Trace;
@@ -36,6 +38,9 @@ class SessionControl {
     // Sends a new title, app ID or icon of a window that publish() announced.
     void publish_metadata(IpcServer &ipc, WindowId id);
     void set_renderer(const char *renderer) noexcept { renderer_ = renderer; }
+    void set_sandboxes(wlr_security_context_manager_v1 *sandboxes) noexcept {
+        sandboxes_ = sandboxes;
+    }
 
   private:
     struct FocusState {
@@ -59,6 +64,8 @@ class SessionControl {
         WorkspaceId workspace;
         WindowFlags flags;
         bool mapped;
+        // The monitor that owns the workspace, also while it is hidden.
+        std::optional<OutputId> output;
 
         bool operator==(const PublishedWindow &) const = default;
         IpcJson json() const;
@@ -98,6 +105,7 @@ class SessionControl {
     IpcJson workspaces() const;
     IpcJson scratchpad() const;
     IpcJson window_row(WindowId id, const WindowState &window) const;
+    IpcJson window_sandbox(WindowId id) const;
     IpcJson output_rows() const;
     IpcJson night_light(const ConfigTransaction &config) const;
     IpcJson adaptive_sync(const ConfigTransaction &config) const;
@@ -105,12 +113,14 @@ class SessionControl {
     IpcJson diagnostics(Trace &trace) const;
     FocusState focus_state() const;
     WorkspaceState workspace_state(WorkspaceId id) const;
+    PublishedWindow window_state(WindowId id, const WindowState &window) const;
     WindowMetadata window_metadata(WindowId id) const;
 
     Scene &scene_;
     Desktop &desktop_;
     OutputConfig &outputs_;
     const char *renderer_ = nullptr;
+    wlr_security_context_manager_v1 *sandboxes_ = nullptr;
     std::map<WindowId, PublishedWindow> published_windows_;
     // Mapped windows only.
     std::map<WindowId, WindowMetadata> published_metadata_;
