@@ -1876,9 +1876,9 @@ A window has a new title, app name or icon.
 
 All fields are always present. This is only sent while the window is mapped.
 
-Some apps change their title many times a second.
-The first change is reported at once, and then at most ten a second for each
-window. The last one is always reported.
+Some apps change their title many times a second. The first change is reported
+at once, and then at most ten a second for each window. The last one is always
+reported.
 
 ```json
 {"v":1,"event":"window.metadata_changed","seq":62,"data":{
