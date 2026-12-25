@@ -244,19 +244,35 @@ IpcJson SessionControl::PublishedWindow::json() const {
                                                {"attention", flags.attention}});
 }
 
+SessionControl::WindowMetadata SessionControl::window_metadata(WindowId id) const {
+    const auto metadata = scene_.window_metadata(id);
+    return {.title = bounded_utf8(metadata.title, 4096),
+            .app_id = bounded_utf8(metadata.app_id, 1024),
+            .icon_name = metadata.icon_name ? std::optional(bounded_utf8(metadata.icon_name, 255))
+                                            : std::nullopt,
+            .has_icon_bitmap = metadata.icon_png_base64 != nullptr,
+            .icon_revision = metadata.icon_revision};
+}
+
+IpcJson SessionControl::WindowMetadata::json() const {
+    return {{"title", title},
+            {"app_id", app_id},
+            {"icon_name", nullable(icon_name)},
+            {"has_icon_bitmap", has_icon_bitmap}};
+}
+
+IpcJson SessionControl::window_row(WindowId id, const WindowState &window) const {
+    const PublishedWindow state{window.home_workspace, desktop_.windows().window_flags(id),
+                                window.mapped};
+    auto row = state.json();
+    row.update(window_metadata(id).json());
+    return row;
+}
+
 IpcJson SessionControl::windows() const {
-    const auto &desktop = desktop_.windows();
     auto result = Json::array();
-    for (const auto &[id, state] : desktop.state().windows()) {
-        const auto metadata = scene_.window_metadata(id);
-        auto &row = result.emplace_back(
-            PublishedWindow{state.home_workspace, desktop.window_flags(id), state.mapped}.json());
-        row["id"] = id;
-        row["app_id"] = bounded_utf8(metadata.app_id, 1024);
-        row["title"] = bounded_utf8(metadata.title, 4096);
-        row["icon_name"] =
-            metadata.icon_name ? Json(bounded_utf8(metadata.icon_name, 255)) : Json(nullptr);
-        row["has_icon_bitmap"] = metadata.icon_png_base64 != nullptr;
+    for (const auto &[id, window] : desktop_.windows().state().windows()) {
+        result.emplace_back(window_row(id, window))["id"] = id;
     }
     return result;
 }
@@ -456,6 +472,20 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
     return std::unexpected(IpcError{"unknown_method", "Unknown query"});
 }
 
+void SessionControl::publish_metadata(IpcServer &ipc, WindowId id) {
+    const auto published = published_metadata_.find(id);
+    if (published == published_metadata_.end()) {
+        return;
+    }
+    auto next = window_metadata(id);
+    if (published->second != next) {
+        auto data = next.json();
+        data["window_id"] = id;
+        ipc.event("window.metadata_changed", std::move(data));
+        published->second = std::move(next);
+    }
+}
+
 void SessionControl::publish(IpcServer &ipc) {
     const auto &desktop = desktop_.windows();
     for (auto old = published_windows_.begin(); old != published_windows_.end();) {
@@ -468,6 +498,7 @@ void SessionControl::publish(IpcServer &ipc) {
                       ipc_workspace_reference(old->second.workspace, {{"window_id", old->first}}));
         }
         ipc.event("window.destroyed", {{"window_id", old->first}});
+        published_metadata_.erase(old->first);
         old = published_windows_.erase(old);
     }
     for (const auto &[id, window] : desktop.state().windows()) {
@@ -475,6 +506,11 @@ void SessionControl::publish(IpcServer &ipc) {
         auto [previous, inserted] = published_windows_.try_emplace(id, next);
         const bool was_mapped = !inserted && previous->second.mapped;
         if (was_mapped != next.mapped) {
+            if (next.mapped) {
+                published_metadata_.insert_or_assign(id, window_metadata(id));
+            } else {
+                published_metadata_.erase(id);
+            }
             ipc.event(window.mapped ? "window.mapped" : "window.unmapped",
                       ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
         } else if (!inserted && previous->second != next) {

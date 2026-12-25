@@ -134,14 +134,22 @@ constexpr auto method_list = [] {
     return names;
 }();
 
-constexpr std::array<std::string_view, 14> event_list{
-    "window.mapped",      "window.unmapped",
-    "window.destroyed",   "window.changed",
-    "window.focused",     "window.attention",
-    "workspace.changed",  "output.changed",
-    "settings.changed",   "settings.effective_changed",
-    "config.error",       "config.recovered",
-    "integration.failed", "integration.recovered",
+constexpr std::array<std::string_view, 15> event_list{
+    "window.mapped",
+    "window.unmapped",
+    "window.destroyed",
+    "window.changed",
+    "window.metadata_changed",
+    "window.focused",
+    "window.attention",
+    "workspace.changed",
+    "output.changed",
+    "settings.changed",
+    "settings.effective_changed",
+    "config.error",
+    "config.recovered",
+    "integration.failed",
+    "integration.recovered",
 };
 
 struct Field {
