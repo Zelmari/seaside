@@ -83,6 +83,9 @@ class TtyDrmObserver {
     virtual void output_observed(wlr_output *output, const char *name, const char *identity,
                                  bool connected, const char *disabled_reason) noexcept = 0;
     virtual void cursor_presented(wlr_output *output, const timespec *when) noexcept = 0;
+    // observation() has changed in more than its counters and pointer output,
+    // or an output waits for enable_pending(). Outputs must not change here.
+    virtual void state_changed() noexcept {}
 };
 
 struct TtyDrmRendering {

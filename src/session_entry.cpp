@@ -486,6 +486,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void track_cursor_motion() noexcept {
+        if (!ready_) {
+            update_.set_soon(); // The pointer may now be on a monitor that shows it.
+        }
         if (capture_) {
             capture_->cursor_changed();
         }
@@ -1518,6 +1521,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             fail("output-status");
         }
     }
+
+    void state_changed() noexcept override { update_.set_soon(); }
 
     void apply_detected_outputs() noexcept try {
         if (!std::exchange(output_config_pending_, false)) {
