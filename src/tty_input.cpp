@@ -1824,7 +1824,8 @@ static void handle_new_input(struct wl_listener *listener, void *data) noexcept 
         device->keyboard = wlr_keyboard_from_input_device(base);
         if (!wlr_keyboard_set_keymap(device->keyboard, input->group->keyboard.keymap) ||
             !wlr_keyboard_group_add_keyboard(input->group, device->keyboard)) {
-            input->snapshot.failed = true;
+            // Ending the session here could leave a locked computer open.
+            fprintf(stderr, "seaside: could not set up keyboard %s\n", base->name);
             delete device;
             return;
         }
