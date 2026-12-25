@@ -619,6 +619,7 @@ bool render_needs_output_apply(const Config::Render &active,
                                const Config::Render &candidate) noexcept {
     auto ignored = candidate;
     ignored.tearing = active.tearing;
+    ignored.overlays_over_fullscreen = active.overlays_over_fullscreen;
     return ignored != active;
 }
 
@@ -836,7 +837,7 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         if (auto *table = v.table(parsed, "render", "render")) {
             v.keys(*table,
                    {"direct_scanout", "adaptive_sync", "tearing", "allow_tearing",
-                    "fullscreen_aspect", "blur"},
+                    "fullscreen_aspect", "overlays_over_fullscreen", "blur"},
                    "render");
             v.boolean(*table, "direct_scanout", "render.direct_scanout",
                       config.render.direct_scanout);
@@ -850,6 +851,8 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
                 *table, "fullscreen_aspect", "render.fullscreen_aspect",
                 config.render.fullscreen_aspect,
                 {{"preserve", FullscreenAspect::preserve}, {"stretch", FullscreenAspect::stretch}});
+            v.boolean(*table, "overlays_over_fullscreen", "render.overlays_over_fullscreen",
+                      config.render.overlays_over_fullscreen);
             if (auto *blur = v.table(*table, "blur", "render.blur")) {
                 v.keys(*blur, {"enabled", "strength", "passes"}, "render.blur");
                 v.boolean(*blur, "enabled", "render.blur.enabled", config.render.blur.enabled);

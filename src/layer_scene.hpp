@@ -16,6 +16,9 @@ void seaside_layer_scene_set_handler(struct seaside_layer_scene *layers,
                                      seaside_layer_output_fn focused_output,
                                      seaside_layer_changed_fn changed,
                                      seaside_layer_hidden_fn hidden, void *data);
+// Whether the overlay layer stays visible above a fullscreen window.
+void seaside_layer_scene_set_overlays_over_fullscreen(struct seaside_layer_scene *layers,
+                                                      bool shown);
 bool seaside_layer_scene_add_output(struct seaside_layer_scene *layers, struct wlr_output *output,
                                     struct seaside_scene_rect bounds);
 void seaside_layer_scene_update_output(struct seaside_layer_scene *layers,

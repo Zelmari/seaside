@@ -3719,6 +3719,12 @@ struct seaside_scene_rect seaside_scene_layer_work_area(struct seaside_scene_bri
     return seaside_layer_scene_work_area(scene->layers, output, fullscreen);
 }
 
+void seaside_scene_set_overlays_over_fullscreen(struct seaside_scene_bridge *scene, bool shown) {
+    if (scene && scene->attached) {
+        seaside_layer_scene_set_overlays_over_fullscreen(scene->layers, shown);
+    }
+}
+
 void seaside_scene_dismiss_unfocused_grabs(struct seaside_scene_bridge *scene,
                                            struct wlr_surface *target) {
     if (scene && scene->attached) {
@@ -4497,7 +4503,7 @@ bool seaside_scene_window_at(struct seaside_scene_bridge *scene, double x, doubl
     if (target->surface) {
         return regular_surface_at(scene, x, y, target);
     }
-    if (seaside_layer_scene_at(scene->layers, true, x, y, target)) {
+    if (!target->below_layers && seaside_layer_scene_at(scene->layers, true, x, y, target)) {
         return true;
     }
     struct wlr_scene_node *node =

@@ -70,6 +70,17 @@ class TearingFixture {
     bool show_drag_icon(int x, int y) noexcept;
     bool hide_drag_icon() noexcept;
 
+    // Tell the scene that the first output shows a fullscreen window, as the
+    // desktop does, and whether overlays stay visible above it.
+    void set_fullscreen(bool overlays_shown) noexcept;
+    // Open an 8 by 8 layer surface on an output and map it, with every pixel
+    // transparent if asked. Without a buffer it stays unmapped.
+    enum class LayerContent { none, transparent, opaque };
+    bool open_layer(struct wlr_output *output, uint32_t layer, LayerContent content) noexcept;
+    // Unmap the layer surface by detaching its buffer, or destroy it.
+    bool unmap_layer() noexcept;
+    bool close_layer() noexcept;
+
     struct State;
 
   private:

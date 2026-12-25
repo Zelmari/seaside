@@ -336,6 +336,7 @@ TEST(AdaptiveSyncConfig, OnlyAnAdaptiveSyncChangeSkipsTheOutputApplyPath) {
     candidate.render.adaptive_sync = seaside::AdaptiveSync::always;
     EXPECT_TRUE(adaptive_sync_only_change(active, candidate));
     candidate.window.gaps_outer += 1;
+    candidate.render.overlays_over_fullscreen = true;
     EXPECT_TRUE(adaptive_sync_only_change(active, candidate));
     auto scanout = candidate;
     scanout.render.direct_scanout = !scanout.render.direct_scanout;

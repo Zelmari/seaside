@@ -2302,7 +2302,11 @@ struct LayerSeat : seaside::TtyInputObserver {
 
     bool pointer_target_at(double x, double y,
                            seaside::TtyPointerTarget &target) noexcept override {
-        seaside_scene_target hit{.surface = target.surface, .id = 0, .sx = 0, .sy = 0};
+        seaside_scene_target hit{.surface = target.surface,
+                                 .id = 0,
+                                 .sx = 0,
+                                 .sy = 0,
+                                 .below_layers = target.below_layers};
         if (!fixture.scene.window_at(x, y, hit)) {
             return false;
         }
@@ -3796,6 +3800,273 @@ bool run_layer_changes_over_fullscreen(const Fixture &fixture) {
     REQUIRE(player.configured.fullscreen && windows.view(game).fullscreen);
     REQUIRE(settle_clients(connection, settled));
     REQUIRE(!desktop.failed() && !scene.snapshot().failed);
+    return true;
+}
+
+// Count the composed frames of one output while it lives.
+struct ComposedFrames {
+    ComposedFrames(seaside::Scene &watched, wlr_output *handle) : scene(watched), output(handle) {
+        scene.set_frame_observer(
+            [](void *data, wlr_output *output, const seaside_scene_frame_observation *frame) {
+                auto &self = *static_cast<ComposedFrames *>(data);
+                self.count += output == self.output && frame->presentation_mode &&
+                              std::string_view(frame->event) == "commit" &&
+                              std::string_view(frame->presentation_mode) == "composed";
+            },
+            this);
+    }
+    ~ComposedFrames() { scene.set_frame_observer(nullptr, nullptr); }
+    ComposedFrames(const ComposedFrames &) = delete;
+    ComposedFrames &operator=(const ComposedFrames &) = delete;
+
+    seaside::Scene &scene;
+    wlr_output *output;
+    unsigned count = 0;
+};
+
+// A volume popup on the overlay layer above a fullscreen game, with
+// render.overlays_over_fullscreen off and on, and changed while both show.
+bool run_overlays_over_fullscreen(const Fixture &fixture, seaside::Config config) {
+    auto &desktop = fixture.desktop;
+    auto &scene = fixture.scene;
+    const auto &windows = desktop.windows();
+    auto primary = fixture.output();
+    auto other = fixture.output();
+    REQUIRE(primary && other);
+    auto *output = part3_output_handle(primary.get());
+    REQUIRE(desktop.add_output(output, "HEADLESS-1", output_bounds));
+    REQUIRE(desktop.add_output(part3_output_handle(other.get()), "HEADLESS-2", {160, 0, 160, 90}));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start());
+    Connection connection(fixture.display);
+    Client game;
+    REQUIRE(connection.connect(game) && game.constraints && game.layers && game.outputs[1]);
+    REQUIRE(connection.open(game));
+    REQUIRE(connection.attach(game, 70, 50, true, red));
+    const auto id = desktop.keyboard_window().value_or(0);
+    REQUIRE(id);
+    const auto set_fullscreen = [&](bool on) {
+        return desktop.set_window_fullscreen(id, on).value_or(false) &&
+               connection.wait(game, [&] { return game.configured.fullscreen == on; }) &&
+               connection.attach_configured(game, red);
+    };
+    const auto show_overlays = [&](bool shown) {
+        config.render.overlays_over_fullscreen = shown;
+        desktop.apply_config(config);
+        return connection.roundtrip(game);
+    };
+    const auto presented_as = [&](std::string_view mode) {
+        return connection.wait(
+            game, [&] { return scene.render_status(output).presentation_mode == mode; });
+    };
+    // A new game frame reaches the output, and the game still has the keyboard.
+    const auto game_plays = [&] {
+        const auto frames = part3_output_get_pixel(primary.get()).frames;
+        return connection.attach_configured(game, red) &&
+               connection.wait(
+                   game, [&] { return part3_output_get_pixel(primary.get()).frames > frames; }) &&
+               game.keyboard_surface == game.surface && game.configured.activated &&
+               game.configured.fullscreen && desktop.keyboard_window() == id &&
+               desktop.fullscreen_inhibits_idle(output);
+    };
+    constexpr auto top = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+    constexpr auto left = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+    constexpr auto right = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    const auto popup_at = [&](Layer &layer, unsigned screen, std::uint32_t level,
+                              std::uint32_t keyboard = 0) {
+        layer.create(game, game.outputs[screen], level, top | right, 40, 10, 0);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(layer.role, keyboard);
+        return map_layer(connection, game, layer, 40, 10, green);
+    };
+    constexpr auto overlay_level = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    constexpr double over_x = 150, over_y = 5, beside_x = 20, beside_y = 45;
+
+    Layer bar;
+    bar.create(game, game.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top | left | right, 0, 12, 12);
+    REQUIRE(map_layer(connection, game, bar, 160, 12, blue));
+    REQUIRE(set_fullscreen(true));
+    part3_output_allow_scanout(primary.get());
+    REQUIRE(presented_as("scanout"));
+    const auto configures = game.configures;
+
+    // Off: nothing is drawn over the game, before, during or after the popup.
+    {
+        const ComposedFrames composed(scene, output);
+        Layer popup;
+        REQUIRE(popup_at(popup, 0, overlay_level));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, red) && game_plays());
+        seat.click(over_x, over_y);
+        REQUIRE(connection.roundtrip(game) && game.pointer_surface == game.surface);
+        popup.destroy();
+        REQUIRE(game_plays() && composed.count == 0);
+    }
+
+    // On: a change of the setting shows and hides a popup that is already open.
+    {
+        Layer popup;
+        REQUIRE(popup_at(popup, 0, overlay_level));
+        REQUIRE(show_overlays(true));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, green));
+        REQUIRE(presented_as("composed") && game_plays());
+        // The bar stays hidden and gives its place to the popup.
+        REQUIRE(wait_pixel(connection, game, primary.get(), 20, 5, red));
+        REQUIRE(show_overlays(false));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, red));
+        REQUIRE(presented_as("scanout") && game_plays());
+        REQUIRE(show_overlays(true));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, green));
+
+        // The popup takes the pointer only where it is, and never the keyboard.
+        seat.click(over_x, over_y);
+        REQUIRE(connection.roundtrip(game) && game.pointer_surface == popup.surface);
+        REQUIRE(game_plays());
+        seat.click(beside_x, beside_y);
+        REQUIRE(connection.roundtrip(game) && game.pointer_surface == game.surface);
+        const std::unique_ptr<wl_region, decltype(&wl_region_destroy)> nothing(
+            wl_compositor_create_region(game.compositor), wl_region_destroy);
+        wl_surface_set_input_region(popup.surface, nothing.get());
+        wl_surface_commit(popup.surface);
+        REQUIRE(connection.roundtrip(game));
+        seat.click(over_x, over_y);
+        REQUIRE(connection.roundtrip(game) && game.pointer_surface == game.surface);
+
+        // Closing it by detaching its buffer is enough to resume scanout.
+        wl_surface_attach(popup.surface, nullptr, 0, 0);
+        wl_surface_commit(popup.surface);
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, red));
+        REQUIRE(presented_as("scanout") && game_plays());
+    }
+
+    // Surfaces without a buffer, on other layers or on another output do not
+    // disturb the game.
+    {
+        const ComposedFrames composed(scene, output);
+        Layer unmapped, notification, remote;
+        unmapped.create(game, game.outputs[0], overlay_level, top | right, 40, 10, 0);
+        wl_surface_commit(unmapped.surface);
+        REQUIRE(popup_at(notification, 0, ZWLR_LAYER_SHELL_V1_LAYER_TOP));
+        REQUIRE(popup_at(remote, 1, overlay_level));
+        REQUIRE(wait_pixel(connection, game, other.get(), 150, 5, green));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, red));
+        REQUIRE(game_plays() && composed.count == 0);
+    }
+
+    // A popup that is open first stays when the game goes fullscreen, and the
+    // game gets the keyboard even if the popup had it from a click.
+    {
+        REQUIRE(set_fullscreen(false));
+        Layer menu;
+        REQUIRE(popup_at(menu, 0, overlay_level,
+                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 17, green));
+        seat.click(150, 17);
+        REQUIRE(connection.wait(game, [&] { return game.keyboard_surface == menu.surface; }));
+        xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+        REQUIRE(connection.wait(game, [&] { return game.configured.fullscreen; }));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, green) && game_plays());
+        REQUIRE(presented_as("composed"));
+        // A click still gives it the keyboard, and closing it returns it.
+        seat.click(over_x, over_y);
+        REQUIRE(connection.wait(game, [&] { return game.keyboard_surface == menu.surface; }));
+        menu.destroy();
+        REQUIRE(connection.wait(game, [&] { return game.keyboard_surface == game.surface; }));
+        REQUIRE(presented_as("scanout") && game_plays());
+    }
+
+    // A game that holds the pointer keeps it under a popup, and gives it up to
+    // a layer that takes the keyboard.
+    seat.x = over_x;
+    seat.y = over_y;
+    seat.input->refresh_pointer();
+    unsigned released = 0;
+    const auto check_held_pointer = [&](auto held) {
+        Layer popup;
+        REQUIRE(popup_at(popup, 0, overlay_level));
+        REQUIRE(wait_pixel(connection, game, primary.get(), 150, 5, green));
+        const auto clicks = game.button_releases;
+        seat.click(over_x, over_y);
+        REQUIRE(connection.roundtrip(game) && released == 0 && held() && game_plays());
+        REQUIRE(game.pointer_surface == game.surface && game.button_releases == clicks + 1);
+        Layer launcher;
+        REQUIRE(popup_at(launcher, 0, overlay_level,
+                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE));
+        REQUIRE(connection.wait(game, [&] { return game.keyboard_surface == launcher.surface; }));
+        REQUIRE(connection.wait(game, [&] { return released == 1; }) &&
+                game.pointer_surface == launcher.surface);
+        return true;
+    };
+    {
+        const std::unique_ptr<zwp_locked_pointer_v1, decltype(&zwp_locked_pointer_v1_destroy)> lock(
+            zwp_pointer_constraints_v1_lock_pointer(game.constraints, game.surface, game.pointer,
+                                                    nullptr,
+                                                    ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            zwp_locked_pointer_v1_destroy);
+        const zwp_locked_pointer_v1_listener listener{
+            .locked = [](void *, zwp_locked_pointer_v1 *) {},
+            .unlocked = [](void *data,
+                           zwp_locked_pointer_v1 *) { ++*static_cast<unsigned *>(data); }};
+        zwp_locked_pointer_v1_add_listener(lock.get(), &listener, &released);
+        REQUIRE(connection.roundtrip(game) && seat.locked);
+        REQUIRE(check_held_pointer([&] { return seat.locked; }));
+        // With nothing above the game, it gets the pointer back.
+        REQUIRE(connection.wait(game, [&] { return seat.locked; }));
+    }
+    REQUIRE(connection.roundtrip(game) && !seat.locked);
+    released = 0;
+    {
+        unsigned confined = 0;
+        const std::unique_ptr<zwp_confined_pointer_v1, decltype(&zwp_confined_pointer_v1_destroy)>
+            confinement(zwp_pointer_constraints_v1_confine_pointer(
+                            game.constraints, game.surface, game.pointer, nullptr,
+                            ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+                        zwp_confined_pointer_v1_destroy);
+        struct Counts {
+            unsigned &confined, &released;
+        } counts{confined, released};
+        const zwp_confined_pointer_v1_listener listener{
+            .confined = [](void *data,
+                           zwp_confined_pointer_v1 *) { ++static_cast<Counts *>(data)->confined; },
+            .unconfined =
+                [](void *data, zwp_confined_pointer_v1 *) {
+                    ++static_cast<Counts *>(data)->released;
+                }};
+        zwp_confined_pointer_v1_add_listener(confinement.get(), &listener, &counts);
+        REQUIRE(connection.wait(game, [&] { return confined == 1; }));
+        REQUIRE(check_held_pointer([&] {
+            // It crosses the popup and stops at the edge of the game.
+            part3_input_relative(seat.devices.get(), -60, 0, -60, 0);
+            const bool crossed = seat.x == over_x - 60;
+            part3_input_relative(seat.devices.get(), 200, 0, 200, 0);
+            return crossed && seat.x > over_x && seat.x < output_bounds.width;
+        }));
+    }
+
+    REQUIRE(windows.view(id).geometry == output_bounds);
+    REQUIRE(game.configured.fullscreen && game.configures > configures);
+
+    // Outside fullscreen, a layer over a held pointer takes it.
+    REQUIRE(set_fullscreen(false));
+    REQUIRE(connection.roundtrip(game));
+    const auto window = windows.view(id).geometry;
+    seat.x = window.x + window.width / 2.0;
+    seat.y = window.y + window.height / 2.0;
+    seat.input->refresh_pointer();
+    REQUIRE(connection.wait(game, [&] { return game.pointer_surface == game.surface; }));
+    {
+        const std::unique_ptr<zwp_locked_pointer_v1, decltype(&zwp_locked_pointer_v1_destroy)> lock(
+            zwp_pointer_constraints_v1_lock_pointer(game.constraints, game.surface, game.pointer,
+                                                    nullptr,
+                                                    ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            zwp_locked_pointer_v1_destroy);
+        REQUIRE(connection.roundtrip(game) && seat.locked);
+        Layer popup;
+        const int height = static_cast<int>(seat.y) + 5; // Leaves the lower part of the window.
+        popup.create(game, game.outputs[0], overlay_level, top | left, 160, height, 0);
+        REQUIRE(map_layer(connection, game, popup, 160, height, green));
+        REQUIRE(connection.wait(game, [&] { return game.pointer_surface == popup.surface; }));
+        REQUIRE(!seat.locked);
+    }
+    REQUIRE(connection.roundtrip(game) && !desktop.failed() && !scene.snapshot().failed);
     return true;
 }
 
@@ -8947,6 +9218,15 @@ int main(int argc, char **argv) {
         config.window.gaps_inner = 0;
         config.window.border_width = 0;
         return run_fixture(config, run_layer_shell) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "overlays-over-fullscreen") {
+        config.window.tiling = false;
+        return run_fixture(config,
+                           [&](const Fixture &fixture) {
+                               return run_overlays_over_fullscreen(fixture, config);
+                           })
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "fullscreen-stability") {
         config.window.gaps_outer = 0;

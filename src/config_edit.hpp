@@ -17,6 +17,7 @@ enum class Setting {
     clipboard_history,
     adaptive_sync,
     tearing,
+    overlays_over_fullscreen,
     cursor_theme,
     cursor_size
 };
