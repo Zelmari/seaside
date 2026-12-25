@@ -235,7 +235,8 @@ IpcJson SessionControl::scratchpad() const {
 }
 
 IpcJson SessionControl::PublishedWindow::json() const {
-    return ipc_workspace_reference(workspace, {{"mapped", mapped},
+    return ipc_workspace_reference(workspace, {{"output_id", nullable(output)},
+                                               {"mapped", mapped},
                                                {"floating", !flags.tiled},
                                                {"fullscreen", flags.fullscreen},
                                                {"maximized", flags.maximized},
@@ -261,11 +262,18 @@ IpcJson SessionControl::WindowMetadata::json() const {
             {"has_icon_bitmap", has_icon_bitmap}};
 }
 
+SessionControl::PublishedWindow SessionControl::window_state(WindowId id,
+                                                             const WindowState &window) const {
+    const auto &desktop = desktop_.windows();
+    return {window.home_workspace, desktop.window_flags(id), window.mapped,
+            std::optional<OutputId>(desktop.window_output(id))};
+}
+
 IpcJson SessionControl::window_row(WindowId id, const WindowState &window) const {
-    const PublishedWindow state{window.home_workspace, desktop_.windows().window_flags(id),
-                                window.mapped};
-    auto row = state.json();
+    auto row = window_state(id, window).json();
     row.update(window_metadata(id).json());
+    const char *identifier = scene_.window_metadata(id).identifier;
+    row["identifier"] = identifier ? Json(identifier) : Json(nullptr);
     return row;
 }
 
@@ -502,7 +510,7 @@ void SessionControl::publish(IpcServer &ipc) {
         old = published_windows_.erase(old);
     }
     for (const auto &[id, window] : desktop.state().windows()) {
-        const PublishedWindow next{window.home_workspace, desktop.window_flags(id), window.mapped};
+        const auto next = window_state(id, window);
         auto [previous, inserted] = published_windows_.try_emplace(id, next);
         const bool was_mapped = !inserted && previous->second.mapped;
         if (was_mapped != next.mapped) {

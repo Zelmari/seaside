@@ -59,6 +59,8 @@ class SessionControl {
         WorkspaceId workspace;
         WindowFlags flags;
         bool mapped;
+        // The monitor that owns the workspace, also while it is hidden.
+        std::optional<OutputId> output;
 
         bool operator==(const PublishedWindow &) const = default;
         IpcJson json() const;
@@ -105,6 +107,7 @@ class SessionControl {
     IpcJson diagnostics(Trace &trace) const;
     FocusState focus_state() const;
     WorkspaceState workspace_state(WorkspaceId id) const;
+    PublishedWindow window_state(WindowId id, const WindowState &window) const;
     WindowMetadata window_metadata(WindowId id) const;
 
     Scene &scene_;
