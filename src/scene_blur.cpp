@@ -104,11 +104,13 @@ struct blur_pass {
     const struct wlr_scene_node *stop;
     const struct wlr_box *sample;
     double scale_x, scale_y;
-    std::vector<blur_item> items;
-    bool unchanged;
+    // What the last pass drew, replaced by what this one draws.
+    std::vector<blur_item> &items;
+    // Only compares, and leaves the items alone.
+    bool compare = false;
+    bool unchanged = true;
     size_t count = 0;
     bool failed = false;
-    wlr_surface *blocked_source = nullptr;
 };
 
 struct content_stamp {
@@ -384,6 +386,11 @@ static struct wlr_box pass_destination(const struct blur_pass *pass, const struc
 
 static void record_draw(blur_pass *pass, const blur_draw &draw, wlr_scene_buffer *buffer) {
     const size_t i = pass->count++;
+    pass->unchanged = pass->unchanged && i < pass->items.size() && pass->items[i].draw == draw &&
+                      (!buffer || draw.version != 0);
+    if (pass->compare) {
+        return;
+    }
     if (i == pass->items.size()) {
         try {
             pass->items.emplace_back();
@@ -391,10 +398,8 @@ static void record_draw(blur_pass *pass, const blur_draw &draw, wlr_scene_buffer
             pass->failed = true;
             return;
         }
-        pass->unchanged = false;
     }
     auto &item = pass->items[i];
-    pass->unchanged = pass->unchanged && (!buffer || draw.version != 0) && item.draw == draw;
     item.draw = draw;
     item.buffer = buffer;
 }
@@ -448,7 +453,6 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
         (surface && seaside_wlr_attachment_sync(surface))) {
         // The regular scene pass owns these buffers' release fences.
         // A failed readback could leave a second GPU read in flight.
-        pass->blocked_source = surface;
         pass->failed = true;
         return;
     }
@@ -786,101 +790,150 @@ static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window
     }
 }
 
-bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scene_tree *stack,
-                               struct wlr_scene_tree *window, struct wlr_scene_tree *content,
-                               const pixman_region32_t *area, struct wlr_output *output,
-                               const struct wlr_box *viewport, double strength, int passes,
-                               wlr_surface **blocked_source) {
-    if (blocked_source) {
-        *blocked_source = nullptr;
+namespace {
+
+// Where and how to blur behind a window on one output.
+struct BlurPlan {
+    explicit BlurPlan(const seaside_blur_request &request);
+    ~BlurPlan() { pixman_region32_fini(&coverage); }
+    BlurPlan(const BlurPlan &) = delete;
+    BlurPlan &operator=(const BlurPlan &) = delete;
+
+    bool empty() const { return !pixman_region32_not_empty(&coverage); }
+    bool fits(const blur_patch *patch, const wlr_renderer *renderer) const {
+        return patch && patch->renderer == renderer && patch->sample == sample &&
+               patch->image->buffer.width == width && patch->image->buffer.height == height &&
+               patch->radius == radius && patch->passes == passes &&
+               pixman_region32_equal(&patch->region, &coverage);
     }
-    if (!output->renderer || !output->allocator || wlr_box_empty(viewport) || !isfinite(strength) ||
-        strength <= 0) {
-        seaside_scene_blur_remove_output(*blur, output);
-        return false;
+    blur_pass pass(const seaside_blur_request &request, std::vector<blur_item> &items) const {
+        return {.renderer = request.output->renderer,
+                .stop = &request.window->node,
+                .sample = &sample,
+                .scale_x = (double)width / sample.width,
+                .scale_y = (double)height / sample.height,
+                .items = items};
     }
-    pixman_region32_t coverage, opaque;
+
+    // Empty if there is nothing to blur.
+    pixman_region32_t coverage;
+    wlr_box sample{};
+    int width = 0, height = 0, radius = 0, passes = 0;
+    float opacity = 0;
+};
+
+BlurPlan::BlurPlan(const seaside_blur_request &request) {
     pixman_region32_init(&coverage);
+    const auto &viewport = request.viewport;
+    if (!pixman_region32_not_empty(request.area) || !request.output->renderer ||
+        !request.output->allocator || wlr_box_empty(&viewport) || !isfinite(request.strength) ||
+        request.strength <= 0) {
+        return;
+    }
+    pixman_region32_t opaque;
     pixman_region32_init(&opaque);
-    collect_coverage(&content->node, viewport, &coverage, &opaque);
-    pixman_region32_intersect(&coverage, &coverage, area);
-    if (pixman_region32_not_empty(&coverage)) {
+    collect_coverage(&request.content->node, &viewport, &coverage, &opaque);
+    pixman_region32_intersect(&coverage, &coverage, request.area);
+    if (!empty()) {
         // Remove coverage already hidden by a higher opaque node (including
         // the fullscreen backing rectangle). Invisible effects need no pass.
-        collect_occluders(&stack->node, &window->node, viewport, &opaque);
+        collect_occluders(&request.stack->node, &request.window->node, &viewport, &opaque);
     }
     pixman_region32_subtract(&coverage, &coverage, &opaque);
     pixman_region32_fini(&opaque);
+    if (pixman_region32_n_rects(&coverage) > max_blur_rects) {
+        pixman_region32_clear(&coverage);
+    }
+    if (empty()) {
+        return;
+    }
+    const int extent = viewport.width > viewport.height ? viewport.width : viewport.height;
+    int scale = (extent - 1) / BLUR_MAX_DIMENSION + 1;
+    if (scale < BLUR_DOWNSAMPLE) {
+        scale = BLUR_DOWNSAMPLE;
+    }
+    const double strength = fmin(request.strength, 1);
+    passes = request.passes < 1                 ? 1
+             : request.passes > BLUR_MAX_PASSES ? BLUR_MAX_PASSES
+                                                : request.passes;
+    radius = (int)fmax(1, round(6 * strength));
+    opacity = (float)fmin(1, strength * 6);
+    sample = sample_box(pixman_region32_extents(&coverage), &viewport, radius * passes * scale);
+    width = (sample.width - 1) / scale + 1;
+    height = (sample.height - 1) / scale + 1;
+}
 
+} // namespace
+
+bool seaside_scene_blur_update(struct seaside_scene_blur **blur,
+                               const seaside_blur_request &request) {
+    struct wlr_output *output = request.output;
+    const BlurPlan plan(request);
     struct blur_patch *patch = output_patch(*blur, output);
+    if (plan.empty()) {
+        if (patch) {
+            destroy_patch(patch);
+        }
+        return false;
+    }
     bool applied = false;
-    if (pixman_region32_not_empty(&coverage) &&
-        pixman_region32_n_rects(&coverage) <= max_blur_rects) {
-        const int extent = viewport->width > viewport->height ? viewport->width : viewport->height;
-        int scale = (extent - 1) / BLUR_MAX_DIMENSION + 1;
-        if (scale < BLUR_DOWNSAMPLE) {
-            scale = BLUR_DOWNSAMPLE;
-        }
-        passes = passes < 1 ? 1 : passes > BLUR_MAX_PASSES ? BLUR_MAX_PASSES : passes;
-        strength = fmin(strength, 1);
-        const int radius = (int)fmax(1, round(6 * strength));
-        const float opacity = (float)fmin(1, strength * 6);
-        const struct wlr_box sample =
-            sample_box(pixman_region32_extents(&coverage), viewport, radius * passes * scale);
-        const int width = (sample.width - 1) / scale + 1, height = (sample.height - 1) / scale + 1;
-        const bool same_geometry = patch && patch->renderer == output->renderer &&
-                                   patch->sample == sample && patch->image->buffer.width == width &&
-                                   patch->image->buffer.height == height &&
-                                   pixman_region32_equal(&patch->region, &coverage);
-        blur_pass backdrop{.renderer = output->renderer,
-                           .stop = &window->node,
-                           .sample = &sample,
-                           .scale_x = (double)width / sample.width,
-                           .scale_y = (double)height / sample.height,
-                           .items = patch ? std::move(patch->items) : std::vector<blur_item>{},
-                           .unchanged =
-                               same_geometry && patch->radius == radius && patch->passes == passes};
-        if (collect_backdrop(&backdrop, &stack->node) && !backdrop.failed) {
-            backdrop.unchanged &= backdrop.count == backdrop.items.size();
-            backdrop.items.resize(backdrop.count);
-            struct blur_image *image = backdrop.unchanged ? nullptr : new_image(width, height);
-            const bool ready = backdrop.unchanged ||
-                               (image && render_backdrop(backdrop, output, image, radius, passes));
-            if (ready && same_geometry) {
-                update_patch(patch, window, image, opacity);
-                applied = true;
-            } else if (ready && image) {
-                if (!*blur) {
-                    *blur = static_cast<seaside_scene_blur *>(calloc(1, sizeof(**blur)));
-                    if (*blur) {
-                        wl_list_init(&(*blur)->patches);
-                    }
-                }
+    const bool fits = plan.fits(patch, output->renderer);
+    auto items = patch ? std::move(patch->items) : std::vector<blur_item>{};
+    blur_pass backdrop = plan.pass(request, items);
+    if (collect_backdrop(&backdrop, &request.stack->node) && !backdrop.failed) {
+        const bool unchanged = fits && backdrop.unchanged && backdrop.count == items.size();
+        items.resize(backdrop.count);
+        struct blur_image *image = unchanged ? nullptr : new_image(plan.width, plan.height);
+        const bool ready = unchanged || (image && render_backdrop(backdrop, output, image,
+                                                                  plan.radius, plan.passes));
+        if (ready && fits) {
+            update_patch(patch, request.window, image, plan.opacity);
+            applied = true;
+        } else if (ready && image) {
+            if (!*blur) {
+                *blur = static_cast<seaside_scene_blur *>(calloc(1, sizeof(**blur)));
                 if (*blur) {
-                    if (patch) {
-                        destroy_patch(patch);
-                        patch = nullptr;
-                    }
-                    patch = create_patch(*blur, window, output, &sample, &coverage, image, opacity);
-                    applied = patch != nullptr;
+                    wl_list_init(&(*blur)->patches);
                 }
             }
-            if (applied) {
-                patch->items = std::move(backdrop.items);
-                patch->radius = radius;
-                patch->passes = passes;
-            }
-            if (image) {
-                wlr_buffer_drop(&image->buffer);
+            if (*blur) {
+                if (patch) {
+                    destroy_patch(patch);
+                    patch = nullptr;
+                }
+                patch = create_patch(*blur, request.window, output, &plan.sample, &plan.coverage,
+                                     image, plan.opacity);
+                applied = patch != nullptr;
             }
         }
-        if (blocked_source) {
-            *blocked_source = backdrop.blocked_source;
+        if (applied) {
+            patch->items = std::move(items);
+            patch->radius = plan.radius;
+            patch->passes = plan.passes;
+        }
+        if (image) {
+            wlr_buffer_drop(&image->buffer);
         }
     }
     if (!applied && patch) {
         destroy_patch(patch);
     }
-    pixman_region32_fini(&coverage);
     return applied;
+}
+
+bool seaside_scene_blur_outdated(struct seaside_scene_blur *blur,
+                                 const seaside_blur_request &request) {
+    const BlurPlan plan(request);
+    struct blur_patch *patch = output_patch(blur, request.output);
+    if (plan.empty()) {
+        return patch != nullptr;
+    }
+    std::vector<blur_item> none;
+    blur_pass backdrop = plan.pass(request, patch ? patch->items : none);
+    backdrop.compare = true;
+    if (!collect_backdrop(&backdrop, &request.stack->node) || backdrop.failed) {
+        return patch != nullptr;
+    }
+    return !plan.fits(patch, request.output->renderer) || !backdrop.unchanged ||
+           backdrop.count != patch->items.size();
 }

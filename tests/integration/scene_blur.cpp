@@ -235,8 +235,8 @@ static bool update_blur(seaside_scene_blur **blur, wlr_scene_tree *stack, wlr_sc
                         double strength) {
     pixman_region32_t everywhere;
     pixman_region32_init_rect(&everywhere, geometry.x, geometry.y, geometry.width, geometry.height);
-    const bool applied = seaside_scene_blur_update(blur, stack, window, content, &everywhere,
-                                                   output, &geometry, strength, 2);
+    const bool applied = seaside_scene_blur_update(
+        blur, {stack, window, content, &everywhere, output, geometry, strength, 2});
     pixman_region32_fini(&everywhere);
     return applied;
 }

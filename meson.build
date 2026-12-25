@@ -327,6 +327,7 @@ capture_test = executable(
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, threads],
   link_args: ['-Wl,--wrap=wlr_linux_drm_syncobj_v1_get_surface_state',
+              '-Wl,--wrap=seaside_wlr_attachment_sync',
               '-Wl,--wrap=wlr_linux_drm_syncobj_v1_state_add_release_point',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_create', '-Wl,--wrap=wlr_drm_syncobj_timeline_unref',
               '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_init', '-Wl,--wrap=wlr_drm_syncobj_timeline_waiter_finish',
@@ -1135,7 +1136,7 @@ backdrop_blur_test = executable(
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
-foreach scenario : ['windows', 'protocol', 'regions', 'transforms', 'content', 'window-regions']
+foreach scenario : ['windows', 'protocol', 'regions', 'transforms', 'content', 'window-regions', 'idle']
   test('part11-backdrop-' + scenario, backdrop_blur_test, args: [scenario],
     suite: ['integration', 'part11'], timeout: 30)
 endforeach

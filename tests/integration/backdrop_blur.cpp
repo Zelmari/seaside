@@ -653,6 +653,59 @@ bool run_moving_content(const Fixture &fixture) {
     return true;
 }
 
+// Frames cost power, so only what shows through the blur may cause them.
+bool run_idle(const Fixture &fixture) {
+    auto output = fixture.output(), other = fixture.output();
+    REQUIRE(output && other);
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get(), other.get()}));
+    auto &screen = *stage.screens[0], &second = *stage.screens[1];
+    auto &client = stage.client;
+    Layer bar, hidden, cover;
+    REQUIRE(stage.show_bar(bar, 16));
+    auto *blur = stage.blur(bar.surface, {{0, 0, 80, 16}});
+    REQUIRE(stage.expect_blur(screen, {{0, 0, 80, 16}}));
+    REQUIRE(stage.idle());
+
+    // Commits that show nothing new, here or on the other monitor.
+    for (int i = 0; i < 5; ++i) {
+        wl_surface_commit(bar.surface);
+        wl_surface_commit(stage.backdrops[1]->surface);
+        REQUIRE(stage.idle());
+    }
+    // The other monitor changes and this one rests.
+    const unsigned before = screen.frames();
+    for (const auto color : {red, green, blue}) {
+        const unsigned drawn = second.frames();
+        REQUIRE(
+            paint_argb(client, stage.backdrops[1]->surface, 160, 90, solid(0xff000000 | color)));
+        REQUIRE(stage.connection.wait(client, [&] { return second.frames() > drawn; }));
+        REQUIRE(stage.idle() && screen.frames() == before);
+    }
+
+    // Something changes below an opaque panel. It is not visible itself, but
+    // shines into the blur next to the panel.
+    hidden.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM,
+                  ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 40, 32, -1);
+    REQUIRE(stage.show(hidden, solid(0xff000000 | red)));
+    cover.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+                 ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 40, 32, -1);
+    auto *opaque = wl_compositor_create_region(client.compositor);
+    wl_region_add(opaque, 0, 0, 40, 32);
+    wl_surface_set_opaque_region(cover.surface, opaque);
+    wl_region_destroy(opaque);
+    REQUIRE(stage.show(cover, solid(0xff000000 | green)));
+    const auto tint = [&] { return screen.at(42, 8); };
+    REQUIRE(stage.connection.wait(
+        client, [&] { return screen.at(8, 8) == green && (tint() >> 16) > (tint() & 0xff); }));
+    REQUIRE(stage.idle());
+    REQUIRE(paint_argb(client, hidden.surface, 40, 32, solid(0xff000000 | blue)));
+    REQUIRE(stage.connection.wait(client, [&] { return (tint() >> 16) < (tint() & 0xff); }));
+    REQUIRE(stage.idle());
+    ext_background_effect_surface_v1_destroy(blur);
+    return true;
+}
+
 bool run_window_regions(const Fixture &fixture) {
     auto output = fixture.output();
     REQUIRE(output);
@@ -774,6 +827,7 @@ int main(int argc, char **argv) {
         {"regions", [&] { return run(run_regions); }},
         {"content", [&] { return run(run_moving_content); }},
         {"window-regions", [&] { return run(run_window_regions); }},
+        {"idle", [&] { return run(run_idle); }},
         {"cost", [&] { return run(run_cost); }},
         {"transforms",
          [&] {
