@@ -54,8 +54,8 @@ A failed request gets an `error` instead of a `result`:
 {"v":1,"id":2,"seq":57,"ok":false,"error":{"code":"no_target","message":"No eligible target for this action"}}
 ```
 
-`seasidectl` prints the same line, so it is a quick way to see what a reply looks
-like. This query is `seasidectl focus`.
+`seasidectl` prints the same line, so it is a quick way to see what a reply
+looks like. This query is `seasidectl focus`.
 
 A request has exactly these four fields. All of them are required.
 
@@ -151,8 +151,8 @@ class Seaside:
 
     def request(self, method, **params):
         self.last_id += 1
-        message = {"v": 1, "id": self.last_id, "method": method, "params": params}
-        self.socket.sendall(json.dumps(message).encode() + b"\n")
+        request = dict(v=1, id=self.last_id, method=method, params=params)
+        self.socket.sendall(json.dumps(request).encode() + b"\n")
         while True:
             reply = self.read()
             if "event" in reply:
@@ -167,7 +167,8 @@ class Seaside:
 
 
 def show(windows):
-    print([row["title"] for row in windows.values() if row["mapped"]], flush=True)
+    titles = [row["title"] for row in windows.values() if row["mapped"]]
+    print(titles, flush=True)
 
 
 seaside = Seaside()
@@ -304,8 +305,8 @@ the integration it waits for. The others come with `native_error`, a negative
 system error number, or 0.
 
 Each audio entry has `requested`, the configured device name or `auto`,
-`effective`, the PipeWire name of the device in use or null, and `state`: `auto`,
-`checking`, `device-unavailable`, `applied` or `pending`.
+`effective`, the PipeWire name of the device in use or null, and `state`:
+`auto`, `checking`, `device-unavailable`, `applied` or `pending`.
 
 ```json
 {"v":1,"id":1,"method":"query.status","params":{}}
@@ -415,8 +416,8 @@ No parameters. Command: `seasidectl settings`
 | `state` | string | `system`, `checking`, `applied`, `changed-externally` (another program changed it afterwards), `unsupported` (this computer does not offer it), `denied` (no permission) or `unavailable` (no power profile service) |
 
 `cursor` has a `theme` and a `size`, and a `message` that explains a problem or
-is null. Both have `requested` (the configured value or `auto`), `effective` (the
-value in use) and `source` (`config`, `environment`, `user-default` or
+is null. Both have `requested` (the configured value or `auto`), `effective`
+(the value in use) and `source` (`config`, `environment`, `user-default` or
 `built-in`).
 
 `applications` has `default_browser` and `open_with`. The second has one entry
@@ -634,8 +635,8 @@ Command: `seasidectl window icon ID`
 | `icon_name` | string or null | The icon's name in the icon theme |
 | `png_base64` | string or null | The picture as a PNG file in Base64, at most 64 by 64 pixels |
 
-Use the named icon if your icon theme has it, and the picture otherwise. Both are
-null if the app supplied neither. Fails with `not_found` if there is no such
+Use the named icon if your icon theme has it, and the picture otherwise. Both
+are null if the app supplied neither. Fails with `not_found` if there is no such
 window.
 
 ```json
@@ -836,4 +837,507 @@ No parameters. Command: `seasidectl debug render`
     "discarded_frames":3,
     "last_presentation_ns":"5123456789012"}],
   "trace":{"state":"empty","entries":0,"bytes":0,"dropped_samples":0,"stop_reason":null}}}
+```
+
+## Actions
+
+Actions change something. Unless a method says otherwise, the result has these
+two fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `accepted` | boolean | Always true. A refused action is an error. |
+| `changed` | boolean | False if everything was already as you asked |
+
+Many actions take an optional `window_id`. Without it, they act on the window
+with the keyboard, the one [`query.focus`](#queryfocus) names. They fail with:
+
+- `no_target` if you gave no `window_id` and no window has the keyboard
+- `not_found` if no window has the ID you gave
+- `invalid_state` if the window is not mapped or cannot do this now. The methods
+  below list the common reasons.
+
+The events about a change can arrive before or after the reply.
+
+### `action.focus`
+
+Moves the focus to the nearest window in a direction on the active workspace.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `direction` | yes | `left`, `right`, `up` or `down` |
+
+Command: `seasidectl focus DIR`
+
+At the edge it continues from the other side, except to the left and right in
+the scrolling layout. Fails with `no_target` if there is no window to move to.
+
+```json
+{"v":1,"id":20,"method":"action.focus","params":{"direction":"left"}}
+```
+
+```json
+{"v":1,"id":20,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.cycle_focus_mru`
+
+Focuses the visible window you used most recently before the current one.
+
+No parameters.
+
+Calling it again goes back, so it switches between two windows. Windows on
+hidden workspaces do not count. Fails with `no_target` if there is no other
+visible window.
+
+```json
+{"v":1,"id":21,"method":"action.cycle_focus_mru","params":{}}
+```
+
+```json
+{"v":1,"id":21,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.workspace_select`
+
+Shows a workspace on the monitor it belongs to and makes it active.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `workspace_id` | yes | integer from 1 to 10 |
+
+Command: `seasidectl workspace N`
+
+Fails with `no_target` if there is no monitor.
+
+```json
+{"v":1,"id":22,"method":"action.workspace_select","params":{"workspace_id":2}}
+```
+
+```json
+{"v":1,"id":22,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.scratchpad_toggle`
+
+Shows the scratchpad on the primary monitor, or hides it.
+
+No parameters. Command: `seasidectl scratchpad toggle`
+
+Fails with `no_target` if there is no monitor.
+
+```json
+{"v":1,"id":23,"method":"action.scratchpad_toggle","params":{}}
+```
+
+```json
+{"v":1,"id":23,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_focus`
+
+Focuses a window, first showing its workspace or the scratchpad if hidden.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | yes | window ID |
+
+Command: `seasidectl window focus ID`
+
+This also takes the keyboard back from a panel, unless the panel asked for
+exclusive keyboard use. Fails with `invalid_state` if the window is not mapped
+or there is no monitor to show it on.
+
+```json
+{"v":1,"id":24,"method":"action.window_focus","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":24,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_to_workspace`
+
+Moves a window and its dialogs to a workspace, shows that workspace and focuses
+the window.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `workspace_id` | yes | integer from 1 to 10 |
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window to-workspace N`
+
+Fails with `invalid_state` for a dialog that is not in the scratchpad, because
+it stays with its parent window, and if there is no monitor.
+
+```json
+{"v":1,"id":25,"method":"action.window_to_workspace","params":{"workspace_id":3,"window_id":12}}
+```
+
+```json
+{"v":1,"id":25,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_move_background`
+
+Moves a window and its dialogs from one hidden workspace to another, without
+changing what you see.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | yes | window ID |
+| `workspace_id` | yes | integer from 1 to 10 |
+
+Command: `seasidectl window move-background ID --workspace N`
+
+Fails with `invalid_state` if either workspace is visible on any monitor, or if
+the window or one of its dialogs is pinned.
+
+```json
+{"v":1,"id":26,"method":"action.window_move_background","params":{"window_id":12,"workspace_id":5}}
+```
+
+```json
+{"v":1,"id":26,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_to_scratchpad`
+
+Moves a window and its dialogs to the scratchpad.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window to-scratchpad`
+
+A pinned window is unpinned. If the scratchpad is hidden, the window disappears
+from view until you open it.
+
+```json
+{"v":1,"id":27,"method":"action.window_to_scratchpad","params":{}}
+```
+
+```json
+{"v":1,"id":27,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_toggle_tiling`
+
+Switches a window between tiled and floating.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window toggle-tiling`
+
+Fails with `invalid_state` for a dialog and for a pinned, fullscreen or
+maximized window.
+
+```json
+{"v":1,"id":28,"method":"action.window_toggle_tiling","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":28,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_toggle_pin`
+
+Pins a window, so it stays visible on every workspace of its monitor, or unpins
+it.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window toggle-pin`
+
+Fails with `invalid_state` for a dialog and for a window in the scratchpad.
+
+```json
+{"v":1,"id":29,"method":"action.window_toggle_pin","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":29,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_toggle_always_on_top`
+
+Keeps a window above the others, or stops doing so.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window toggle-always-on-top [ID]`
+
+```json
+{"v":1,"id":30,"method":"action.window_toggle_always_on_top","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":30,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_toggle_maximize`
+
+Maximizes a window, or restores it.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window toggle-maximize`
+
+```json
+{"v":1,"id":31,"method":"action.window_toggle_maximize","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":31,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_toggle_fullscreen`
+
+Makes a window fullscreen, or restores it.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window toggle-fullscreen`
+
+```json
+{"v":1,"id":32,"method":"action.window_toggle_fullscreen","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":32,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_close`
+
+Asks an app to close a window, like the close button.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window close`
+
+The app decides, and may ask whether to save first. That is why `changed` is
+always false. To learn that the window has closed, wait for
+[`window.unmapped`](#windowunmapped) or [`window.destroyed`](#windowdestroyed).
+
+```json
+{"v":1,"id":33,"method":"action.window_close","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":33,"seq":57,"ok":true,"result":{"accepted":true,"changed":false}}
+```
+
+### `action.window_move`
+
+Moves a tiled window one place in a direction, or a floating window by 32
+logical pixels.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `direction` | yes | `left`, `right`, `up` or `down` |
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window move DIR`
+
+Fails with `invalid_state` if a tiled window has nowhere to go, and for a
+fullscreen or maximized window.
+
+```json
+{"v":1,"id":34,"method":"action.window_move","params":{"direction":"right","window_id":12}}
+```
+
+```json
+{"v":1,"id":34,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_swap`
+
+Swaps a tiled window with its neighbour in a direction.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `direction` | yes | `left`, `right`, `up` or `down` |
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window swap DIR`
+
+Fails with `invalid_state` if the window is not tiled, not visible, or has no
+neighbour there.
+
+```json
+{"v":1,"id":35,"method":"action.window_swap","params":{"direction":"right","window_id":12}}
+```
+
+```json
+{"v":1,"id":35,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.window_resize`
+
+Makes a window larger or smaller.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `direction` | yes | `left`, `right`, `up` or `down` |
+| `delta` | no | integer from 1 to 2147483647, in logical pixels. Without it, 32. |
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window resize DIR [N]`
+
+`right` and `down` make a floating window wider and taller, `left` and `up`
+narrower and shorter. For a tiled window, the edge it shares with its neighbour
+moves in that direction. In the scrolling layout, `left` and `right` make the
+column narrower and wider, and `up` and `down` are not possible. Fails with
+`invalid_state` for a fullscreen or maximized window and for a tile that cannot
+be resized that way.
+
+```json
+{"v":1,"id":36,"method":"action.window_resize","params":{"direction":"right","delta":64,"window_id":12}}
+```
+
+```json
+{"v":1,"id":36,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
+### `action.launch_workspace`
+
+Starts a Wayland app so that its windows open on a hidden workspace.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `workspace_id` | yes | integer from 1 to 10 |
+| `argv` | yes | array of strings: the program and its arguments. No shell is involved. The program must not be empty, and no string may contain a NUL byte. |
+
+Command: `seasidectl launch --workspace N -- PROGRAM [ARGUMENT...]`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `accepted` | boolean | Always true |
+| `workspace_id` | integer | The workspace you asked for |
+| `pid` | integer | The process ID of the program |
+| `window_id` | integer | The first window it opened |
+
+The reply comes when the first window opens, or after 8 seconds without one. The
+app gets its own Wayland connection, and neither `WAYLAND_DISPLAY` nor
+`SEASIDE_SOCKET`. Use a program that opens its own window. One that hands over
+to an instance that is already running does not work. The user guide has [more
+about this](user-guide.md#control-the-session).
+
+| Code | Meaning |
+|---|---|
+| `workspace_visible` | The workspace is on a monitor, or came into view before the window opened |
+| `unsupported_launch` | No window opened on the app's own connection, or the program is `footclient` |
+| `launch_failed` | The program could not be started. The message has the system error. |
+
+```json
+{"v":1,"id":37,"method":"action.launch_workspace","params":{"workspace_id":5,"argv":["foot","--title=build"]}}
+```
+
+```json
+{"v":1,"id":37,"seq":57,"ok":true,"result":{"accepted":true,"workspace_id":5,"pid":4711,"window_id":13}}
+```
+
+### `action.night_light_set`
+
+Turns night light on or off and saves the choice.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `enabled` | yes | boolean |
+
+Command: `seasidectl night-light on` or `off`
+
+The result also has `revision`, and the errors are those of
+[`action.settings_update`](#actionsettings_update). To toggle, use that method.
+
+```json
+{"v":1,"id":38,"method":"action.night_light_set","params":{"enabled":true}}
+```
+
+```json
+{"v":1,"id":38,"seq":57,"ok":true,"result":{"accepted":true,"changed":true,"revision":5}}
+```
+
+### `action.settings_update`
+
+Changes one setting, saves it to the user's configuration file and applies it.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `setting` | yes | string: a name from the table below |
+| `value` | yes | the new value, see below. It must be present even if it is null. |
+| `chord` | no | string: the shortcut to change, such as `Super+N`. Only for `keybinds`. |
+| `revision` | no | integer from 0 to 9007199254740991: the `revision` you read earlier. The update fails if the settings have changed since. |
+
+Command: `seasidectl settings set SETTING VALUE`, and for shortcuts
+`seasidectl keybind`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `accepted` | boolean | Always true |
+| `changed` | boolean | Whether the file was changed |
+| `revision` | integer | The revision now in effect |
+
+| Setting | Value |
+|---|---|
+| `keybinds` | with `chord`: an action as a string, or null to remove the shortcut. Without `chord`: null, which restores the built-in shortcuts. |
+| `night_light.enabled` | boolean, or `toggle` |
+| `night_light.temperature_kelvin` | integer from 1000 to 10000 |
+| `power.profile` | `saver`, `balanced`, `performance`, or null to leave the profile alone |
+| `idle.display_off_after_minutes` | integer from 0 (never) to 1440 |
+| `window.allow_edge_drag` | boolean |
+| `clipboard.history` | boolean |
+| `render.adaptive_sync` | `off`, `fullscreen`, `always` or `toggle` |
+| `render.tearing` | `off`, `client`, `always` or `toggle` |
+| `cursor.theme` | the name of a cursor theme, or `auto` |
+| `cursor.size` | integer from 8 to 128, or `auto` |
+
+The reply comes when the new configuration is in effect. `revision` in the
+result is the new revision. `changed` is false if the file already said so.
+
+| Code | Meaning |
+|---|---|
+| `settings_conflict` | The settings have a newer `revision`, the file changed at the same time, or the active configuration is not a valid user file. Read `query.settings` again. If `query.config` has an `error`, fix the file first. |
+| `settings_busy` | 8 changes are already waiting |
+| `settings_write_failed` | The file could not be written |
+| `settings_apply_timeout` | The change was saved, but did not take effect within 4 seconds |
+| `config_rejected` | The change was saved, but the session could not apply the configuration |
+
+```json
+{"v":1,"id":39,"method":"action.settings_update","params":{"setting":"keybinds","chord":"Super+N","value":"night_light toggle","revision":5}}
+```
+
+```json
+{"v":1,"id":39,"seq":57,"ok":true,"result":{"accepted":true,"changed":true,"revision":6}}
+```
+
+### `action.exit`
+
+Ends the session.
+
+No parameters. Command: `seasidectl exit`
+
+All windows close. The reply is still sent, then the connection closes.
+`changed` is false if the session was already ending.
+
+```json
+{"v":1,"id":40,"method":"action.exit","params":{}}
+```
+
+```json
+{"v":1,"id":40,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
 ```
