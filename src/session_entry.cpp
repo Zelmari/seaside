@@ -1,4 +1,5 @@
 #include "automation.hpp"
+#include "background_effect.hpp"
 #include "build_info.hpp"
 #include "cursor_theme.hpp"
 #include "idle_power.hpp"
@@ -257,6 +258,14 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             return false;
         }
         config_ = std::move(*live);
+        // Too slow to offer to every bar without a graphics card.
+        const char *renderer = seaside_wlr_renderer_name(server_.renderer());
+        if (renderer && renderer == std::string_view("gles2")) {
+            background_effect_ = seaside::BackgroundEffect::create(server_.display());
+            if (!background_effect_) {
+                return false;
+            }
+        }
         apply_render_policy();
         apply_idle_timeout();
         apply_service_preferences();
@@ -921,8 +930,11 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         scene_.set_render_policy(config.render.direct_scanout,
                                  scene_tearing_mode(config.render.tearing),
                                  config.night_light.enabled, config.night_light.temperature_kelvin);
-        scene_.set_blur(config.render.blur.enabled, config.render.blur.strength,
-                        config.render.blur.passes);
+        const auto &blur = config.render.blur;
+        scene_.set_blur(blur.enabled, blur.strength, blur.passes);
+        if (background_effect_) {
+            background_effect_->set_blur(blur.enabled && blur.strength > 0);
+        }
     }
 
     void remember_adaptive_sync(seaside::AdaptiveSync mode) noexcept {
@@ -1680,6 +1692,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::Desktop desktop_;
     std::unique_ptr<seaside::WindowList> window_list_;
     std::unique_ptr<seaside::WorkspaceList> workspace_list_;
+    // Null if Seaside doesn't draw with OpenGL ES.
+    std::unique_ptr<seaside::BackgroundEffect> background_effect_;
     std::optional<seaside::Automation> automation_;
     std::unique_ptr<seaside::SessionLock> lock_;
     seaside::OutputConfig outputs_;

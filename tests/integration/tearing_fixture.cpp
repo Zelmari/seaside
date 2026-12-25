@@ -1,7 +1,9 @@
 #include "tearing_fixture.hpp"
 
+#include "background_effect.hpp"
 #include "content-type-v1-client-protocol.h"
 #include "cursor_generation.hpp"
+#include "ext-background-effect-v1-client-protocol.h"
 #include "scene_bridge.hpp"
 #include "server.hpp"
 #include "tearing-control-v1-client-protocol.h"
@@ -165,6 +167,9 @@ struct TearingFixture::State {
     struct zwlr_layer_shell_v1 *layers = nullptr;
     struct zwlr_layer_surface_v1 *layer = nullptr;
     struct wl_surface *layer_surface = nullptr;
+    std::unique_ptr<seaside::BackgroundEffect> background_effect;
+    struct ext_background_effect_manager_v1 *effects = nullptr;
+    struct ext_background_effect_surface_v1 *layer_effect = nullptr;
     struct wlr_output *layer_output = nullptr;
     bool layer_configured = false;
     enum seaside_tearing_mode mode = SEASIDE_TEARING_CLIENT;
@@ -181,6 +186,9 @@ struct TearingFixture::State {
     bool create_cursor() noexcept;
     bool commit_buffer() noexcept;
 };
+
+static const struct ext_background_effect_manager_v1_listener effects_listener = {
+    .capabilities = [](void *, struct ext_background_effect_manager_v1 *, uint32_t) noexcept {}};
 
 static void registry_add(void *data, struct wl_registry *registry, uint32_t name,
                          const char *interface, uint32_t version) noexcept {
@@ -206,6 +214,10 @@ static void registry_add(void *data, struct wl_registry *registry, uint32_t name
     } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->layers = static_cast<zwlr_layer_shell_v1 *>(
             wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 4));
+    } else if (strcmp(interface, ext_background_effect_manager_v1_interface.name) == 0) {
+        state->effects = static_cast<ext_background_effect_manager_v1 *>(
+            wl_registry_bind(registry, name, &ext_background_effect_manager_v1_interface, 1));
+        ext_background_effect_manager_v1_add_listener(state->effects, &effects_listener, state);
     }
 }
 
@@ -308,6 +320,12 @@ static void destroy_icon(TearingFixture::State *state) noexcept {
 
 TearingFixture::State::~State() noexcept {
     destroy_icon(this);
+    if (layer_effect) {
+        ext_background_effect_surface_v1_destroy(layer_effect);
+    }
+    if (effects) {
+        ext_background_effect_manager_v1_destroy(effects);
+    }
     if (layer) {
         zwlr_layer_surface_v1_destroy(layer);
     }
@@ -396,6 +414,7 @@ TearingFixture::State::~State() noexcept {
     injected_state = 0;
     atomic_interface = false;
     atomic_async = legacy_async = true;
+    background_effect.reset();
     server.reset();
 }
 
@@ -520,6 +539,8 @@ bool TearingFixture::State::start() noexcept {
     scene = seaside_scene_create(display);
     CHECK(scene);
     seaside_scene_set_window_handler(scene, window_event, this);
+    background_effect = seaside::BackgroundEffect::create(display);
+    CHECK(background_effect);
 
     // A 1 Hz mode keeps the headless frame timer out of the way. Vblanks
     // come only from present().
@@ -832,6 +853,20 @@ bool TearingFixture::open_layer(struct wlr_output *output, uint32_t layer,
     return sync() && sync();
 }
 
+bool TearingFixture::blur_layer() noexcept {
+    State &state = *state_;
+    CHECK(state.effects && state.layer && !state.layer_effect);
+    seaside_scene_set_blur(state.scene, true, 1, 2);
+    state.layer_effect =
+        ext_background_effect_manager_v1_get_background_effect(state.effects, state.layer_surface);
+    struct wl_region *region = wl_compositor_create_region(state.compositor);
+    wl_region_add(region, 0, 0, layer_size, layer_size);
+    ext_background_effect_surface_v1_set_blur_region(state.layer_effect, region);
+    wl_region_destroy(region);
+    wl_surface_commit(state.layer_surface);
+    return sync() && sync();
+}
+
 bool TearingFixture::unmap_layer() noexcept {
     wl_surface_attach(state_->layer_surface, nullptr, 0, 0);
     wl_surface_commit(state_->layer_surface);
@@ -840,6 +875,10 @@ bool TearingFixture::unmap_layer() noexcept {
 
 bool TearingFixture::close_layer() noexcept {
     State &state = *state_;
+    if (state.layer_effect) {
+        ext_background_effect_surface_v1_destroy(state.layer_effect);
+        state.layer_effect = nullptr;
+    }
     zwlr_layer_surface_v1_destroy(state.layer);
     wl_surface_destroy(state.layer_surface);
     state.layer = nullptr;

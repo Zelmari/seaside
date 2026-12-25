@@ -8,6 +8,7 @@ extern "C" {
 }
 
 static struct wlr_output *reject_next;
+static unsigned reject_count;
 struct part8_async_model part8_async;
 
 extern "C" bool __real_wlr_output_commit_state(struct wlr_output *output,
@@ -44,7 +45,9 @@ static bool commit_async_model(struct wlr_output *output, const struct wlr_outpu
 extern "C" bool __wrap_wlr_output_commit_state(struct wlr_output *output,
                                                const struct wlr_output_state *state) {
     if (output == reject_next && (state->committed & WLR_OUTPUT_STATE_BUFFER)) {
-        reject_next = nullptr;
+        if (--reject_count == 0) {
+            reject_next = nullptr;
+        }
         return false;
     }
     if (output && output == part8_async.output && (state->committed & WLR_OUTPUT_STATE_BUFFER)) {
@@ -53,8 +56,9 @@ extern "C" bool __wrap_wlr_output_commit_state(struct wlr_output *output,
     return __real_wlr_output_commit_state(output, state);
 }
 
-void part8_reject_next_frame(struct wlr_output *output) {
+void part8_reject_next_frame(struct wlr_output *output, unsigned count) {
     reject_next = output;
+    reject_count = count;
     wlr_output_schedule_frame(output);
 }
 

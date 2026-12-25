@@ -1066,9 +1066,10 @@ static bool check_blur_recovery(CaptureFixture *fixture, seaside::Scene &scene) 
           fixture->output->commit_seq == blocked_seq);
     CHECK(paint(fixture, lower.surface, 20, 14, CURSOR_RGB) && pump_for(fixture, 80) &&
           output.frames == settled);
-    capture_test_set_explicit_surface(nullptr); // orphaned until the next attachment
+    capture_test_orphan_explicit_surface();
     wl_surface_commit(lower.surface);
     CHECK(pump_for(fixture, 80) && output.frames == settled);
+    capture_test_set_explicit_surface(nullptr);
 
     // Repaint and reattach the very same wl_buffer after its release. This
     // replacement has no visible scene damage and requests no frame callback.
@@ -1123,8 +1124,7 @@ static bool check_blur_recovery(CaptureFixture *fixture, seaside::Scene &scene) 
     wl_subsurface_place_below(role, lower.surface);
     wl_surface_commit(lower.surface); // stacking changed, child still blocks
     CHECK(pump_for(fixture, 80) && output.pixels == blocked &&
-          fixture->output->commit_seq == before + 1);
-    before = fixture->output->commit_seq;
+          fixture->output->commit_seq == before);
     wl_surface_commit(lower.surface);
     CHECK(pump_for(fixture, 80) && fixture->output->commit_seq == before);
     wl_subsurface_set_position(role, -80, 2);

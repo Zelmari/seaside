@@ -4,6 +4,7 @@
 #include "wlr_compat.hpp"
 
 #include <cstdlib>
+#include <utility>
 extern "C" {
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pass.h>
@@ -20,10 +21,15 @@ static constinit wlr_linux_drm_syncobj_surface_v1_state surface_state = [] {
 static struct wlr_drm_syncobj_timeline_waiter *pending;
 static wlr_drm_syncobj_timeline_ready_callback completed;
 static bool enabled, signalled;
-static wlr_surface *explicit_surface;
+static wlr_surface *explicit_surface, *orphaned_surface;
 
 void capture_test_set_explicit_surface(wlr_surface *surface) {
     explicit_surface = surface;
+    orphaned_surface = nullptr;
+}
+
+void capture_test_orphan_explicit_surface(void) {
+    orphaned_surface = std::exchange(explicit_surface, nullptr);
 }
 
 static void require(bool condition) noexcept {
@@ -52,6 +58,7 @@ void capture_test_complete_fence(void) {
 }
 
 extern "C" {
+wlr_linux_drm_syncobj_surface_v1_state *__real_seaside_wlr_attachment_sync(wlr_surface *surface);
 struct wlr_linux_drm_syncobj_surface_v1_state *
 __real_wlr_linux_drm_syncobj_v1_get_surface_state(struct wlr_surface *surface);
 struct wlr_linux_drm_syncobj_surface_v1_state *
@@ -59,6 +66,11 @@ __wrap_wlr_linux_drm_syncobj_v1_get_surface_state(struct wlr_surface *surface) {
     return enabled || surface == explicit_surface
                ? &surface_state
                : __real_wlr_linux_drm_syncobj_v1_get_surface_state(surface);
+}
+
+wlr_linux_drm_syncobj_surface_v1_state *__wrap_seaside_wlr_attachment_sync(wlr_surface *surface) {
+    return surface && surface == orphaned_surface ? &surface_state
+                                                  : __real_seaside_wlr_attachment_sync(surface);
 }
 
 bool __wrap_wlr_linux_drm_syncobj_v1_state_add_release_point(
