@@ -8146,24 +8146,50 @@ struct SocketTest : WindowListTest {
         REQUIRE(setenv("XDG_RUNTIME_DIR", runtime.path().c_str(), 1) == 0);
         auto created = seaside::IpcServer::create(
             fixture.scene.event_loop(), "wayland-0",
-            [](std::string_view, const seaside::IpcJson &) -> seaside::IpcResult {
-                return std::unexpected(seaside::IpcError{"unknown_method", "Unexpected query"});
+            [this](std::string_view method, const seaside::IpcJson &) -> seaside::IpcResult {
+                control.publish_before(method, *ipc);
+                return seaside::IpcJson{{"windows", control.windows()}};
             },
             [] {});
         REQUIRE(created);
         ipc = std::move(*created);
-        desktop.on_projection([this] { control.publish(*ipc); });
+        desktop.on_projection([this] {
+            if (!paused) {
+                control.publish(*ipc);
+            }
+        });
         desktop.on_metadata([this](WindowId id) { control.publish_metadata(*ipc, id); });
         fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         sockaddr_un address{.sun_family = AF_UNIX, .sun_path = {}};
         REQUIRE(ipc->path().size() < sizeof(address.sun_path));
         std::ranges::copy(ipc->path(), address.sun_path);
         REQUIRE(connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0);
-        constexpr std::string_view subscribe =
-            "{\"v\":1,\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
-        REQUIRE(send(fd, subscribe.data(), subscribe.size(), MSG_NOSIGNAL) ==
-                static_cast<ssize_t>(subscribe.size()));
-        return wait([&] { return received.size() == 1 && received.front()["ok"] == true; });
+        return request("events.subscribe").has_value();
+    }
+
+    // Returns the result. Events that arrive before it stay in received.
+    std::optional<seaside::IpcJson> request(std::string_view method) {
+        const auto line = seaside::IpcJson{{"v", 1},
+                                           {"id", ++last_request},
+                                           {"method", method},
+                                           {"params", seaside::IpcJson::object()}}
+                              .dump() +
+                          '\n';
+        if (send(fd, line.data(), line.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(line.size())) {
+            return std::nullopt;
+        }
+        std::optional<seaside::IpcJson> result;
+        wait([&] {
+            const auto reply = std::ranges::find_if(received, [&](const auto &record) {
+                return record.contains("id") && record["id"] == last_request;
+            });
+            if (reply != received.end() && reply->at("ok") == true) {
+                result = reply->at("result");
+                received.erase(reply);
+            }
+            return result.has_value();
+        });
+        return result;
     }
 
     // Runs the session until the condition holds. Events collect in received.
@@ -8213,7 +8239,10 @@ struct SocketTest : WindowListTest {
     seaside::OutputConfig outputs;
     seaside::SessionControl control;
     std::unique_ptr<seaside::IpcServer> ipc;
+    // Like a session whose monitors are away.
+    bool paused = false;
     int fd = -1;
+    std::uint64_t last_request = 0;
     std::string unread;
     std::vector<seaside::IpcJson> received;
 };
@@ -8283,6 +8312,65 @@ bool run_socket_metadata(const Fixture &fixture) {
     REQUIRE(test.wait(
         [&] { return std::chrono::steady_clock::now() > quiet + std::chrono::milliseconds(300); }));
     REQUIRE(test.received.back().at("event") != "window.metadata_changed");
+    REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+// What a query told must not become wrong without an event.
+bool run_socket_queries(const Fixture &fixture) {
+    SocketTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    const auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                           capture->copy_manager()));
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, "start") && test.wait_event("window.mapped"));
+    const auto query = [&]() -> seaside::IpcJson {
+        const auto result = test.request("query.windows");
+        return result && result->at("windows").size() == 1 ? result->at("windows")[0] : nullptr;
+    };
+
+    // The title returns to the reported one after a query saw another.
+    xdg_toplevel_set_title(window.toplevel, "first");
+    REQUIRE(connection.roundtrip(window) && test.wait_event("window.metadata_changed"));
+    test.received.clear();
+    xdg_toplevel_set_title(window.toplevel, "second");
+    REQUIRE(connection.roundtrip(window) && query()["title"] == "second");
+    REQUIRE(test.events("window.metadata_changed").empty());
+    xdg_toplevel_set_title(window.toplevel, "first");
+    REQUIRE(connection.roundtrip(window) && test.wait_event("window.metadata_changed"));
+    REQUIRE(test.events("window.metadata_changed").front()["title"] == "first");
+
+    // The window hides and returns while nothing is reported.
+    const auto old = query();
+    test.received.clear();
+    test.paused = true;
+    wl_surface_attach(window.surface, nullptr, 0, 0);
+    wl_surface_commit(window.surface);
+    REQUIRE(connection.roundtrip(window));
+    wl_surface_commit(window.surface);
+    REQUIRE(connection.roundtrip(window) &&
+            connection.attach(window, ordinary_width, ordinary_height, true, green));
+    REQUIRE(test.desktop.windows().state().window(id)->mapped && test.received.empty());
+    const auto fresh = query();
+    REQUIRE(fresh["identifier"].is_string() && fresh["identifier"] != old["identifier"]);
+    REQUIRE(test.events("window.unmapped").size() == 1);
+    REQUIRE(test.events("window.mapped").size() == 1 &&
+            test.events("window.mapped")[0]["identifier"] == fresh["identifier"]);
+
+    // A window that only a query saw still gets its end reported.
+    Client brief;
+    WindowId brief_id{};
+    REQUIRE(test.map(brief, brief_id, "brief"));
+    REQUIRE(test.request("query.windows")->at("windows").size() == 2);
+    brief.destroy_window();
+    REQUIRE(connection.roundtrip(brief));
+    test.paused = false;
+    test.control.publish(*test.ipc);
+    REQUIRE(test.wait_event("window.destroyed"));
+    REQUIRE(test.events("window.destroyed").front()["window_id"] == brief_id);
     REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
     return true;
 }
@@ -8988,7 +9076,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && scenario == "socket-windows") {
         config.window.tiling = false;
-        return run_fixture(config, run_socket_metadata) && run_fixture(config, run_socket_rows)
+        return run_fixture(config, run_socket_metadata) && run_fixture(config, run_socket_rows) &&
+                       run_fixture(config, run_socket_queries)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
