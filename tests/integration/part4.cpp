@@ -73,6 +73,7 @@ extern "C" {
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_idle_inhibit_v1.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_seat.h>
@@ -5586,7 +5587,9 @@ bool run_sandboxed_app(const Fixture &fixture) {
     auto capture = seaside::OutputCapture::create(fixture.display);
     const auto list = seaside::WindowList::create(fixture.display, fixture.desktop);
     const auto workspaces = seaside::WorkspaceList::create(fixture.display, fixture.desktop);
-    REQUIRE(output && capture && list && workspaces && wlr_idle_inhibit_v1_create(fixture.display));
+    REQUIRE(output && capture && list && workspaces &&
+            wlr_idle_inhibit_v1_create(fixture.display) &&
+            wlr_idle_notifier_v1_create(fixture.display));
     REQUIRE(fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
                                                 capture->copy_manager()));
     REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
@@ -5635,7 +5638,7 @@ bool run_sandboxed_app(const Fixture &fixture) {
     };
     for (const std::string_view name :
          {"zwlr_layer_shell_v1", "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
-          "ext_workspace_manager_v1", "zwlr_screencopy_manager_v1",
+          "ext_workspace_manager_v1", "ext_idle_notifier_v1", "zwlr_screencopy_manager_v1",
           "ext_image_copy_capture_manager_v1", "ext_output_image_capture_source_manager_v1",
           "ext_foreign_toplevel_image_capture_source_manager_v1", "ext_data_control_manager_v1",
           "zwlr_data_control_manager_v1", "wp_security_context_manager_v1"}) {
