@@ -235,6 +235,25 @@ TEST_F(ConfigTest, TearingToggleSwapsClientAndAlwaysAndLeavesOffForTheLastMode) 
     }
 }
 
+TEST_F(ConfigTest, OverlaysOverFullscreenIsWrittenNextToTheOtherRenderSettings) {
+    using seaside::Setting;
+    const std::string before = "[render]\ntearing = 'off' # films\n\n[idle]\n";
+    const auto active = seaside::parse_config(before);
+    ASSERT_TRUE(active);
+    const auto on =
+        seaside::rewrite_setting(before, *active, {Setting::overlays_over_fullscreen, true});
+    ASSERT_TRUE(on) << on.error().message;
+    EXPECT_EQ(*on,
+              "[render]\noverlays_over_fullscreen = true\ntearing = 'off' # films\n\n[idle]\n");
+    EXPECT_TRUE(seaside::parse_config(*on)->render.overlays_over_fullscreen);
+    const auto off =
+        seaside::rewrite_setting(*on, *active, {Setting::overlays_over_fullscreen, false});
+    ASSERT_TRUE(off) << off.error().message;
+    EXPECT_FALSE(seaside::parse_config(*off)->render.overlays_over_fullscreen);
+    EXPECT_EQ(seaside::parse_setting("render.overlays_over_fullscreen"),
+              Setting::overlays_over_fullscreen);
+}
+
 TEST_F(ConfigTest, TearingAndOverlaysSkipTheOutputApply) {
     const auto active = seaside::default_config().render;
     auto candidate = active;
