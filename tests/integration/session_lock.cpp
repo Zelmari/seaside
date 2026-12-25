@@ -1,8 +1,8 @@
 // Locks the headless desktop with real lock screens and tries to see it, or to
 // reach it, from everywhere else. Every pixel of every frame is checked.
 
-#define SEASIDE_PART4_NO_MAIN
-#include "part4.cpp"
+#define SEASIDE_BLUR_NO_MAIN
+#include "backdrop_blur.cpp" // NOLINT(bugprone-suspicious-include)
 
 #include "bindings.hpp"
 #include "ext-session-lock-v1-client-protocol.h"
@@ -26,6 +26,8 @@ namespace {
 
 constexpr std::uint32_t lock_color = 0x224466;
 constexpr std::uint32_t other_lock_color = 0x446688;
+// Half transparent, and what is left of it above black.
+constexpr std::uint32_t glass = 0x80604020, glass_color = 0x604020;
 constexpr std::uint32_t wallpaper_color = 0xc0c0c0;
 constexpr std::uint32_t icon_color = 0xffff00;
 constexpr std::string_view any_window = "org.example.Window";
@@ -103,7 +105,7 @@ struct Watch {
         }
         const bool clean = readable && std::ranges::all_of(last, [](std::uint32_t rgb) {
                                return rgb == 0 || rgb == lock_color || rgb == other_lock_color ||
-                                      abandoned_color(rgb);
+                                      rgb == glass_color || abandoned_color(rgb);
                            });
         if (!clean) {
             ++leaks;
@@ -260,12 +262,16 @@ struct LockScreen {
         return connection.roundtrip(client);
     }
 
-    bool paint(Connection &connection, Screen &screen, std::uint32_t rgb = lock_color) {
-        REQUIRE(screen.serial);
+    static void accept_size(Screen &screen) {
         if (screen.acked != screen.serial) {
             screen.acked = screen.serial;
             ext_session_lock_surface_v1_ack_configure(screen.role, screen.serial);
         }
+    }
+
+    bool paint(Connection &connection, Screen &screen, std::uint32_t rgb = lock_color) {
+        REQUIRE(screen.serial);
+        accept_size(screen);
         return connection.attach_subsurface(client, screen.view, screen.width, screen.height, rgb);
     }
 
@@ -1821,6 +1827,176 @@ bool run_lock_overlays(const Fixture &fixture, seaside::Config config) {
     return test.clean();
 }
 
+// A blurred desktop is still the desktop. Nobody gets to see it, not even
+// through a see-through lock screen that asks for blur itself.
+bool run_lock_blur(const Fixture &fixture) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    auto &scene = fixture.scene;
+    const auto effect = seaside::BackgroundEffect::create(fixture.display);
+    REQUIRE(effect);
+    effect->set_blur(true);
+    scene.set_blur(true, 1, 2);
+    auto *left = part3_output_handle(test.left.get());
+    auto *right = part3_output_handle(test.right.get());
+    const Screen left_picture(test.left.get()), right_picture(test.right.get());
+    Client desk;
+    Effects wishes;
+    REQUIRE(connection.connect(desk) && desk.layers && wishes.bind(connection, desk));
+
+    // Checkers on both monitors, with a blurred bar on one and a blurred popup
+    // on the other.
+    const auto show = [&](Layer &layer, const Paint &paint) {
+        zwlr_layer_surface_v1_add_listener(layer.role, &layer_listener, &layer);
+        wl_surface_commit(layer.surface);
+        REQUIRE(connection.wait(desk, [&] { return layer.serial != 0; }));
+        zwlr_layer_surface_v1_ack_configure(layer.role, layer.serial);
+        return paint_argb(desk, layer.surface, layer.width, layer.height, paint);
+    };
+    const auto ask = [&](const Layer &layer, const WindowRect &box) {
+        auto *object =
+            ext_background_effect_manager_v1_get_background_effect(wishes.manager, layer.surface);
+        set_blur_region(desk, object, {box});
+        wl_surface_commit(layer.surface);
+        return std::unique_ptr<ext_background_effect_surface_v1,
+                               decltype(&ext_background_effect_surface_v1_destroy)>(
+            object, ext_background_effect_surface_v1_destroy);
+    };
+    constexpr std::uint32_t top = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+    std::array<Layer, 2> backdrops;
+    Layer bar, popup, late;
+    for (std::size_t i = 0; i < backdrops.size(); ++i) {
+        backdrops[i].create(desk, desk.outputs[i], ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, Stage::all,
+                            0, 0, -1);
+        REQUIRE(show(backdrops[i], checkers));
+    }
+    bar.create(desk, desk.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, top, 160, 16, 16);
+    popup.create(desk, desk.outputs[1], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+                 top | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT, 40, 24, 0);
+    REQUIRE(show(bar, solid(0)) && show(popup, solid(0)));
+    const auto bar_blur = ask(bar, {0, 0, 160, 16}), popup_blur = ask(popup, {0, 0, 40, 24});
+    const auto blurred = [&](const Screen &picture, const WindowRect &box) {
+        const std::span boxes(&box, 1);
+        return connection.wait(desk, [&] { return picture.blurred_only_in(boxes); }) ||
+               picture.blurred_only_in(boxes, true);
+    };
+    REQUIRE(blurred(left_picture, {0, 0, 160, 16}) && blurred(right_picture, {120, 0, 40, 24}));
+    REQUIRE(connection.roundtrip(desk));
+    const auto left_before = left_picture.pixels(), right_before = right_picture.pixels();
+
+    // Lets everything run, and expects the plain lock screen on both monitors.
+    const auto only = [&](Client &client, std::uint32_t rgb) {
+        const auto shown = [&] {
+            return std::ranges::all_of(test.watches, [&](const auto &watch) {
+                return !watch->output || watch->only(rgb);
+            });
+        };
+        REQUIRE(connection.wait(client, shown) && test.run(client, 40) && shown());
+        for (auto *output : {left, right}) {
+            const char *reason = scene.render_status(output).fallback_reason;
+            REQUIRE(!reason || !std::string_view(reason).contains("blur"));
+        }
+        return test.clean();
+    };
+    // Covers both monitors with glass that asks for blur.
+    const auto glaze = [&](LockScreen &screen, Effects &wants) {
+        REQUIRE(wants.bind(connection, screen.client));
+        for (const auto &[name, output] : screen.outputs) {
+            REQUIRE(screen.add_surface(connection, output));
+            auto &pane = screen.screens.back();
+            LockScreen::accept_size(pane);
+            auto *object = ext_background_effect_manager_v1_get_background_effect(
+                wants.manager, pane.view.surface);
+            set_blur_region(screen.client, object, {{0, 0, pane.width, pane.height}});
+            REQUIRE(paint_argb(screen.client, pane.view.surface, pane.width, pane.height,
+                               solid(glass)));
+        }
+        return only(screen.client, glass_color);
+    };
+
+    // The desktop does nothing meanwhile, and gets its blur back all the same.
+    {
+        LockScreen screen;
+        Effects wants;
+        REQUIRE(test.lock_with(screen, false) && only(screen.client, 0));
+        REQUIRE(glaze(screen, wants));
+        for (auto &pane : screen.screens) {
+            REQUIRE(paint_argb(screen.client, pane.view.surface, 160, 90, solid(0)));
+        }
+        REQUIRE(only(screen.client, 0));
+        screen.unlock();
+        REQUIRE(connection.wait(screen.client, [&] {
+            return !test.lock->active() && left_picture.pixels() == left_before &&
+                   right_picture.pixels() == right_before;
+        }));
+    }
+
+    // The monitor that shows the blur refuses the first frames without it. The
+    // desktop keeps moving, which asks for more frames.
+    part8_async = {};
+    part8_async.output = left;
+    part8_async.reject_sync_next = 6;
+    LockScreen screen;
+    Effects wants;
+    test.confirmed = false;
+    REQUIRE(screen.connect(connection));
+    screen.request();
+    REQUIRE(connection.wait(screen.client, [&] { return test.lock->active(); }));
+    for (int i = 0; part8_async.reject_sync_next; ++i) {
+        REQUIRE(i < 1000 && !test.lock->status().locked && test.watches[0]->frames == 0);
+        REQUIRE(paint_argb(desk, backdrops[0].surface, 160, 90,
+                           solid(0xff000000 | (i % 2 ? red : green))));
+        REQUIRE(connection.roundtrip(desk));
+    }
+    REQUIRE(connection.wait(screen.client, [&] { return screen.locked == 1; }));
+    REQUIRE(test.blank_attempts == 0 && only(screen.client, 0));
+    part8_async = {};
+    REQUIRE(glaze(screen, wants));
+
+    // Behind the lock, blur is switched off and on, bars draw and ask for other
+    // regions, and another one opens.
+    for (const bool enabled : {false, true}) {
+        scene.set_blur(enabled, 1, 3);
+        REQUIRE(only(desk, glass_color));
+    }
+    for (const auto &backdrop : backdrops) {
+        REQUIRE(paint_argb(desk, backdrop.surface, 160, 90, checkers));
+    }
+    set_blur_region(desk, bar_blur.get(), {{16, 0, 32, 8}});
+    REQUIRE(paint_argb(desk, bar.surface, 160, 16, solid(0)));
+    popup.destroy();
+    late.create(desk, desk.outputs[1], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, top, 160, 40, 0);
+    REQUIRE(show(late, solid(0)));
+    const auto late_blur = ask(late, {8, 8, 64, 32});
+    REQUIRE(connection.roundtrip(desk) && only(desk, glass_color));
+
+    // Nor does it show after the lock screen crashed, or on the way back.
+    screen.kill();
+    REQUIRE(connection.wait(
+        desk, [&] { return test.watches[0]->abandoned() && test.watches[1]->abandoned(); }));
+    LockScreen second;
+    Effects second_wants;
+    REQUIRE(test.lock_with(second, false) && glaze(second, second_wants));
+    second.unlock();
+    REQUIRE(connection.wait(desk, [&] { return !test.lock->active(); }));
+    REQUIRE(blurred(left_picture, {16, 0, 32, 8}) && blurred(right_picture, {8, 8, 64, 32}));
+
+    // A monitor that never takes another frame is switched off instead, and one
+    // that shows blur can be unplugged.
+    part8_async.output = left;
+    part8_async.reject_sync_next = UINT32_MAX;
+    LockScreen third;
+    REQUIRE(test.lock_with(third, false) && test.blank_attempts == 1);
+    test.remove(test.right.get());
+    part8_async = {};
+    REQUIRE(only(third.client, 0));
+    third.unlock();
+    REQUIRE(connection.wait(desk, [&] { return !test.lock->active(); }));
+    REQUIRE(blurred(left_picture, {16, 0, 32, 8}));
+    return test.clean();
+}
+
 // A monitor shows the desktop when the lock begins, and then takes no new frame.
 bool run_lock_stuck_monitor(const Fixture &fixture) {
     LockTest test(fixture);
@@ -2373,6 +2549,7 @@ int main(int argc, char **argv) {
                  return run_lock_overlays(fixture, config);
              });
          }},
+        {"blur", [&] { return run_fixture(config, run_lock_blur); }},
         {"stuck-monitor", [&] { return run_fixture(config, run_lock_stuck_monitor); }},
         {"takeover", [&] { return run_fixture(config, run_lock_takeover); }},
         {"devices", [&] { return run_fixture(config, run_lock_devices); }},

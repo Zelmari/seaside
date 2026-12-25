@@ -1328,6 +1328,7 @@ session_lock_test = executable(
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
    display_protocols['ext-workspace-v1'], display_protocols['ext-session-lock-v1'],
+   display_protocols['ext-background-effect-v1'][0],
    window_list_client, window_list_code, foreign_toplevel_client,
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
@@ -1340,8 +1341,8 @@ session_lock_test = executable(
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
 foreach scenario : ['unlock', 'confirmation', 'hotplug', 'crash', 'second-lock', 'held-input', 'grabs',
-                    'input-method', 'requests', 'capture', 'scanout', 'overlays', 'stuck-monitor', 'takeover', 'devices',
-                    'teardown', 'random']
+                    'input-method', 'requests', 'capture', 'scanout', 'overlays', 'blur', 'stuck-monitor', 'takeover',
+                    'devices', 'teardown', 'random']
   test('session-lock-' + scenario, session_lock_test, args: [scenario], suite: 'integration', timeout: 30)
 endforeach
 test('native-wayland-input', part4_fixture, args: ['wayland-input', wayland_input_client],

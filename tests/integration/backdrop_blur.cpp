@@ -997,6 +997,7 @@ bool run_cost(const Fixture &fixture) {
 
 // Draws with the graphics card if a render node such as /dev/dri/renderD128
 // follows the name of the scenario.
+#ifndef SEASIDE_BLUR_NO_MAIN
 int main(int argc, char **argv) {
     const std::string_view scenario = argc > 1 ? argv[1] : "";
     const char *render_node = argc > 2 ? argv[2] : nullptr;
@@ -1041,3 +1042,4 @@ int main(int argc, char **argv) {
     }
     return found->second() ? EXIT_SUCCESS : EXIT_FAILURE;
 }
+#endif
