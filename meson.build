@@ -1302,7 +1302,7 @@ session_lock_test = executable(
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
 foreach scenario : ['unlock', 'confirmation', 'hotplug', 'crash', 'second-lock', 'held-input', 'grabs',
-                    'input-method', 'requests', 'capture', 'scanout', 'stuck-monitor', 'takeover', 'devices',
+                    'input-method', 'requests', 'capture', 'scanout', 'overlays', 'stuck-monitor', 'takeover', 'devices',
                     'teardown', 'random']
   test('session-lock-' + scenario, session_lock_test, args: [scenario], suite: 'integration', timeout: 30)
 endforeach

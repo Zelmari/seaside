@@ -1727,6 +1727,100 @@ bool run_lock_scanout(const Fixture &fixture) {
     return test.clean();
 }
 
+// A fullscreen game holds the pointer, and popups on the overlay layer show above
+// it. The setting for that changes while the session is locked.
+bool run_lock_overlays(const Fixture &fixture, seaside::Config config) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    auto &seat = test.seat;
+    const auto show_overlays = [&](bool shown) {
+        config.render.overlays_over_fullscreen = shown;
+        test.desktop.apply_config(config);
+    };
+    show_overlays(true);
+    Client game;
+    WindowId id{};
+    REQUIRE(test.map(game, id, 40, red, "game") && test.shows(game, 0, red));
+    REQUIRE(game.layers && game.constraints && game.outputs[0]);
+    REQUIRE(test.desktop.set_window_fullscreen(id, true).value_or(false) &&
+            connection.wait(game, [&] { return game.configured.fullscreen; }) &&
+            connection.attach_configured(game, red));
+    struct Held {
+        unsigned locked = 0, unlocked = 0;
+    } held;
+    static const zwp_locked_pointer_v1_listener listener{
+        .locked = [](void *data, zwp_locked_pointer_v1 *) { ++static_cast<Held *>(data)->locked; },
+        .unlocked = [](void *data,
+                       zwp_locked_pointer_v1 *) { ++static_cast<Held *>(data)->unlocked; }};
+    const std::unique_ptr<zwp_locked_pointer_v1, decltype(&zwp_locked_pointer_v1_destroy)>
+        pointer_lock(zwp_pointer_constraints_v1_lock_pointer(
+                         game.constraints, game.surface, game.pointer, nullptr,
+                         ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+                     zwp_locked_pointer_v1_destroy);
+    zwp_locked_pointer_v1_add_listener(pointer_lock.get(), &listener, &held);
+    REQUIRE(connection.wait(game, [&] { return held.locked == 1; }) && seat.locked);
+    const auto open = [&](Layer &layer, std::uint32_t side, std::uint32_t keyboard) {
+        layer.create(game, game.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | side, 40, 10, 0);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(layer.role, keyboard);
+        return map_layer(connection, game, layer, 40, 10, blue);
+    };
+    // The game keeps the pointer while a popup is above it.
+    Layer volume;
+    REQUIRE(open(volume, ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT, 0) && test.shows(game, 0, blue));
+    REQUIRE(connection.roundtrip(game) && held.unlocked == 0 && seat.locked);
+
+    LockScreen screen;
+    REQUIRE(test.lock_with(screen));
+    REQUIRE(connection.wait(game, [&] { return held.unlocked == 1; }) && !seat.locked);
+    Layer launcher;
+    const auto nothing_shows = [&] {
+        const auto keys = screen.released.size();
+        const auto buttons = screen.client.button_releases;
+        REQUIRE(connection.repaint_surface(game, 160, 90, red));
+        seat.click(150, 5);
+        seat.click(5, 5);
+        seat.key(KEY_A);
+        REQUIRE(connection.wait(screen.client, [&] { return screen.released.size() == keys + 1; }));
+        REQUIRE(screen.client.button_releases == buttons + 2 && screen.has_keyboard());
+        REQUIRE(test.run(game, 60) && test.watches[0]->only(lock_color));
+        REQUIRE(!game.keyboard_surface && !game.pointer_surface && !seat.locked);
+        return true;
+    };
+    REQUIRE(nothing_shows());
+    // One more opens, and it asks for the keyboard.
+    REQUIRE(open(launcher, ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
+                 ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE));
+    REQUIRE(nothing_shows());
+    for (const bool shown : {false, true}) {
+        show_overlays(shown);
+        REQUIRE(nothing_shows());
+    }
+    // The same without a lock screen.
+    screen.kill();
+    REQUIRE(connection.wait(game, [&] { return test.watches[0]->abandoned(); }));
+    show_overlays(false);
+    show_overlays(true);
+    seat.click(150, 5);
+    seat.key(KEY_A);
+    REQUIRE(test.run(game, 60) && test.watches[0]->abandoned());
+    REQUIRE(!game.keyboard_surface && !game.pointer_surface && !seat.locked && game.keys == 0);
+
+    LockScreen second;
+    REQUIRE(test.lock_with(second));
+    second.unlock();
+    REQUIRE(connection.wait(game, [&] { return game.keyboard_surface == launcher.surface; }));
+    REQUIRE(test.shows(game, 0, blue));
+    launcher.destroy();
+    REQUIRE(connection.wait(game, [&] { return game.keyboard_surface == game.surface; }));
+    seat.x = 80;
+    seat.y = 45;
+    part3_input_relative(seat.devices.get(), 1, 0, 1, 0);
+    REQUIRE(connection.wait(game, [&] { return held.locked == 2; }) && seat.locked);
+    return test.clean();
+}
+
 // A monitor shows the desktop when the lock begins, and then takes no new frame.
 bool run_lock_stuck_monitor(const Fixture &fixture) {
     LockTest test(fixture);
@@ -2273,6 +2367,12 @@ int main(int argc, char **argv) {
         {"requests", [&] { return run_fixture(config, run_lock_requests); }},
         {"capture", [&] { return run_fixture(config, run_lock_capture); }},
         {"scanout", [&] { return run_fixture(plain, run_lock_scanout); }},
+        {"overlays",
+         [&] {
+             return run_fixture(config, [&](const Fixture &fixture) {
+                 return run_lock_overlays(fixture, config);
+             });
+         }},
         {"stuck-monitor", [&] { return run_fixture(config, run_lock_stuck_monitor); }},
         {"takeover", [&] { return run_fixture(config, run_lock_takeover); }},
         {"devices", [&] { return run_fixture(config, run_lock_devices); }},
