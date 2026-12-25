@@ -378,18 +378,17 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         return true;
     }
 
-    bool observe(seaside::TtyInput *input) noexcept {
+    void observe(seaside::TtyInput *input) noexcept {
         input_ = input;
         desktop_.set_input(input);
         drm_.set_observer(this);
-        timer_.reset(wl_event_loop_add_timer(loop_, on_tick, this));
-        return timer_ && wl_event_source_timer_update(timer_.get(), 1) == 0;
+        // Without a monitor, nothing else reports that the session can start.
+        update_.set_soon();
     }
 
     Outcome shut_down() noexcept {
         stopping_ = true;
         automation_.reset();
-        timer_.reset();
         update_.clear();
         appearance_deadline_.clear();
         publish_.clear();
@@ -1548,16 +1547,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         fail("output-settings");
     }
 
-    static int on_tick(void *data) noexcept {
-        auto &session = *static_cast<Session *>(data);
-        session.update();
-        if (!session.ending() &&
-            wl_event_source_timer_update(session.timer_.get(), session.ready_ ? 100 : 25) < 0) {
-            session.fail("observation-timer");
-        }
-        return 0;
-    }
-
     // Catches up with changes of the seat, the outputs and failures. They are
     // reported from inside callbacks where outputs must not change.
     void update() noexcept {
@@ -1636,8 +1625,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::uint64_t browser_generation_ = 0;
     IpcJson last_error_ = nullptr;
     seaside::TtyInput *input_ = nullptr;
-    std::unique_ptr<wl_event_source, decltype(&wl_event_source_remove)> timer_{
-        nullptr, wl_event_source_remove};
     std::optional<seaside::OutputCapture> capture_;
     std::unique_ptr<seaside::SessionBus> bus_;
     std::unique_ptr<seaside::MediaPlayback> media_;
@@ -1708,9 +1695,7 @@ run_session(seaside::LoadedConfig config, seaside::Wallpaper wallpaper, seaside:
                                   static_cast<seaside::TtyInput *>(data)->flush_pending_clients();
                               },
                               input->get());
-    if (!session.observe(input->get())) {
-        return std::unexpected("observation-timer");
-    }
+    session.observe(input->get());
     if (!(*server)->start(rendering.backend.release(), rendering.renderer.release())) {
         return std::unexpected("backend-start");
     }
