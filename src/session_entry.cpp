@@ -709,6 +709,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                            {"height", info->height}};
         }
         if (method.starts_with("query.")) {
+            publish_before(method);
             auto last_error = last_error_;
             if (const auto &diagnostic = config_->transaction().diagnostic()) {
                 last_error = seaside::ipc_diagnostic(*diagnostic);
@@ -1123,6 +1124,16 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             outputs_.sync_fullscreen(config_->transaction().active());
             outputs_.refresh();
             control_.publish(*ipc_);
+        }
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "seaside: could not publish control state: %s\n", error.what());
+    }
+
+    // Unlike publish(), this also runs while monitors are away, such as on
+    // another virtual terminal, because queries are answered then too.
+    void publish_before(std::string_view query) noexcept try {
+        if (ipc_ && !stopping_) {
+            control_.publish_before(query, *ipc_);
         }
     } catch (const std::exception &error) {
         std::fprintf(stderr, "seaside: could not publish control state: %s\n", error.what());
