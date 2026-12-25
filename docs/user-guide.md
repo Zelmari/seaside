@@ -773,7 +773,8 @@ asked for exclusive keyboard use.
 - **Panels.** External panels that use Wayland layer-shell can
   run alongside Seaside. Ordinary layers hide while an app is fullscreen on
   that display and return afterward. A panel can also
-  [list and control windows](#taskbars-and-docks).
+  [list and control windows](#taskbars-and-docks) and
+  [show the workspaces](#workspace-buttons).
 
 [Verified app and hardware coverage](support.md#tested-environments)
 
@@ -809,6 +810,34 @@ Waybar's taskbar to `~/.config/waybar/config.jsonc`:
   [sandboxed apps](#sandboxed-apps) and apps started with
   `seasidectl launch --workspace`.
 
+### Workspace buttons
+
+Bars that use the standard workspace protocol (`ext_workspace_v1`) work in
+Seaside. For example, add Waybar's workspace buttons to
+`~/.config/waybar/config.jsonc`:
+
+```jsonc
+{
+  "modules-left": ["ext/workspaces"],
+  "ext/workspaces": {
+    "sort-by-id": true,
+    "on-click": "activate"
+  }
+}
+```
+
+- **What they see.** Workspaces 1 to 10, the monitor each one belongs to, which
+  are shown right now, and which have a window that asked for attention. With two
+  monitors each shows one workspace. Waybar shows only the workspaces of its own
+  monitor unless you set `"all-outputs": true`.
+- **What they can do.** Switch to a workspace, like `seasidectl workspace N`. The
+  ten workspaces are fixed, so bars cannot add, remove or move them.
+- **Not included.** The scratchpad, and which workspaces have windows. Use
+  `seasidectl workspaces` and `seasidectl windows` for those. While the scratchpad
+  is open, no workspace of the primary monitor counts as shown.
+- **Who can use it.** The same programs as the
+  [window list](#taskbars-and-docks).
+
 ### Sandboxed apps
 
 Seaside recognises Flatpak apps, and any other sandbox that uses the Wayland
@@ -818,9 +847,9 @@ up.
 - **What they can do.** Show windows, take input, copy and paste, keep the
   screen awake and ask for focus, like any other app.
 - **What they cannot do.** Record the screen or other windows, list or control
-  windows, read the clipboard in the background, add panels or overlays, or
-  type into other apps. Screen sharing goes through the desktop portal instead,
-  where you choose what to share.
+  windows, see or switch workspaces, read the clipboard in the background, add
+  panels or overlays, or type into other apps. Screen sharing goes through the
+  desktop portal instead, where you choose what to share.
 - **Limits.** Many Flatpak apps also have X11 access, which Seaside cannot
   restrict. Over X11 they can watch other X11 apps and use the clipboard in the
   background. `flatpak override --user --nosocket=x11 --nosocket=fallback-x11 APP`

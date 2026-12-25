@@ -119,7 +119,12 @@ void Desktop::enable_frame_paced_resize() noexcept {
 }
 
 wlr_output *Desktop::window_output_handle(WindowId id) const noexcept {
-    const auto output = windows_.window_output(id);
+    const auto *window = windows_.state().window(id);
+    return window ? workspace_output_handle(window->home_workspace) : nullptr;
+}
+
+wlr_output *Desktop::workspace_output_handle(WorkspaceId id) const noexcept {
+    const auto output = windows_.workspace_output(id);
     const auto found = std::ranges::find_if(
         outputs_, [&](const auto &entry) { return entry.second.id == output; });
     return found == outputs_.end() ? nullptr : found->first;

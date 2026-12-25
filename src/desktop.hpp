@@ -41,6 +41,7 @@ class Desktop final {
     wlr_output *focused_output_handle() const noexcept;
     // The monitor that owns the window's workspace, also while it is hidden.
     wlr_output *window_output_handle(WindowId id) const noexcept;
+    wlr_output *workspace_output_handle(WorkspaceId id) const noexcept;
     WindowRect output_bounds(wlr_output *output) const noexcept;
     bool fullscreen_inhibits_idle(wlr_output *output) const noexcept;
     std::optional<WindowId> keyboard_window() const noexcept { return keyboard_window_; }
