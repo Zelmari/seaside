@@ -72,7 +72,7 @@ A reply has these fields:
 |---|---|---|
 | `v` | integer | Protocol version, always `1` |
 | `id` | integer or null | The ID of the request. Null if Seaside could not read it. |
-| `seq` | integer | Number of the last event sent before this reply. See [below](#follow-changes-without-missing-any). |
+| `seq` | integer | Number of the last event before this reply. See [below](#follow-changes-without-missing-any). |
 | `ok` | boolean | Whether the request succeeded |
 | `result` | object | The answer, only if `ok` is true |
 | `error` | object | `code` and `message`, only if `ok` is false |
@@ -87,7 +87,7 @@ An event looks different: it has `event` and `data`, and no `id`.
 |---|---|---|
 | `v` | integer | Protocol version, always `1` |
 | `event` | string | One of the [events](#events) on this page |
-| `seq` | integer | Number of this event. Each event is one higher than the last. |
+| `seq` | integer | Number of this event. Every event in the session gets the next number. |
 | `data` | object | What changed |
 
 Some rules to know:
