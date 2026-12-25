@@ -609,6 +609,21 @@ TEST(IpcProtocol, ListedParametersMatchWhatRequestsAccept) {
     EXPECT_TRUE(ipc::method_parameters("query.absent").empty());
 }
 
+TEST(IpcProtocol, VersionListsEverythingAClientCanUse) {
+    const auto info = ipc::version_info("2.3.0", "abc123");
+    EXPECT_EQ(info["version"], "2.3.0");
+    EXPECT_EQ(info["revision"], "abc123");
+    EXPECT_EQ(info["protocol"], 1);
+    EXPECT_EQ(info["methods"].size(), ipc::method_names().size());
+    EXPECT_EQ(info["events"].size(), ipc::event_names().size());
+    const auto lists = [&](const char *kind, std::string_view name) {
+        return std::ranges::contains(info[kind], IpcJson(name));
+    };
+    EXPECT_TRUE(lists("methods", "query.version") && lists("methods", "events.subscribe"));
+    EXPECT_TRUE(lists("events", "window.mapped") && !lists("events", "window.maped"));
+    EXPECT_FALSE(ipc::validate_request(ipc::parse_record(request(1, "query.version"))));
+}
+
 TEST(IpcProtocol, EventChoicesNameTheMistake) {
     const auto check = [](IpcJson events) {
         return ipc::validate_request(

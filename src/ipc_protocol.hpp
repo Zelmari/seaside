@@ -32,6 +32,8 @@ struct ParameterInfo {
 std::span<const std::string_view> method_names() noexcept;
 std::span<const std::string_view> event_names() noexcept;
 std::vector<ParameterInfo> method_parameters(std::string_view method);
+// The query.version result. Clients use it to find out what they can rely on.
+IpcJson version_info(std::string_view version, std::string_view revision);
 
 ParsedRecord parse_record(std::string_view record);
 std::optional<IpcError> validate_request(const ParsedRecord &record);

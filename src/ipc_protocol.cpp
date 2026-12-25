@@ -80,6 +80,7 @@ struct Method {
 };
 
 constexpr std::array methods{
+    Method{"query.version"},
     Method{"query.status"},
     Method{"query.bindings"},
     Method{"query.outputs"},
@@ -238,6 +239,14 @@ std::vector<ParameterInfo> method_parameters(std::string_view name) {
         }
     }
     return parameters;
+}
+
+IpcJson version_info(std::string_view version, std::string_view revision) {
+    return {{"version", version},
+            {"revision", revision},
+            {"protocol", 1},
+            {"methods", method_names()},
+            {"events", event_names()}};
 }
 
 ParsedRecord parse_record(std::string_view record) {
