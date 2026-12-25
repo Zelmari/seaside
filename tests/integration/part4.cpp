@@ -8023,7 +8023,10 @@ struct CaptureList {
                 },
             .app_id = [](void *data, ext_foreign_toplevel_handle_v1 *,
                          const char *app_id) { static_cast<CaptureList *>(data)->app_id = app_id; },
-            .identifier = [](void *, ext_foreign_toplevel_handle_v1 *, const char *) {}};
+            .identifier =
+                [](void *data, ext_foreign_toplevel_handle_v1 *, const char *id) {
+                    static_cast<CaptureList *>(data)->identifier = id;
+                }};
         static const ext_foreign_toplevel_list_v1_listener listener{
             .toplevel =
                 [](void *data, ext_foreign_toplevel_list_v1 *,
@@ -8040,7 +8043,7 @@ struct CaptureList {
 
     ext_foreign_toplevel_list_v1 *list = nullptr;
     ext_foreign_toplevel_handle_v1 *handle = nullptr;
-    std::string title, app_id;
+    std::string title, app_id, identifier;
     unsigned titles = 0;
 };
 
@@ -8271,6 +8274,61 @@ bool run_socket_metadata(const Fixture &fixture) {
         [&] { return std::chrono::steady_clock::now() > quiet + std::chrono::milliseconds(300); }));
     REQUIRE(test.received.back().at("event") != "window.metadata_changed");
     REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+bool run_socket_rows(const Fixture &fixture) {
+    SocketTest test(fixture);
+    REQUIRE(test.start());
+    auto &desktop = test.desktop;
+    auto &connection = test.connection;
+    const auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                           capture->copy_manager()));
+    // A new window arrives as a whole row.
+    Client window, watcher;
+    WindowId id{};
+    REQUIRE(connection.connect(watcher) && watcher.capture_list_global);
+    CaptureList thumbnails;
+    thumbnails.bind(watcher);
+    REQUIRE(connection.roundtrip(watcher));
+    REQUIRE(test.map(window, id, "row") && test.wait_event("window.mapped"));
+    auto row = test.row(id);
+    row["window_id"] = row["id"];
+    row.erase("id");
+    REQUIRE(test.events("window.mapped") == std::vector{row});
+    REQUIRE(row["title"] == "row" && row["output_id"] == "left" && row["mapped"] == true);
+    REQUIRE(connection.wait(watcher, [&] { return !thumbnails.identifier.empty(); }));
+    REQUIRE(row["identifier"] == thumbnails.identifier);
+
+    // Its monitor follows the workspace, also while hidden and unplugged.
+    const auto moved = [&](const char *output) {
+        REQUIRE(test.wait([&] { return test.row(id)["output_id"] == output; }));
+        REQUIRE(test.wait_event("window.changed"));
+        const auto last = test.events("window.changed").back();
+        REQUIRE(last["window_id"] == id && last["output_id"] == output);
+        test.received.clear();
+        return true;
+    };
+    test.received.clear();
+    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 8)) && moved("right"));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 7)));
+    REQUIRE(!desktop.windows().view(id).visible && test.row(id)["output_id"] == "right");
+    desktop.remove_output(part3_output_handle(test.right.get()));
+    REQUIRE(moved("left"));
+    desktop.remove_output(part3_output_handle(test.left.get()));
+    REQUIRE(test.wait_event("window.changed") && test.row(id)["output_id"].is_null());
+    REQUIRE(test.events("window.changed").back()["output_id"].is_null());
+
+    // The thumbnail belongs to one mapping.
+    test.received.clear();
+    wl_surface_attach(window.surface, nullptr, 0, 0);
+    wl_surface_commit(window.surface);
+    REQUIRE(connection.roundtrip(window) && test.wait_event("window.unmapped"));
+    REQUIRE(test.events("window.unmapped").front() ==
+            (seaside::IpcJson{{"window_id", id}, {"workspace_id", 8}}));
+    REQUIRE(test.row(id)["identifier"].is_null() && test.row(id)["mapped"] == false);
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
     return true;
 }
 
@@ -8920,7 +8978,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && scenario == "socket-windows") {
         config.window.tiling = false;
-        return run_fixture(config, run_socket_metadata) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_fixture(config, run_socket_metadata) && run_fixture(config, run_socket_rows)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "binding-reload") {
         config.window.gaps_outer = 4;

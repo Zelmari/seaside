@@ -35,6 +35,8 @@ void seaside_window_capture_unmap(struct seaside_window_source *source);
 void seaside_window_capture_commit(struct seaside_window_source *source);
 /* Tells clients that list capturable windows about a new title or app ID. */
 void seaside_window_capture_update_text(struct seaside_window_source *source);
+/* Null without a source. */
+const char *seaside_window_capture_identifier(const struct seaside_window_source *source);
 bool seaside_window_capture_get_info(const struct seaside_window_source *source,
                                      struct seaside_window_capture_info *info);
 void seaside_window_capture_presented(struct seaside_window_source *source, bool presented);

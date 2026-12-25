@@ -1441,9 +1441,18 @@ static void view_map(struct wl_listener *listener, void *data) noexcept {
     }
     auto *client = wl_resource_get_client(view->toplevel->resource);
     const bool scoped = seaside::workspace_client(client).has_value();
+    // This comes first, so the window has its identifier when it is announced.
+    if (view->owner->capture && !view->capture && (view->id || !scoped)) {
+        view->capture = seaside_window_capture_map(view->owner->capture, view->toplevel,
+                                                   view->id ? view_presented(view)
+                                                            : !wl_list_empty(&view->owner->outputs),
+                                                   capture_window_cursor, view);
+    }
     if (view->id) {
         const auto allowed = emit_window(view, SEASIDE_WINDOW_MAPPED, false, ordinary_buffer(view));
         if (scoped && !allowed) {
+            seaside_window_capture_unmap(view->capture);
+            view->capture = nullptr;
             return;
         }
     } else if (scoped) {
@@ -1451,12 +1460,6 @@ static void view_map(struct wl_listener *listener, void *data) noexcept {
     } else {
         wlr_scene_node_set_enabled(&view->tree->node, true);
         consider_focus(view);
-    }
-    if (view->owner->capture && !view->capture) {
-        view->capture = seaside_window_capture_map(view->owner->capture, view->toplevel,
-                                                   view->id ? view_presented(view)
-                                                            : !wl_list_empty(&view->owner->outputs),
-                                                   capture_window_cursor, view);
     }
     if (scoped) {
         seaside::finish_workspace_launch(client, view->id);
@@ -4113,6 +4116,7 @@ seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t i
         .icon_name = view->icon_name.empty() ? nullptr : view->icon_name.c_str(),
         .icon_png_base64 = view->icon_png_base64.empty() ? nullptr : view->icon_png_base64.c_str(),
         .icon_revision = view->icon_revision,
+        .identifier = seaside_window_capture_identifier(view->capture),
     };
 }
 
