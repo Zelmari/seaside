@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string_view>
 
 #define CHECK(condition)                                                                           \
     do {                                                                                           \
@@ -208,6 +209,30 @@ bool check_overlays() {
     return true;
 }
 
+// Blur ends with the overlay that asked for it, and a hidden bar has none.
+bool check_blurred_overlay() {
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    fixture->set_fullscreen(true);
+    const auto blurred = [&] {
+        const auto status = seaside_scene_get_render_status(fixture->scene(), fixture->output());
+        return status.fallback_reason && std::string_view(status.fallback_reason).contains("blur");
+    };
+    TearingFixture::Frame frame{};
+    unsigned async = 0, attempts = 0;
+    for (const bool shown : {true, false}) {
+        CHECK(fixture->open_layer(fixture->output(),
+                                  shown ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
+                                        : ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+                                  TearingFixture::LayerContent::transparent));
+        CHECK(fixture->blur_layer());
+        CHECK(count(*fixture, &async, &attempts) && blurred() == shown);
+        CHECK(async == (shown ? 0 : FRAMES) && attempts == async);
+        CHECK(fixture->close_layer() && present(*fixture, &frame) && frame.async && !blurred());
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -219,6 +244,7 @@ int main() {
     ok &= check_content_subsurface();
     ok &= check_switch();
     ok &= check_overlays();
+    ok &= check_blurred_overlay();
     if (ok) {
         puts("tearing mode PASS client=hint off=never always=forced video,photo=sync "
              "switch=next-frame overlay=pause");

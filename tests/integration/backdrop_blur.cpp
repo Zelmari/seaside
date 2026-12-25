@@ -653,6 +653,77 @@ bool run_moving_content(const Fixture &fixture) {
     return true;
 }
 
+// A blurred popup above a fullscreen game, and a blurred bar that stays hidden
+// there. The game is presented directly whenever nothing is above it.
+bool run_over_fullscreen(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get()}));
+    auto &screen = *stage.screens[0];
+    auto &client = stage.client;
+    auto &connection = stage.connection;
+    Layer bar;
+    REQUIRE(stage.show_bar(bar, 16));
+    auto *bar_blur = stage.blur(bar.surface, {{0, 0, 160, 16}});
+    REQUIRE(connection.open(client) && connection.attach(client, 60, 60, true, red));
+    REQUIRE(fixture.desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0,
+                                     newest_window(fixture)));
+    REQUIRE(connection.wait(client, [&] { return client.configured.fullscreen; }));
+    const auto play = [&](const Paint &paint) {
+        auto *opaque = wl_compositor_create_region(client.compositor);
+        wl_region_add(opaque, 0, 0, 160, 90);
+        wl_surface_set_opaque_region(client.surface, opaque);
+        wl_region_destroy(opaque);
+        return paint_argb(client, client.surface, 160, 90, paint);
+    };
+    const auto inverted = [](int x, int y) { return checkers(x + 8, y); };
+    REQUIRE(connection.attach_configured(client, red) && play(checkers));
+    part3_output_allow_scanout(output.get());
+    const auto presented_as = [&](std::string_view mode) {
+        return connection.wait(client, [&] {
+            return fixture.scene.render_status(screen.output()).presentation_mode == mode;
+        });
+    };
+    REQUIRE(presented_as("scanout"));
+
+    for (const bool shown : {true, false, true}) {
+        fixture.scene.set_overlays_over_fullscreen(shown);
+        Layer popup;
+        popup.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT, 40, 24,
+                     0);
+        REQUIRE(stage.show(popup));
+        auto *popup_blur = stage.blur(popup.surface, {{8, 0, 32, 24}});
+        if (shown) {
+            REQUIRE(presented_as("composed"));
+            REQUIRE(stage.expect_blur(screen, {{128, 0, 32, 24}}));
+            // It follows the game, and rests with it.
+            for (const Paint &paint : {Paint(inverted), Paint(checkers)}) {
+                const auto before = screen.at(140, 4);
+                REQUIRE(play(paint));
+                REQUIRE(connection.wait(client, [&] { return screen.at(140, 4) != before; }));
+                REQUIRE(stage.expect_blur(screen, {{128, 0, 32, 24}}) && stage.idle());
+            }
+            // Hiding it is enough to end the blur, and showing it to return it.
+            fixture.scene.set_overlays_over_fullscreen(false);
+            REQUIRE(presented_as("scanout") && play(checkers) && presented_as("scanout"));
+            fixture.scene.set_overlays_over_fullscreen(true);
+            REQUIRE(presented_as("composed"));
+            REQUIRE(stage.expect_blur(screen, {{128, 0, 32, 24}}));
+        } else {
+            REQUIRE(play(checkers) && connection.roundtrip(client) && presented_as("scanout"));
+        }
+        ext_background_effect_surface_v1_destroy(popup_blur);
+        popup.destroy();
+        REQUIRE(connection.roundtrip(client) && play(checkers) && presented_as("scanout"));
+    }
+    client.destroy_window();
+    REQUIRE(stage.expect_blur(screen, {{0, 0, 160, 16}}));
+    ext_background_effect_surface_v1_destroy(bar_blur);
+    return true;
+}
+
 // Frames cost power, so only what shows through the blur may cause them.
 bool run_idle(const Fixture &fixture) {
     auto output = fixture.output(), other = fixture.output();
@@ -887,6 +958,7 @@ int main(int argc, char **argv) {
         {"protocol", [&] { return run(run_protocol) && run(run_protocol_errors); }},
         {"regions", [&] { return run(run_regions); }},
         {"content", [&] { return run(run_moving_content); }},
+        {"over-fullscreen", [&] { return run(run_over_fullscreen); }},
         {"window-regions", [&] { return run(run_window_regions); }},
         {"idle", [&] { return run(run_idle); }},
         {"explicit-sync", [&] { return run(run_explicit_sync); }},

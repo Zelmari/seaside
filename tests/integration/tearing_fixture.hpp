@@ -77,6 +77,8 @@ class TearingFixture {
     // transparent if asked. Without a buffer it stays unmapped.
     enum class LayerContent { none, transparent, opaque };
     bool open_layer(struct wlr_output *output, uint32_t layer, LayerContent content) noexcept;
+    // Blur whatever is behind the open layer surface, as its client asks.
+    bool blur_layer() noexcept;
     // Unmap the layer surface by detaching its buffer, or destroy it.
     bool unmap_layer() noexcept;
     bool close_layer() noexcept;

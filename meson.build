@@ -881,6 +881,7 @@ tearing_fixture_sources = [
   'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
   xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
   display_protocols['content-type-v1'], layer_client, layer_client_code,
+  display_protocols['ext-background-effect-v1'][0],
 ]
 tearing_fixture_link_args = [
   '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
@@ -1136,7 +1137,7 @@ backdrop_blur_test = executable(
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
-foreach scenario : ['windows', 'protocol', 'regions', 'transforms', 'content', 'window-regions', 'idle']
+foreach scenario : ['windows', 'protocol', 'regions', 'transforms', 'content', 'over-fullscreen', 'window-regions', 'idle']
   test('part11-backdrop-' + scenario, backdrop_blur_test, args: [scenario],
     suite: ['integration', 'part11'], timeout: 30)
 endforeach
