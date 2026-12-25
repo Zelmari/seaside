@@ -79,6 +79,7 @@ Desktop::Desktop(Scene &scene, const Config &config)
     scene_.set_border_colors(config.window.active_border_color,
                              config.window.inactive_border_color);
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
+    scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
     scene_.set_window_handler(on_window, this);
     scene_.set_layer_handler(
         [](void *self) { return static_cast<Desktop *>(self)->focused_output_handle(); },
@@ -258,6 +259,7 @@ void Desktop::apply_config(const Config &config) noexcept try {
     scene_.set_border_colors(config.window.active_border_color,
                              config.window.inactive_border_color);
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
+    scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
     if (windows_.apply_layout_config(config)) {
         opening_.clear();
     }

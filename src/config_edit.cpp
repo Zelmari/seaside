@@ -23,6 +23,7 @@ constexpr std::array settings{
     SettingName{Setting::clipboard_history, "clipboard.history"},
     SettingName{Setting::adaptive_sync, "render.adaptive_sync"},
     SettingName{Setting::tearing, "render.tearing"},
+    SettingName{Setting::overlays_over_fullscreen, "render.overlays_over_fullscreen"},
     SettingName{Setting::cursor_theme, "cursor.theme"},
     SettingName{Setting::cursor_size, "cursor.size"},
 };
@@ -295,6 +296,7 @@ std::expected<std::optional<Scalar>, SettingError> scalar_value(const Config &ac
     case Setting::night_light_enabled:
     case Setting::allow_edge_drag:
     case Setting::clipboard_history:
+    case Setting::overlays_over_fullscreen:
         if (const auto *value = std::get_if<bool>(&edit.value))
             return *value;
         break;

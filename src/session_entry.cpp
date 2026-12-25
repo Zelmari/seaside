@@ -525,7 +525,11 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     bool pointer_target_at(double x, double y,
                            seaside::TtyPointerTarget &target) noexcept override {
-        seaside_scene_target hit{.surface = target.surface, .id = 0, .sx = 0, .sy = 0};
+        seaside_scene_target hit{.surface = target.surface,
+                                 .id = 0,
+                                 .sx = 0,
+                                 .sy = 0,
+                                 .below_layers = target.below_layers};
         if (!scene_.window_at(x, y, hit)) {
             return false;
         }

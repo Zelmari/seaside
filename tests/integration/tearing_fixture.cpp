@@ -6,6 +6,7 @@
 #include "server.hpp"
 #include "tearing-control-v1-client-protocol.h"
 #include "wlr_compat.hpp"
+#include "wlr_layer_shell_client_compat.hpp"
 #include "wlr_scene_compat.hpp"
 #include "xdg-shell-client-protocol.h"
 
@@ -35,7 +36,7 @@ extern "C" {
 
 namespace {
 
-constexpr int width = 64, height = 48, cursor_size = 4;
+constexpr int width = 64, height = 48, cursor_size = 4, layer_size = 8;
 
 // The output this fixture presents to. Only it is reported as DRM, and only
 // its scene builds and frame callbacks are counted.
@@ -161,6 +162,11 @@ struct TearingFixture::State {
     struct wp_tearing_control_v1 *hint = nullptr;
     struct wp_content_type_manager_v1 *content_types = nullptr;
     struct wp_content_type_v1 *content_type = nullptr, *child_content_type = nullptr;
+    struct zwlr_layer_shell_v1 *layers = nullptr;
+    struct zwlr_layer_surface_v1 *layer = nullptr;
+    struct wl_surface *layer_surface = nullptr;
+    struct wlr_output *layer_output = nullptr;
+    bool layer_configured = false;
     enum seaside_tearing_mode mode = SEASIDE_TEARING_CLIENT;
     struct wl_buffer *buffers[2] = {};
     unsigned next_buffer = 0;
@@ -197,6 +203,9 @@ static void registry_add(void *data, struct wl_registry *registry, uint32_t name
     } else if (strcmp(interface, wp_content_type_manager_v1_interface.name) == 0) {
         state->content_types = static_cast<wp_content_type_manager_v1 *>(
             wl_registry_bind(registry, name, &wp_content_type_manager_v1_interface, 1));
+    } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+        state->layers = static_cast<zwlr_layer_shell_v1 *>(
+            wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 4));
     }
 }
 
@@ -246,6 +255,17 @@ static const xdg_toplevel_listener top_listener = {
     .wm_capabilities = nullptr,
 };
 
+static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t serial,
+                            uint32_t, uint32_t) noexcept {
+    static_cast<TearingFixture::State *>(data)->layer_configured = true;
+    zwlr_layer_surface_v1_ack_configure(layer, serial);
+}
+
+static void layer_closed(void *, struct zwlr_layer_surface_v1 *) noexcept {}
+
+static const struct zwlr_layer_surface_v1_listener layer_listener = {.configure = layer_configure,
+                                                                     .closed = layer_closed};
+
 static void sync_done(void *data, struct wl_callback *callback, uint32_t serial) noexcept {
     (void)serial;
     *static_cast<bool *>(data) = true;
@@ -288,6 +308,15 @@ static void destroy_icon(TearingFixture::State *state) noexcept {
 
 TearingFixture::State::~State() noexcept {
     destroy_icon(this);
+    if (layer) {
+        zwlr_layer_surface_v1_destroy(layer);
+    }
+    if (layer_surface) {
+        wl_surface_destroy(layer_surface);
+    }
+    if (layers) {
+        zwlr_layer_shell_v1_destroy(layers);
+    }
     if (child_hint) {
         wp_tearing_control_v1_destroy(child_hint);
     }
@@ -746,4 +775,74 @@ bool TearingFixture::show_drag_icon(int x, int y) noexcept {
 bool TearingFixture::hide_drag_icon() noexcept {
     destroy_icon(state_.get());
     return true;
+}
+
+void TearingFixture::set_fullscreen(bool overlays_shown) noexcept {
+    seaside_scene_set_overlays_over_fullscreen(state_->scene, overlays_shown);
+    seaside_scene_layer_work_area(state_->scene, state_->output, {0, 0, width, height}, true);
+}
+
+static struct wl_buffer *layer_buffer(struct wl_shm *shm, bool transparent) noexcept {
+    constexpr int stride = layer_size * 4, size = stride * layer_size;
+    const int fd = memfd_create("seaside-tearing-layer", MFD_CLOEXEC);
+    if (fd < 0) {
+        return nullptr;
+    }
+    // A new file holds zeros, which ARGB shows as transparent and XRGB as black.
+    struct wl_shm_pool *pool =
+        ftruncate(fd, size) == 0 ? wl_shm_create_pool(shm, fd, size) : nullptr;
+    close(fd);
+    if (!pool) {
+        return nullptr;
+    }
+    struct wl_buffer *buffer =
+        wl_shm_pool_create_buffer(pool, 0, layer_size, layer_size, stride,
+                                  transparent ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    return buffer;
+}
+
+bool TearingFixture::open_layer(struct wlr_output *output, uint32_t layer,
+                                LayerContent content) noexcept {
+    State &state = *state_;
+    CHECK(state.layers && !state.layer);
+    // A surface that names no output opens on the focused one.
+    state.layer_output = output;
+    seaside_scene_set_layer_handler(
+        state.scene, [](void *data) { return static_cast<State *>(data)->layer_output; }, nullptr,
+        nullptr, &state);
+    state.layer_configured = false;
+    state.layer_surface = wl_compositor_create_surface(state.compositor);
+    state.layer = zwlr_layer_shell_v1_get_layer_surface(state.layers, state.layer_surface, nullptr,
+                                                        layer, "tearing-fixture");
+    CHECK(state.layer_surface && state.layer);
+    zwlr_layer_surface_v1_add_listener(state.layer, &layer_listener, &state);
+    zwlr_layer_surface_v1_set_size(state.layer, layer_size, layer_size);
+    wl_surface_commit(state.layer_surface);
+    CHECK(sync() && sync() && state.layer_configured);
+    if (content == LayerContent::none) {
+        return true;
+    }
+    struct wl_buffer *buffer = layer_buffer(state.shm, content == LayerContent::transparent);
+    CHECK(buffer);
+    wl_surface_attach(state.layer_surface, buffer, 0, 0);
+    wl_surface_damage_buffer(state.layer_surface, 0, 0, layer_size, layer_size);
+    wl_surface_commit(state.layer_surface);
+    wl_buffer_destroy(buffer);
+    return sync() && sync();
+}
+
+bool TearingFixture::unmap_layer() noexcept {
+    wl_surface_attach(state_->layer_surface, nullptr, 0, 0);
+    wl_surface_commit(state_->layer_surface);
+    return sync() && sync();
+}
+
+bool TearingFixture::close_layer() noexcept {
+    State &state = *state_;
+    zwlr_layer_surface_v1_destroy(state.layer);
+    wl_surface_destroy(state.layer_surface);
+    state.layer = nullptr;
+    state.layer_surface = nullptr;
+    return sync() && sync();
 }
