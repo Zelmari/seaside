@@ -15,7 +15,7 @@ namespace seaside {
 
 class TtyInput;
 
-enum class DesktopActionError { no_target, not_found, invalid_state };
+enum class DesktopActionError { no_target, not_found, invalid_state, locked };
 
 // Connects the event-loop window policy to the production scene and input seat.
 class Desktop final {
@@ -63,6 +63,10 @@ class Desktop final {
                 double y) noexcept;
     void motion(double x, double y) noexcept;
     void cancel_drag() noexcept;
+    // While locked, every user action on windows fails with DesktopActionError::locked.
+    // Apps can still open, change and close their own windows. Unlocking gives
+    // the keyboard back to the window or panel that should have it now.
+    void set_locked(bool locked) noexcept;
 
     const WindowManager &windows() const noexcept { return windows_; }
     Scene &scene() const noexcept { return scene_; }
@@ -157,6 +161,7 @@ class Desktop final {
     std::uint8_t cycle_modifiers_ = 0;
     bool frame_paced_resize_ = false;
     bool failed_ = false;
+    bool locked_ = false;
     std::optional<WindowId> keyboard_window_;
 };
 
