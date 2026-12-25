@@ -139,7 +139,8 @@ struct IpcServer::Impl {
         std::uint64_t input_start = 0;
         std::size_t queued_bytes = 0;
         std::size_t requests = 0;
-        bool subscribed = false;
+        // One bit for each event this peer listens to.
+        std::uint64_t events = 0;
         bool input_closed = false;
         bool resume_armed = false;
         // The first request in the input waits for the retry timer.
@@ -162,7 +163,7 @@ struct IpcServer::Impl {
     static int exit_ready(void *data) noexcept;
     void accept_peers();
     void publish(IpcEvent event, IpcJson data) noexcept;
-    void send_event(std::shared_ptr<const std::string> record) noexcept;
+    void send_event(IpcEvent event, std::shared_ptr<const std::string> record) noexcept;
     void request_exit() noexcept;
     void finish_exit() noexcept;
 
@@ -472,7 +473,7 @@ void IpcServer::Impl::Peer::consume() {
         if (newline == std::string::npos) {
             if (input.size() - begin >= ipc::request_limit) {
                 auto id = oversized_id(std::string_view(input).substr(begin));
-                subscribed = false;
+                events = 0;
                 input_closed = true;
                 begin = input.size();
                 release_buffered_ids(input_start + begin);
@@ -528,7 +529,7 @@ bool IpcServer::Impl::Peer::request(std::string_view wire) {
     const auto &method = record.object["method"].get_ref<const std::string &>();
     if (method == "events.subscribe") {
         respond(id, true, IpcJson{{"subscribed", true}});
-        subscribed = !closed;
+        events = closed ? 0 : *ipc::decode_event_choice(record.object["params"]);
         return true;
     }
     if (server.deferred &&
@@ -704,7 +705,7 @@ void IpcServer::Impl::Peer::update_mask() noexcept {
     }
     // A full deferred pipeline or a client that only shut down its writing
     // half can have no readiness interests until a completion queues a reply.
-    if ((!mask && !resume_armed && !held && !requests && !subscribed) ||
+    if ((!mask && !resume_armed && !held && !requests && !events) ||
         wl_event_source_fd_update(source.get(), mask) < 0) {
         disconnect();
     }
@@ -715,7 +716,8 @@ void IpcServer::Impl::publish(IpcEvent event, IpcJson data) noexcept {
         return;
     }
     ++seq;
-    if (!std::ranges::any_of(peers, [](const auto &entry) { return entry.second->subscribed; })) {
+    if (std::ranges::none_of(
+            peers, [&](const auto &entry) { return entry.second->events & event.bit(); })) {
         return;
     }
     std::shared_ptr<const std::string> record;
@@ -728,13 +730,14 @@ void IpcServer::Impl::publish(IpcEvent event, IpcJson data) noexcept {
     } catch (...) {
         std::fputs("seaside: could not serialize an IPC event\n", stderr);
     }
-    send_event(std::move(record));
+    send_event(event, std::move(record));
 }
 
-void IpcServer::Impl::send_event(std::shared_ptr<const std::string> record) noexcept {
+void IpcServer::Impl::send_event(IpcEvent event,
+                                 std::shared_ptr<const std::string> record) noexcept {
     for (auto next = peers.begin(); next != peers.end();) {
         auto peer = (next++)->second;
-        if (!peer->subscribed) {
+        if (!(peer->events & event.bit())) {
             continue;
         }
         try {

@@ -65,6 +65,7 @@ enum Parameter : unsigned {
     axis = 1 << 12,
     steps = 1 << 13,
     relative = 1 << 15,
+    events = 1 << 16,
 };
 
 constexpr auto frame_point = frame | x | y;
@@ -125,7 +126,7 @@ constexpr std::array methods{
     Method{"trace.start"},
     Method{"trace.stop"},
     Method{"trace.export"},
-    Method{"events.subscribe"},
+    Method{"events.subscribe", 0, events},
 };
 
 constexpr auto method_list = [] {
@@ -156,6 +157,7 @@ constexpr std::array fields{
     Field{"axis", axis, "Expected vertical or horizontal axis"},
     Field{"steps", steps, "Expected 1 to 30 scroll steps in either direction"},
     Field{"relative", relative, "Expected relative to be a boolean"},
+    Field{"events", events, "Expected events to be a list with at least one event name"},
 };
 
 bool integer_in_range(const IpcJson &value, std::uint64_t min, std::uint64_t max) {
@@ -187,6 +189,9 @@ bool valid_field(Parameter field, const IpcJson &value) {
                    return part.is_string() &&
                           part.get_ref<const std::string &>().find('\0') == std::string::npos;
                });
+    case events:
+        return value.is_array() && !value.empty() &&
+               std::ranges::all_of(value, &IpcJson::is_string);
     case frame:
         return integer_in_range(value, 1, id_limit);
     case x:
@@ -340,7 +345,33 @@ std::optional<IpcError> validate_request(const ParsedRecord &record) {
     if (received != (received | method->required)) {
         return IpcError{"invalid_args", "Required parameter is missing"};
     }
+    if (received & events) {
+        if (auto chosen = decode_event_choice(params); !chosen) {
+            return std::move(chosen.error());
+        }
+    }
     return {};
+}
+
+std::expected<std::uint64_t, IpcError> decode_event_choice(const IpcJson &params) {
+    const auto wanted = params.find("events");
+    if (wanted == params.end()) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    std::uint64_t chosen = 0;
+    for (const auto &entry : *wanted) {
+        const auto &name = entry.get_ref<const std::string &>();
+        const auto known = std::ranges::find(ipc_event_names, name);
+        if (known == ipc_event_names.end()) {
+            std::string message = "Unknown event " + entry.dump() + ". Expected one of";
+            for (const auto event : ipc_event_names) {
+                message.append(event == ipc_event_names.front() ? " " : ", ").append(event);
+            }
+            return std::unexpected(IpcError{"invalid_args", std::move(message)});
+        }
+        chosen |= std::uint64_t{1} << (known - ipc_event_names.begin());
+    }
+    return chosen;
 }
 
 std::expected<SettingEdit, IpcError> decode_setting_edit(const IpcJson &params) {

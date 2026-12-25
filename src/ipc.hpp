@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -43,6 +44,8 @@ inline constexpr auto ipc_event_names = std::to_array<std::string_view>({
     "integration.failed",
     "integration.recovered",
 });
+// Each listener keeps its choice of events in a 64-bit mask.
+static_assert(ipc_event_names.size() <= 64);
 
 // One of ipc_event_names. Any other name fails to compile.
 class IpcEvent {
@@ -53,7 +56,7 @@ class IpcEvent {
             throw "Add the event to ipc_event_names";
         }
     }
-    constexpr std::size_t index() const noexcept { return index_; }
+    constexpr std::uint64_t bit() const noexcept { return std::uint64_t{1} << index_; }
     constexpr std::string_view name() const noexcept { return ipc_event_names[index_]; }
 
   private:
