@@ -1913,8 +1913,10 @@ message arrived.
 | `window_id` | integer | The window ID |
 | `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
 
-This is sent for each request. The window's `attention` state only changes with
-the first one, which `window.changed` reports.
+This is sent for each request, but not if the window has the keyboard already.
+The first request also sets the window's `attention` state, which
+`window.changed` reports. It is cleared when the window gets the keyboard or is
+unmapped.
 
 ```json
 {"v":1,"event":"window.attention","seq":64,"data":{"window_id":13,"workspace_id":4}}
