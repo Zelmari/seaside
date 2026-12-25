@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
@@ -16,7 +17,6 @@
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -174,23 +174,24 @@ TEST_F(SessionCommandsTest, TheEndOfACommandCanStartAnother) {
 
 class BackgroundCommandTest : public SessionCommandsTest {
   protected:
-    using Clock = BackgroundCommand::Clock;
+    using Clock = std::chrono::steady_clock;
 
-    std::size_t starts() const {
-        std::ifstream input(log);
-        return static_cast<std::size_t>(
-            std::count(std::istreambuf_iterator<char>(input), {}, '\n'));
+    static std::ptrdiff_t lines(const std::string &path) {
+        std::ifstream input(path);
+        return std::count(std::istreambuf_iterator<char>(input), {}, '\n');
     }
-    // Reaps and updates like the session's timer until the condition holds.
-    template <class Condition>
-    bool update_until(BackgroundCommand &command, bool wanted, Clock::time_point now,
-                      Condition condition) {
-        for (const auto end = Clock::now() + 5s; Clock::now() < end;) {
-            command.update(wanted, commands, now);
-            commands.reap();
-            if (condition())
+    // A shell that waits for its own child, like the clipboard history does.
+    std::string waiting() const {
+        return "trap 'echo >> \"" + stopped + "\"; exit' TERM; sleep 600 & echo $! >> '" + log +
+               "'; wait";
+    }
+    // Files change without an event on the loop, so look again at short intervals.
+    template <class Condition> bool wait_for(Condition condition) {
+        for (const auto end = Clock::now() + 20s; Clock::now() < end;) {
+            if (condition()) {
                 return true;
-            std::this_thread::sleep_for(5ms);
+            }
+            wl_event_loop_dispatch(loop, 5);
         }
         return false;
     }
@@ -201,49 +202,61 @@ class BackgroundCommandTest : public SessionCommandsTest {
 };
 
 TEST_F(BackgroundCommandTest, RunsOnceWhileWantedAndEndsWithItsChildren) {
-    // The shell waits for its own child, like the clipboard history does.
-    BackgroundCommand command("trap 'echo >> \"" + stopped +
-                              "\"; exit' TERM; sleep 60 & echo $! >> '" + log + "'; wait");
-    const auto now = Clock::now();
-    command.update(false, commands, now);
-    EXPECT_EQ(starts(), 0U);
-    ASSERT_TRUE(update_until(command, true, now, [&] { return starts() == 1; }));
-    for (int i = 0; i < 20; ++i)
-        command.update(true, commands, now + 1h);
-    EXPECT_EQ(starts(), 1U);
+    BackgroundCommand command(loop, commands, waiting());
+    command.set_wanted(false);
+    EXPECT_EQ(loop.wakeups(50ms), 0);
+    EXPECT_EQ(lines(log), 0);
+    command.set_wanted(true);
+    ASSERT_TRUE(wait_for([&] { return lines(log) == 1; }));
+    command.set_wanted(true);
+    EXPECT_EQ(loop.wakeups(100ms), 0);
+    EXPECT_EQ(lines(log), 1);
     pid_t grandchild = 0;
     std::ifstream(log) >> grandchild;
     ASSERT_GT(grandchild, 0);
 
-    ASSERT_TRUE(
-        update_until(command, false, now, [&] { return std::filesystem::exists(stopped); }));
-    ASSERT_TRUE(update_until(command, false, now, [&] {
+    command.set_wanted(false);
+    ASSERT_TRUE(wait_for([&] { return lines(stopped) == 1; }));
+    ASSERT_TRUE(wait_for([&] {
         std::ifstream stat("/proc/" + std::to_string(grandchild) + "/stat");
         std::string id, name, state;
         return !(stat >> id >> name >> state) || state == "Z";
     }));
-    // Turning it off is not a failure, so it can start again at once.
-    EXPECT_TRUE(update_until(command, true, now, [&] { return starts() == 2; }));
-    ASSERT_TRUE(update_until(command, false, now, [&] {
-        std::ifstream input(stopped);
-        return std::count(std::istreambuf_iterator<char>(input), {}, '\n') == 2;
-    }));
+    EXPECT_EQ(lines(log), 1);
+}
+
+TEST_F(BackgroundCommandTest, TurningItOffAndOnStartsItAgainAtOnce) {
+    BackgroundCommand command(loop, commands, waiting(), 1h);
+    command.set_wanted(true);
+    ASSERT_TRUE(wait_for([&] { return lines(log) == 1; }));
+    // The first one is still ending when it is wanted again.
+    command.set_wanted(false);
+    command.set_wanted(true);
+    ASSERT_TRUE(wait_for([&] { return lines(log) == 2; }));
+    EXPECT_EQ(lines(stopped), 1);
+    command.set_wanted(false);
+    ASSERT_TRUE(wait_for([&] { return lines(stopped) == 2; }));
 }
 
 TEST_F(BackgroundCommandTest, StartsAgainAfterADelayWhenItEndsByItself) {
-    BackgroundCommand command("echo >> '" + log + "'");
-    const auto now = Clock::now();
-    ASSERT_TRUE(update_until(command, true, now, [&] { return starts() == 1; }));
-    EXPECT_FALSE([&] {
-        for (int i = 0; i < 40; ++i) {
-            commands.reap();
-            command.update(true, commands, now + BackgroundCommand::retry_delay - 1ms);
-            std::this_thread::sleep_for(5ms);
-        }
-        return starts() > 1;
-    }());
-    EXPECT_TRUE(update_until(command, true, now + 2 * BackgroundCommand::retry_delay,
-                             [&] { return starts() == 2; }));
+    BackgroundCommand command(loop, commands, "date +%s%N >> '" + log + "'", 300ms);
+    command.set_wanted(true);
+    ASSERT_TRUE(wait_for([&] { return lines(log) == 3; }));
+    command.set_wanted(false);
+    std::ifstream input(log);
+    std::int64_t first = 0, second = 0, third = 0;
+    input >> first >> second >> third;
+    EXPECT_GE(second - first, 295'000'000);
+    EXPECT_GE(third - second, 295'000'000);
+}
+
+TEST_F(BackgroundCommandTest, StaysOffWhenTurnedOffWhileWaitingToStartAgain) {
+    BackgroundCommand command(loop, commands, "echo >> '" + log + "'; exit 1", 100ms);
+    command.set_wanted(true);
+    ASSERT_TRUE(wait_for([&] { return lines(log) == 1; }));
+    command.set_wanted(false);
+    ASSERT_TRUE(wait_for([&] { return lines(log) == 1 && loop.wakeups(300ms) == 0; }));
+    EXPECT_EQ(lines(log), 1);
 }
 
 TEST(Autostart, RunsEachCommandOnceAtTheFirstTrigger) {

@@ -2,6 +2,7 @@
 #define SEASIDE_SESSION_COMMANDS_HPP
 
 #include "config.hpp"
+#include "deadline.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -104,21 +105,27 @@ class Autostart {
 };
 
 // Keeps one command running while it is wanted. If it ends by itself, it
-// starts again after `retry_delay`.
+// starts again after a delay.
 class BackgroundCommand {
   public:
-    using Clock = std::chrono::steady_clock;
-    static constexpr std::chrono::seconds retry_delay{5};
+    static constexpr std::chrono::seconds default_retry_delay{5};
 
-    explicit BackgroundCommand(std::string command) : command_(std::move(command)) {}
+    BackgroundCommand(wl_event_loop *loop, SessionCommands &commands, std::string command,
+                      std::chrono::milliseconds retry_delay = default_retry_delay);
 
-    void update(bool wanted, SessionCommands &commands, Clock::time_point now);
+    void set_wanted(bool wanted);
 
   private:
+    void start();
+    void ended();
+
+    SessionCommands &commands_;
     std::string command_;
+    std::chrono::milliseconds retry_delay_;
+    Deadline retry_;
     std::optional<pid_t> child_;
+    bool wanted_ = false;
     bool stopping_ = false;
-    Clock::time_point retry_at_{};
 };
 
 } // namespace seaside

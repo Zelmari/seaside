@@ -214,25 +214,49 @@ std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *cons
     return child.pid;
 }
 
-void BackgroundCommand::update(bool wanted, SessionCommands &commands, Clock::time_point now) {
-    if (child_ && !commands.running(*child_)) {
-        if (!stopping_) {
-            retry_at_ = now + retry_delay;
-        }
-        child_.reset();
-        stopping_ = false;
+BackgroundCommand::BackgroundCommand(wl_event_loop *loop, SessionCommands &commands,
+                                     std::string command, std::chrono::milliseconds retry_delay)
+    : commands_(commands), command_(std::move(command)), retry_delay_(retry_delay),
+      retry_(loop, [this] { start(); }) {}
+
+void BackgroundCommand::set_wanted(bool wanted) {
+    if (wanted == wanted_) {
+        return;
     }
-    if (child_) {
-        if (!wanted && !stopping_) {
-            commands.terminate(*child_);
-            stopping_ = true;
+    wanted_ = wanted;
+    if (wanted) {
+        // A child that is still ending starts again from ended().
+        if (!child_) {
+            start();
         }
-    } else if (wanted && now >= retry_at_) {
-        if (const auto child = commands.launch(command_, ColorScheme::dark)) {
-            child_ = *child;
-        } else {
-            retry_at_ = now + retry_delay;
-        }
+        return;
+    }
+    retry_.clear();
+    if (child_ && !stopping_) {
+        commands_.terminate(*child_);
+        stopping_ = true;
+    }
+}
+
+void BackgroundCommand::start() {
+    // Stays set if the launch fails in any way.
+    retry_.set(retry_delay_);
+    if (const auto child = commands_.launch(command_, ColorScheme::dark, [this] { ended(); })) {
+        child_ = *child;
+        retry_.clear();
+    }
+}
+
+void BackgroundCommand::ended() {
+    child_.reset();
+    const bool asked = std::exchange(stopping_, false);
+    if (!wanted_) {
+        return;
+    }
+    if (asked) {
+        start();
+    } else {
+        retry_.set(retry_delay_);
     }
 }
 
