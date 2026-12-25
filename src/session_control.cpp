@@ -475,7 +475,7 @@ void SessionControl::publish(IpcServer &ipc) {
         auto [previous, inserted] = published_windows_.try_emplace(id, next);
         const bool was_mapped = !inserted && previous->second.mapped;
         if (was_mapped != next.mapped) {
-            ipc.event(window.mapped ? "window.mapped" : "window.unmapped",
+            ipc.event(window.mapped ? IpcEvent("window.mapped") : IpcEvent("window.unmapped"),
                       ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
         } else if (!inserted && previous->second != next) {
             auto data = next.json();

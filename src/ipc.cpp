@@ -161,7 +161,7 @@ struct IpcServer::Impl {
     bool schedule(Peer &peer);
     static int exit_ready(void *data) noexcept;
     void accept_peers();
-    void publish(std::string_view name, IpcJson data) noexcept;
+    void publish(IpcEvent event, IpcJson data) noexcept;
     void send_event(std::shared_ptr<const std::string> record) noexcept;
     void request_exit() noexcept;
     void finish_exit() noexcept;
@@ -710,7 +710,7 @@ void IpcServer::Impl::Peer::update_mask() noexcept {
     }
 }
 
-void IpcServer::Impl::publish(std::string_view name, IpcJson data) noexcept {
+void IpcServer::Impl::publish(IpcEvent event, IpcJson data) noexcept {
     if (seq == ipc::id_limit) {
         return;
     }
@@ -720,8 +720,8 @@ void IpcServer::Impl::publish(std::string_view name, IpcJson data) noexcept {
     }
     std::shared_ptr<const std::string> record;
     try {
-        auto serialized =
-            ipc::serialize({{"v", 1}, {"event", name}, {"seq", seq}, {"data", std::move(data)}});
+        auto serialized = ipc::serialize(
+            {{"v", 1}, {"event", event.name()}, {"seq", seq}, {"data", std::move(data)}});
         if (serialized) {
             record = std::make_shared<const std::string>(std::move(*serialized));
         }
@@ -801,8 +801,8 @@ const std::string &IpcServer::path() const noexcept {
     return impl_->path;
 }
 
-void IpcServer::event(std::string_view name, IpcJson data) noexcept {
-    impl_->publish(name, std::move(data));
+void IpcServer::event(IpcEvent event, IpcJson data) noexcept {
+    impl_->publish(event, std::move(data));
 }
 
 void IpcServer::on_automation(PeerHandler handler, PeerClosed closed) {

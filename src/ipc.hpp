@@ -1,6 +1,9 @@
 #ifndef SEASIDE_IPC_HPP
 #define SEASIDE_IPC_HPP
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -23,6 +26,39 @@ struct IpcError {
 using IpcResult = std::expected<IpcJson, IpcError>;
 
 inline constexpr std::string_view ipc_busy = "busy";
+
+inline constexpr auto ipc_event_names = std::to_array<std::string_view>({
+    "window.mapped",
+    "window.unmapped",
+    "window.destroyed",
+    "window.changed",
+    "window.focused",
+    "window.attention",
+    "workspace.changed",
+    "output.changed",
+    "settings.changed",
+    "settings.effective_changed",
+    "config.error",
+    "config.recovered",
+    "integration.failed",
+    "integration.recovered",
+});
+
+// One of ipc_event_names. Any other name fails to compile.
+class IpcEvent {
+  public:
+    consteval IpcEvent(const char *name)
+        : index_(std::ranges::find(ipc_event_names, name) - ipc_event_names.begin()) {
+        if (index_ == ipc_event_names.size()) {
+            throw "Add the event to ipc_event_names";
+        }
+    }
+    constexpr std::size_t index() const noexcept { return index_; }
+    constexpr std::string_view name() const noexcept { return ipc_event_names[index_]; }
+
+  private:
+    std::size_t index_;
+};
 
 // Construction, state callbacks, event publication, and teardown all belong to
 // the Wayland event-loop thread. Destroy after dispatch has stopped.
@@ -50,7 +86,7 @@ class IpcServer final {
     IpcServer &operator=(const IpcServer &) = delete;
 
     const std::string &path() const noexcept;
-    void event(std::string_view name, IpcJson data) noexcept;
+    void event(IpcEvent event, IpcJson data) noexcept;
     // Automation keeps state for the lifetime of one control connection.
     void on_automation(PeerHandler handler, PeerClosed closed);
 

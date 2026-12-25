@@ -134,16 +134,6 @@ constexpr auto method_list = [] {
     return names;
 }();
 
-constexpr std::array<std::string_view, 14> event_list{
-    "window.mapped",      "window.unmapped",
-    "window.destroyed",   "window.changed",
-    "window.focused",     "window.attention",
-    "workspace.changed",  "output.changed",
-    "settings.changed",   "settings.effective_changed",
-    "config.error",       "config.recovered",
-    "integration.failed", "integration.recovered",
-};
-
 struct Field {
     std::string_view name;
     Parameter bit;
@@ -225,7 +215,7 @@ std::span<const std::string_view> method_names() noexcept {
 }
 
 std::span<const std::string_view> event_names() noexcept {
-    return event_list;
+    return ipc_event_names;
 }
 
 std::vector<ParameterInfo> method_parameters(std::string_view name) {
