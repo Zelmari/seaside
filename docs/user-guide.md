@@ -952,8 +952,9 @@ desktop only.
 While the session is locked:
 
 - **Nothing shows the desktop.** Monitors that wake up or are plugged in start
-  black. Screenshots and screen sharing show the lock screen. Sharing a single
-  window pauses until you unlock.
+  black. Behind a see-through lock screen there is only black, and no blur.
+  Screenshots and screen sharing show the lock screen. Sharing a single window
+  pauses until you unlock.
 - **Input goes to the lock screen only.** The one shortcut that works is
   **Ctrl+Alt+F1** to **F12** for another virtual terminal. Media keys and
   on-screen keyboards do not work.
