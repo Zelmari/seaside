@@ -1213,6 +1213,10 @@ test('part13-sandboxed-app', part4_fixture, args: ['sandboxed-app'],
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},
 )
+test('part9-overlays-over-fullscreen', part4_fixture, args: ['overlays-over-fullscreen'],
+  suite: ['integration', 'part9'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1'},
+)
 test('part9-fullscreen-stability', part4_fixture, args: ['fullscreen-stability'],
   suite: ['integration', 'part9'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1'},
