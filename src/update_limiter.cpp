@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <utility>
-#include <vector>
 #include <wayland-server-core.h>
 
 namespace seaside {
@@ -41,27 +40,27 @@ void UpdateLimiter::forget(WindowId id) noexcept {
 }
 
 int UpdateLimiter::on_timer(void *self) noexcept {
-    try {
-        static_cast<UpdateLimiter *>(self)->report_due();
-    } catch (...) {
-        // Out of memory. The next change reports the current text.
-    }
+    static_cast<UpdateLimiter *>(self)->report_due();
     return 0;
 }
 
-void UpdateLimiter::report_due() {
+void UpdateLimiter::report_due() noexcept {
     const auto now = Clock::now();
-    std::vector<WindowId> due;
-    for (auto &[id, window] : windows_) {
-        if (window.waiting && window.next_report <= now) {
-            due.push_back(id);
+    for (auto next = windows_.begin(); next != windows_.end();) {
+        const auto id = next->first;
+        if (next->second.waiting && next->second.next_report <= now) {
+            next->second = {.next_report = now + interval, .waiting = false};
+            try {
+                report_(id);
+            } catch (...) {
+                // Out of memory. Try again after the interval.
+                if (const auto window = windows_.find(id); window != windows_.end()) {
+                    window->second.waiting = true;
+                }
+            }
         }
-    }
-    for (const auto id : due) {
-        if (const auto window = windows_.find(id); window != windows_.end()) {
-            window->second = {.next_report = now + interval, .waiting = false};
-            report_(id);
-        }
+        // The report may have changed the list.
+        next = windows_.upper_bound(id);
     }
     if (!arm(now)) {
         timer_.reset();

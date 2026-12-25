@@ -1,6 +1,7 @@
 #include "update_limiter.hpp"
 
 #include <gtest/gtest.h>
+#include <new>
 #include <vector>
 #include <wayland-server-core.h>
 
@@ -103,6 +104,25 @@ TEST_F(UpdateLimiterTest, ForgetsAWindowThatIsGone) {
     // Its ID starts fresh.
     change(1, 3);
     EXPECT_EQ(reports.size(), 2U);
+}
+
+TEST_F(UpdateLimiterTest, TriesAgainAfterAFailedReport) {
+    int failures = 0;
+    std::vector<WindowId> delivered;
+    UpdateLimiter failing([&](WindowId id) {
+        if (id == 1 && delivered.size() == 2 && failures++ == 0) {
+            throw std::bad_alloc();
+        }
+        delivered.push_back(id);
+    });
+    for (int i = 0; i < 2; ++i) {
+        failing.changed(loop, 1);
+        failing.changed(loop, 2);
+    }
+    run(300ms);
+    EXPECT_EQ(failures, 1);
+    // The other window is on time, and the failed one follows.
+    EXPECT_EQ(delivered, (std::vector<WindowId>{1, 2, 2, 1}));
 }
 
 TEST_F(UpdateLimiterTest, CanBeDestroyedWhileAReportWaits) {
