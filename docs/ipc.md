@@ -1366,7 +1366,8 @@ belong to the connection and are gone when it closes. A connection can automate
 one window and its dialogs at a time.
 
 `x` and `y` are logical pixels on the window's main surface, the same units as
-`surface_x` and `surface_y` in `query.window_capture`.
+`surface_x` and `surface_y` in `query.window_capture`. They can have a fraction
+and must be smaller than 2147483647 in either direction.
 
 The `state` in `automation.status` is one of these. All but `ready` are also the
 error codes you get if you send input in that state.
@@ -1562,10 +1563,10 @@ Presses or releases a key on the private keyboard.
 |---|---|---|
 | `sent` | boolean | Always true |
 
-The code names a place on the keyboard, not a letter. A native Wayland app uses
-the default layout of the system for it, and an X11 app uses yours. Send each
-key twice, once to press and once to release. Held keys do not repeat. For
-Shift+A, press 42, press 30, release 30 and release 42. Fails with
+The code names a place on the keyboard, not a letter. A native Wayland app sees
+the default layout, normally US, and an X11 app sees yours. Send each key twice,
+once to press and once to release. Held keys do not repeat in native Wayland
+apps. For Shift+A, press 42, press 30, release 30 and release 42. Fails with
 `invalid_args` if the keyboard has no such key.
 
 ```json
@@ -1682,4 +1683,265 @@ The file has one JSON object on each line:
 ```json
 {"v":1,"id":51,"seq":57,"ok":true,"result":{
   "path":"/home/sam/.local/state/seaside/traces/trace-912-5123456789012-1.jsonl"}}
+```
+
+## Events
+
+Events report changes to every connection that has subscribed. A new subscriber
+gets no events for what already exists, so
+[query it after subscribing](#follow-changes-without-missing-any).
+
+### `events.subscribe`
+
+Starts sending events on this connection, until it closes.
+
+No parameters. Command: `seasidectl events` prints events until you stop it.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `subscribed` | boolean | Always true |
+
+The reply comes before the first event. You can keep sending requests on the
+same connection. Replies and events are then mixed, so look at each line: events
+have an `event` field and replies have an `id`.
+
+```json
+{"v":1,"id":51,"method":"events.subscribe","params":{}}
+```
+
+```json
+{"v":1,"id":51,"seq":57,"ok":true,"result":{"subscribed":true}}
+```
+
+### `window.mapped`
+
+A window has appeared, possibly on a hidden workspace.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window_id` | integer | The window ID |
+| `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
+
+The same window can appear and disappear several times.
+
+```json
+{"v":1,"event":"window.mapped","seq":58,"data":{"window_id":13,"workspace_id":2}}
+```
+
+### `window.unmapped`
+
+A window has disappeared. The app may show it again.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window_id` | integer | The window ID |
+| `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
+
+If the window has closed, `window.destroyed` follows.
+
+```json
+{"v":1,"event":"window.unmapped","seq":59,"data":{"window_id":13,"workspace_id":2}}
+```
+
+### `window.destroyed`
+
+A window is gone for good. Its ID will not be used again.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window_id` | integer | The window ID |
+
+This can also arrive for a window that never appeared.
+
+```json
+{"v":1,"event":"window.destroyed","seq":60,"data":{"window_id":13}}
+```
+
+### `window.changed`
+
+A window has moved to another workspace, or one of its states has changed.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window_id` | integer | The window ID |
+| `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
+| `mapped` | boolean | As in [`query.windows`](#querywindows) |
+| `floating` | boolean | As in [`query.windows`](#querywindows) |
+| `fullscreen` | boolean | As in [`query.windows`](#querywindows) |
+| `maximized` | boolean | As in [`query.windows`](#querywindows) |
+| `pinned` | boolean | As in [`query.windows`](#querywindows) |
+| `always_on_top` | boolean | As in [`query.windows`](#querywindows) |
+| `attention` | boolean | As in [`query.windows`](#querywindows) |
+
+All fields are always present, not only the changed ones.
+
+```json
+{"v":1,"event":"window.changed","seq":61,"data":{
+  "window_id":12,"workspace_id":3,"mapped":true,"floating":true,"fullscreen":false,
+  "maximized":false,"pinned":false,"always_on_top":false,"attention":false}}
+```
+
+### `window.focused`
+
+The window with the keyboard, the active monitor or the active workspace has
+changed.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window_id` | integer or null | The window with the keyboard, or null if there is none |
+| `output_id` | string or null | The active monitor |
+| `workspace_id` | integer or null | The active workspace. For the scratchpad, see [Shared values](#shared-values). |
+
+The fields are those of [`query.focus`](#queryfocus).
+
+```json
+{"v":1,"event":"window.focused","seq":62,"data":{"window_id":12,"output_id":"out-1","workspace_id":3}}
+```
+
+### `window.attention`
+
+An app has asked for attention for one of its windows, for example because a
+message arrived.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window_id` | integer | The window ID |
+| `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
+
+This is sent for each request. The window's `attention` state only changes with
+the first one, which `window.changed` reports.
+
+```json
+{"v":1,"event":"window.attention","seq":63,"data":{"window_id":13,"workspace_id":4}}
+```
+
+### `workspace.changed`
+
+A workspace or the scratchpad was shown, hidden or given to another monitor.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `workspace_id` | integer or null | The workspace. For the scratchpad, see [Shared values](#shared-values). |
+| `output_id` | string or null | As in [`query.workspaces`](#queryworkspaces) |
+| `visible` | boolean | Whether it is on a monitor now |
+
+Switching workspaces sends two of these, one for the old workspace and one for
+the new. Which workspace is active is in `window.focused`.
+
+```json
+{"v":1,"event":"workspace.changed","seq":64,"data":{"workspace_id":3,"output_id":"out-1","visible":true}}
+```
+
+### `output.changed`
+
+A monitor was plugged in or out, went to sleep or woke up, or its settings
+changed.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `output_id` | string | The output ID |
+| `connected` | boolean | Whether it is plugged in |
+| `enabled` | boolean | Whether Seaside uses it |
+| `primary` | boolean | Whether it is the primary monitor |
+| `power_state` | string | `awake`, `asleep` or `disabled` |
+
+This is also sent when the position, mode, scale, rotation, port or adaptive
+sync state changes. Those are not in the event, so ask for
+[`query.outputs`](#queryoutputs).
+
+```json
+{"v":1,"event":"output.changed","seq":65,"data":{
+  "output_id":"out-1","connected":true,"enabled":true,"primary":true,"power_state":"awake"}}
+```
+
+### `settings.changed`
+
+A new configuration is in effect.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `revision` | integer | The new revision |
+
+This is sent for changes through the socket and for edits to the file. Ask for
+[`query.settings`](#querysettings) to see the new values.
+
+```json
+{"v":1,"event":"settings.changed","seq":66,"data":{"revision":6}}
+```
+
+### `settings.effective_changed`
+
+The effect of a setting has changed, for example because another program
+switched the power profile.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `setting` | string | `power.profile`, `applications.default_browser` or `applications.open_with` |
+| `status` | object | The new `power`, `applications.default_browser` or `applications.open_with` from [`query.settings`](#querysettings) |
+
+The two `applications` events are also sent after every `settings.changed`, once
+the default apps have been checked, even if nothing is different.
+
+```json
+{"v":1,"event":"settings.effective_changed","seq":67,"data":{
+  "setting":"power.profile",
+  "status":{"requested":"balanced","effective":"saver",
+    "available":["saver","balanced","performance"],"state":"changed-externally"}}}
+```
+
+### `config.error`
+
+The configuration file was changed, but it has an error. The previous
+configuration stays in effect.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `path` | string | The file |
+| `message` | string | What is wrong |
+| `line` | integer or null | The line in the file, counted from 1 |
+
+[`query.config`](#queryconfig) also names the setting.
+
+```json
+{"v":1,"event":"config.error","seq":68,"data":{
+  "path":"/home/sam/.config/seaside/config.toml","message":"Expected an integer","line":14}}
+```
+
+### `config.recovered`
+
+The configuration file is valid again after a `config.error`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `source` | string | Always `user` |
+
+`settings.changed` follows.
+
+```json
+{"v":1,"event":"config.recovered","seq":69,"data":{"source":"user"}}
+```
+
+### `integration.failed`
+
+A service that Seaside works with is not available.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The integration, as in [`query.status`](#querystatus) |
+| `message` | string | The reason, one of those listed in `query.status` |
+
+```json
+{"v":1,"event":"integration.failed","seq":70,"data":{"name":"pipewire","message":"disconnected"}}
+```
+
+### `integration.recovered`
+
+A service is available again after an `integration.failed`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The integration |
+
+```json
+{"v":1,"event":"integration.recovered","seq":71,"data":{"name":"pipewire"}}
 ```
