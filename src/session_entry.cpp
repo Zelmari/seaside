@@ -116,6 +116,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     ~Session() noexcept {
+        desktop_.on_failure({});
         scene_.set_frame_observer(nullptr, nullptr);
         drm_.set_observer(nullptr);
     }
@@ -361,6 +362,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             idle_->visibility_changed();
             publish();
         });
+        desktop_.on_failure([this] { update_.set_soon(); });
         desktop_.on_attention([this](seaside::WindowId window, seaside::WorkspaceId workspace) {
             attention(window, workspace);
         });
@@ -383,6 +385,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         stopping_ = true;
         automation_.reset();
         timer_.reset();
+        update_.clear();
         autostart_->cancel();
         portal_retry_.stop();
         pipewire_retry_.stop();
@@ -1533,64 +1536,68 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     static int on_tick(void *data) noexcept {
         auto &session = *static_cast<Session *>(data);
-        if (session.stopping_ || session.ipc_exiting_) {
-            return 0;
-        }
-        auto display = session.drm_.observation();
-        if (!display.active) {
-            session.desktop_.cancel_drag();
-            session.input_->cancel_drag();
-        }
-        const auto input = session.input_->snapshot();
-        if (display.failed || input.failed || session.scene_.snapshot().failed ||
-            session.desktop_.failed()) {
-            session.fail("output-cursor-or-input");
-            return 0;
-        }
-        if (display.output_pending &&
-            !session.drm_.enable_pending(
-                session.server_.allocator(), session.server_.renderer(),
-                session.outputs_.admission_preference(session.config_->transaction().active()))) {
-            session.fail("output-cursor-capture-setup");
-            return 0;
-        }
-        if (display.active && (display.output_pending || session.output_config_pending_)) {
-            session.apply_detected_outputs();
-            session.input_->refresh_pointer();
-            display = session.drm_.observation();
-        }
-        if (!display.active) {
-            session.appearance_deadline_.reset();
-        } else if (!session.ready_) {
-            const bool has_output = std::ranges::any_of(
-                session.outputs_.outputs(), [](const auto &entry) { return entry.second.enabled; });
-            // With no usable output there is no cursor to present. The seat
-            // and Wayland server can still accept clients and probe services.
-            if (display.cursor_presented || (!has_output && !display.output_pending)) {
-                session.appearance_deadline_.reset();
-                session.mark_ready(display.cursor_plane_id);
-            } else if (has_output) {
-                const auto now = Clock::now();
-                if (!session.appearance_deadline_) {
-                    session.appearance_deadline_ = now + appearance_timeout;
-                } else if (now >= *session.appearance_deadline_) {
-                    session.drm_.reject_unpresented_cursors();
-                    session.appearance_deadline_.reset();
-                }
-            }
-        }
-        if (session.ready_) {
-            session.power_.set_active(display.active);
-        }
-        session.idle_->set_active(session.ready_ && display.active);
-        if (std::exchange(session.idle_power_changed_, false)) {
-            session.publish();
-        }
-        if (!session.stopping_ &&
+        session.update();
+        if (!session.ending() &&
             wl_event_source_timer_update(session.timer_.get(), session.ready_ ? 100 : 25) < 0) {
             session.fail("observation-timer");
         }
         return 0;
+    }
+
+    // Catches up with changes of the seat, the outputs and failures. They are
+    // reported from inside callbacks where outputs must not change.
+    void update() noexcept {
+        if (ending()) {
+            return;
+        }
+        auto display = drm_.observation();
+        if (!display.active) {
+            desktop_.cancel_drag();
+            input_->cancel_drag();
+        }
+        const auto input = input_->snapshot();
+        if (display.failed || input.failed || scene_.snapshot().failed || desktop_.failed()) {
+            fail("output-cursor-or-input");
+            return;
+        }
+        if (display.output_pending &&
+            !drm_.enable_pending(server_.allocator(), server_.renderer(),
+                                 outputs_.admission_preference(config_->transaction().active()))) {
+            fail("output-cursor-capture-setup");
+            return;
+        }
+        if (display.active && (display.output_pending || output_config_pending_)) {
+            apply_detected_outputs();
+            input_->refresh_pointer();
+            display = drm_.observation();
+        }
+        if (!display.active) {
+            appearance_deadline_.reset();
+        } else if (!ready_) {
+            const bool has_output = std::ranges::any_of(
+                outputs_.outputs(), [](const auto &entry) { return entry.second.enabled; });
+            // With no usable output there is no cursor to present. The seat
+            // and Wayland server can still accept clients and probe services.
+            if (display.cursor_presented || (!has_output && !display.output_pending)) {
+                appearance_deadline_.reset();
+                mark_ready(display.cursor_plane_id);
+            } else if (has_output) {
+                const auto now = Clock::now();
+                if (!appearance_deadline_) {
+                    appearance_deadline_ = now + appearance_timeout;
+                } else if (now >= *appearance_deadline_) {
+                    drm_.reject_unpresented_cursors();
+                    appearance_deadline_.reset();
+                }
+            }
+        }
+        if (ready_) {
+            power_.set_active(display.active);
+        }
+        idle_->set_active(ready_ && display.active);
+        if (std::exchange(idle_power_changed_, false)) {
+            publish();
+        }
     }
 
     seaside::Server &server_;
@@ -1642,6 +1649,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::ServiceRetry portal_retry_{loop_, [this] { retry_portal(); }};
     seaside::ServiceRetry pipewire_retry_{loop_, [this] { start_pipewire(); }};
     std::optional<Clock::time_point> appearance_deadline_;
+    seaside::Deadline update_{loop_, [this] { update(); }};
     Outcome outcome_;
     bool attaching_startup_ = true;
     bool applying_config_ = false;

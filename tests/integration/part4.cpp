@@ -50,6 +50,7 @@
 #include <linux/input-event-codes.h>
 #include <map>
 #include <memory>
+#include <new>
 #include <png.h>
 #include <poll.h>
 #include <set>
@@ -1371,6 +1372,21 @@ bool run_part4(const Fixture &fixture) {
     REQUIRE(!windows.focused_window() && windows.state().valid());
     REQUIRE(!desktop.failed() && !scene.snapshot().failed);
     desktop.remove_output(part3_output_handle(output.get()));
+    return true;
+}
+
+bool run_failure_report(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    unsigned reports = 0;
+    desktop.on_failure([&] { ++reports; });
+    REQUIRE(desktop.dispatch(action(ActionKind::workspace, 2)) && !desktop.failed() && !reports);
+    desktop.on_projection([] { throw std::bad_alloc(); });
+    REQUIRE(!desktop.dispatch(action(ActionKind::workspace, 3)));
+    desktop.on_projection({});
+    REQUIRE(desktop.failed() && reports == 1);
+    desktop.on_failure({});
     return true;
 }
 
@@ -8849,6 +8865,7 @@ int main(int argc, char **argv) {
         edge_drag.window.allow_edge_drag = true;
         return run_fixture(config, run_part4) && run_fixture(config, run_sparse_view_ids) &&
                        run_fixture(config, run_workspace_topology) &&
+                       run_fixture(config, run_failure_report) &&
                        run_fixture(config, run_cross_output_cycle) &&
                        run_fixture(config, run_scratchpad) &&
                        run_fixture(config, run_floating_borders) &&
