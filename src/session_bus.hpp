@@ -80,6 +80,9 @@ class SessionBus final {
     // cancel other calls or destroy this owner before the operation returns.
     std::expected<CallId, BusError> call(sd_bus_message *message, std::chrono::microseconds timeout,
                                          Callback callback) noexcept;
+    // Runs once if the connection fails after connect() succeeded, after every
+    // pending call has got its error. It may destroy this owner.
+    void on_lost(std::function<void()> lost) noexcept;
     // Cancellation and shutdown suppress callbacks, including already received
     // replies not yet delivered. Callbacks may cancel, submit or destroy owner.
     std::expected<void, BusError> cancel(CallId id) noexcept;

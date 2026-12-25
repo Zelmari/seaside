@@ -1413,6 +1413,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             settings_.reset();
             media_.reset();
             bus_ = std::move(*replacement);
+            bus_->on_lost([this] {
+                report_external_fault(StartupService::systemd_user,
+                                      {ServiceFailure::disconnected, -ENOTCONN});
+            });
             media_ = seaside::MediaPlayback::start(*bus_);
         }
         if (!settings_) {
@@ -1472,10 +1476,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void recover_integrations() noexcept {
-        if (bus_ && bus_->last_error() != seaside::BusError::none) {
-            constexpr ServiceReport disconnected{ServiceFailure::disconnected, -ENOTCONN};
-            report_external_fault(StartupService::systemd_user, disconnected);
-        }
         const auto now = Clock::now();
         if (portal_retry_.begin(now)) {
             retry_portal();

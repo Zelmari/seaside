@@ -1052,6 +1052,42 @@ TEST_F(SessionBusTest, DisconnectCompletesPendingCallsAndKeepsTheWaylandLoopAliv
     EXPECT_EQ(wl_event_loop_dispatch(loop, 0), 0);
 }
 
+TEST_F(SessionBusTest, ALostConnectionIsReportedOnceAfterItsCallsHaveFailed) {
+    ASSERT_TRUE(start_service());
+    ASSERT_TRUE(connect());
+    unsigned failed_calls = 0, reports = 0;
+    bus->on_lost([&] {
+        ++reports;
+        EXPECT_EQ(failed_calls, 1U);
+        EXPECT_EQ(bus->last_error(), BusError::disconnected);
+        bus.reset();
+    });
+    ASSERT_TRUE(request(
+        "Hold",
+        [&](const BusReply &reply) {
+            EXPECT_EQ(reply.error, BusError::disconnected);
+            ++failed_calls;
+        },
+        30s));
+    ASSERT_TRUE(pump_until([&] { return held.size() == 1; }));
+    EXPECT_EQ(reports, 0U);
+    daemon->stop();
+    ASSERT_TRUE(pump_until([&] { return reports > 0; }, 20s));
+    EXPECT_FALSE(bus);
+}
+
+TEST_F(SessionBusTest, ALossWithoutPendingCallsOrBeforeAskingIsStillReported) {
+    ASSERT_TRUE(connect());
+    unsigned reports = 0;
+    bus->on_lost([&] { ++reports; });
+    daemon->stop();
+    ASSERT_TRUE(pump_until([&] { return reports > 0; }, 20s));
+    EXPECT_FALSE(pump_until([&] { return reports > 1; }, 100ms));
+    bus->on_lost([&] { reports += 10; });
+    EXPECT_EQ(reports, 1U);
+    EXPECT_TRUE(pump_until([&] { return reports == 11; }, 20s));
+}
+
 TEST_F(SessionBusTest, ShutdownSuppressesPendingCallsAndContainsThrowingCallbacks) {
     ASSERT_TRUE(connect());
     ASSERT_TRUE(start_service());
