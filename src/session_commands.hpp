@@ -105,10 +105,12 @@ class Autostart {
 };
 
 // Keeps one command running while it is wanted. If it ends by itself, it
-// starts again after a delay.
+// starts again after a delay, which doubles each time it fails quickly.
 class BackgroundCommand {
   public:
-    static constexpr std::chrono::seconds default_retry_delay{5};
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds default_retry_delay{5000};
+    static constexpr std::chrono::milliseconds longest_retry_delay{300'000};
 
     BackgroundCommand(wl_event_loop *loop, SessionCommands &commands, std::string command,
                       std::chrono::milliseconds retry_delay = default_retry_delay);
@@ -121,7 +123,9 @@ class BackgroundCommand {
 
     SessionCommands &commands_;
     std::string command_;
-    std::chrono::milliseconds retry_delay_;
+    const std::chrono::milliseconds first_retry_delay_;
+    std::chrono::milliseconds retry_delay_ = first_retry_delay_;
+    Clock::time_point started_{};
     Deadline retry_;
     std::optional<pid_t> child_;
     bool wanted_ = false;

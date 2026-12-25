@@ -238,7 +238,7 @@ TEST_F(BackgroundCommandTest, TurningItOffAndOnStartsItAgainAtOnce) {
     ASSERT_TRUE(wait_for([&] { return lines(stopped) == 2; }));
 }
 
-TEST_F(BackgroundCommandTest, StartsAgainAfterADelayWhenItEndsByItself) {
+TEST_F(BackgroundCommandTest, StartsAgainAfterLongerAndLongerDelaysWhenItEndsByItself) {
     BackgroundCommand command(loop, commands, "date +%s%N >> '" + log + "'", 300ms);
     command.set_wanted(true);
     ASSERT_TRUE(wait_for([&] { return lines(log) == 3; }));
@@ -247,7 +247,7 @@ TEST_F(BackgroundCommandTest, StartsAgainAfterADelayWhenItEndsByItself) {
     std::int64_t first = 0, second = 0, third = 0;
     input >> first >> second >> third;
     EXPECT_GE(second - first, 295'000'000);
-    EXPECT_GE(third - second, 295'000'000);
+    EXPECT_GE(third - second, 595'000'000);
 }
 
 TEST_F(BackgroundCommandTest, StaysOffWhenTurnedOffWhileWaitingToStartAgain) {

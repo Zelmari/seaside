@@ -216,7 +216,7 @@ std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *cons
 
 BackgroundCommand::BackgroundCommand(wl_event_loop *loop, SessionCommands &commands,
                                      std::string command, std::chrono::milliseconds retry_delay)
-    : commands_(commands), command_(std::move(command)), retry_delay_(retry_delay),
+    : commands_(commands), command_(std::move(command)), first_retry_delay_(retry_delay),
       retry_(loop, [this] { start(); }) {}
 
 void BackgroundCommand::set_wanted(bool wanted) {
@@ -224,6 +224,7 @@ void BackgroundCommand::set_wanted(bool wanted) {
         return;
     }
     wanted_ = wanted;
+    retry_delay_ = first_retry_delay_;
     if (wanted) {
         // A child that is still ending starts again from ended().
         if (!child_) {
@@ -239,6 +240,7 @@ void BackgroundCommand::set_wanted(bool wanted) {
 }
 
 void BackgroundCommand::start() {
+    started_ = Clock::now();
     // Stays set if the launch fails in any way.
     retry_.set(retry_delay_);
     if (const auto child = commands_.launch(command_, ColorScheme::dark, [this] { ended(); })) {
@@ -255,9 +257,13 @@ void BackgroundCommand::ended() {
     }
     if (asked) {
         start();
-    } else {
-        retry_.set(retry_delay_);
+        return;
     }
+    if (Clock::now() - started_ > longest_retry_delay) {
+        retry_delay_ = first_retry_delay_;
+    }
+    retry_.set(retry_delay_);
+    retry_delay_ = std::min(retry_delay_ * 2, longest_retry_delay);
 }
 
 } // namespace seaside
