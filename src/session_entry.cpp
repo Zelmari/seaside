@@ -348,7 +348,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                     automation_->disconnect(owner);
                 }
             });
-        commands_.emplace(socket_, ipc_->path(),
+        commands_.emplace(loop_, socket_, ipc_->path(),
                           satellite_ ? satellite_->display_name() : std::string_view{},
                           satellite_ ? satellite_->authority_path() : std::string_view{});
         commands_->set_cursor(cursor_.theme, cursor_.size);
@@ -1614,7 +1614,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (std::exchange(session.idle_power_changed_, false)) {
             session.publish();
         }
-        session.commands_->reap();
         if (!session.stopping_ &&
             wl_event_source_timer_update(session.timer_.get(), session.ready_ ? 100 : 25) < 0) {
             session.fail("observation-timer");

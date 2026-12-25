@@ -593,7 +593,7 @@ test('part3-deadline', deadline_tests, suite: ['unit', 'part3'], timeout: 60,
 session_commands_tests = executable(
   'seaside-session-commands-tests', 'tests/unit/session_commands_test.cpp',
   include_directories: include_directories('src', 'tests/unit'),
-  dependencies: [gtest, nlohmann_json],
+  dependencies: [gtest, nlohmann_json, wayland_server],
   link_with: session_foundation, install: false,
 )
 test('part3-session-commands', session_commands_tests, suite: ['unit', 'part3'], timeout: 30,

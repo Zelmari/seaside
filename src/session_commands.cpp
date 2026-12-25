@@ -1,5 +1,6 @@
 #include "session_commands.hpp"
 #include "cursor_environment.hpp"
+#include "storage_fd.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -8,15 +9,19 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/pidfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <wayland-server-core.h>
 
 extern char **environ;
 
 namespace seaside {
 
-SessionCommands::SessionCommands(std::string_view wayland_display, std::string_view control_socket,
-                                 std::string_view x_display, std::string_view x_authority) {
+SessionCommands::SessionCommands(wl_event_loop *loop, std::string_view wayland_display,
+                                 std::string_view control_socket, std::string_view x_display,
+                                 std::string_view x_authority)
+    : loop_(loop) {
     for (auto **entry = environ; *entry; ++entry) {
         const std::string_view value(*entry);
         if (!value.starts_with("WAYLAND_SOCKET=") && !value.starts_with("WAYLAND_DISPLAY=") &&
@@ -41,6 +46,12 @@ SessionCommands::SessionCommands(std::string_view wayland_display, std::string_v
     index_environment();
 }
 
+SessionCommands::~SessionCommands() = default;
+
+void SessionCommands::SourceDeleter::operator()(wl_event_source *source) const noexcept {
+    wl_event_source_remove(source);
+}
+
 void SessionCommands::index_environment() {
     environment_.clear();
     for (auto &value : values_) {
@@ -54,7 +65,8 @@ void SessionCommands::set_cursor(std::string_view theme, int size) {
     index_environment();
 }
 
-std::expected<pid_t, int> SessionCommands::launch(const std::string &command, ColorScheme scheme) {
+std::expected<pid_t, int> SessionCommands::launch(const std::string &command, ColorScheme scheme,
+                                                  Ended ended) {
     std::string line = command;
     if (command == "foot") {
         line = "exec foot";
@@ -65,7 +77,7 @@ std::expected<pid_t, int> SessionCommands::launch(const std::string &command, Co
                     scheme == ColorScheme::dark ? "GTK_THEME=Adwaita:dark " : "GTK_THEME=Adwaita ");
     }
     char *const argv[]{const_cast<char *>("sh"), const_cast<char *>("-c"), line.data(), nullptr};
-    return spawn("/bin/sh", argv, environment_.data());
+    return spawn("/bin/sh", argv, environment_.data(), std::move(ended));
 }
 
 std::expected<pid_t, int> SessionCommands::launch_workspace(const nlohmann::json &command,
@@ -97,26 +109,40 @@ std::expected<pid_t, int> SessionCommands::launch_workspace(const nlohmann::json
         env.push_back(value->data());
     }
     env.push_back(nullptr);
-    return spawn(argv.front(), argv.data(), env.data(), wayland_fd);
+    return spawn(argv.front(), argv.data(), env.data(), {}, wayland_fd);
+}
+
+int SessionCommands::on_exit(int, std::uint32_t, void *self) noexcept {
+    static_cast<SessionCommands *>(self)->reap();
+    return 0;
 }
 
 void SessionCommands::reap() noexcept {
-    for (auto child = children_.begin(); child != children_.end();) {
+    for (std::size_t i = 0; i < children_.size();) {
         int status = 0;
-        const auto reaped = waitpid(*child, &status, WNOHANG);
-        if (reaped == *child || (reaped < 0 && errno == ECHILD)) {
-            if (reaped == *child && (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
-                std::fprintf(stderr, "seaside: command pid=%d wait-status=%d\n", reaped, status);
+        const auto pid = children_[i].pid;
+        const auto reaped = waitpid(pid, &status, WNOHANG);
+        if (reaped != pid && (reaped >= 0 || errno != ECHILD)) {
+            ++i;
+            continue;
+        }
+        if (reaped == pid && (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
+            std::fprintf(stderr, "seaside: command pid=%d wait-status=%d\n", reaped, status);
+        }
+        const auto ended = std::move(children_[i].ended);
+        children_.erase(children_.begin() + static_cast<std::ptrdiff_t>(i));
+        if (ended) {
+            try {
+                ended(); // It may start another command.
+            } catch (...) {
+                std::fprintf(stderr, "seaside: could not handle the end of command pid=%d\n", pid);
             }
-            child = children_.erase(child);
-        } else {
-            ++child;
         }
     }
 }
 
 bool SessionCommands::running(pid_t child) const noexcept {
-    return std::ranges::find(children_, child) != children_.end();
+    return std::ranges::contains(children_, child, &Child::pid);
 }
 
 void SessionCommands::terminate(pid_t child) const noexcept {
@@ -128,9 +154,9 @@ void SessionCommands::terminate(pid_t child) const noexcept {
 }
 
 std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *const *argv,
-                                                 char *const *env, int wayland_fd) {
+                                                 char *const *env, Ended ended, int wayland_fd) {
     // Reserve the reaper slot before a child can start.
-    children_.push_back(0);
+    auto &child = children_.emplace_back();
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
     const int attr_status = posix_spawnattr_init(&attr);
@@ -163,7 +189,7 @@ std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *cons
             error = posix_spawn_file_actions_addclosefrom_np(&actions, wayland_fd >= 0 ? 4 : 3);
         }
         if (!error) {
-            error = posix_spawnp(&children_.back(), program, &actions, &attr, argv, env);
+            error = posix_spawnp(&child.pid, program, &actions, &attr, argv, env);
         }
     }
     if (!action_status) {
@@ -176,7 +202,16 @@ std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *cons
         children_.pop_back();
         return std::unexpected(error);
     }
-    return children_.back();
+    child.ended = std::move(ended);
+    // The event loop keeps its own copy of the descriptor.
+    if (const StorageFd exit(pidfd_open(child.pid, 0)); exit.get() >= 0) {
+        child.exit.reset(wl_event_loop_add_fd(loop_, exit.get(), WL_EVENT_READABLE, on_exit, this));
+    }
+    if (!child.exit) {
+        // It is collected when another command ends.
+        std::fprintf(stderr, "seaside: could not watch command pid=%d\n", child.pid);
+    }
+    return child.pid;
 }
 
 void BackgroundCommand::update(bool wanted, SessionCommands &commands, Clock::time_point now) {

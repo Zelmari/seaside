@@ -5,7 +5,10 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <functional>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -14,22 +17,35 @@
 #include <utility>
 #include <vector>
 
+struct wl_event_loop;
+struct wl_event_source;
+
 namespace seaside {
 
 // Starts session commands with the session's display, control socket and,
-// when X11 is available, its display and authority. Children are reaped later.
+// when X11 is available, its display and authority. The event loop reports
+// when one ends, so that it leaves no zombie.
 class SessionCommands {
   public:
-    SessionCommands(std::string_view wayland_display, std::string_view control_socket,
-                    std::string_view x_display = {}, std::string_view x_authority = {});
+    using Ended = std::function<void()>;
+
+    SessionCommands(wl_event_loop *loop, std::string_view wayland_display,
+                    std::string_view control_socket, std::string_view x_display = {},
+                    std::string_view x_authority = {});
+    ~SessionCommands();
+    SessionCommands(const SessionCommands &) = delete;
+    SessionCommands &operator=(const SessionCommands &) = delete;
 
     // Applies to commands started from now on.
     void set_cursor(std::string_view theme, int size);
 
-    std::expected<pid_t, int> launch(const std::string &command, ColorScheme scheme);
+    // `ended` runs once the command has ended and its process is collected.
+    std::expected<pid_t, int> launch(const std::string &command, ColorScheme scheme,
+                                     Ended ended = {});
     // Runs argv with only the private Wayland connection on descriptor 3.
     std::expected<pid_t, int> launch_workspace(const nlohmann::json &command, int wayland_fd,
                                                std::string_view runtime);
+    // Collects every child that has ended. The event loop does this by itself.
     void reap() noexcept;
     // False once reap() has collected the child.
     bool running(pid_t child) const noexcept;
@@ -37,14 +53,25 @@ class SessionCommands {
     void terminate(pid_t child) const noexcept;
 
   private:
+    struct SourceDeleter {
+        void operator()(wl_event_source *source) const noexcept;
+    };
+    struct Child {
+        pid_t pid = 0;
+        Ended ended;
+        std::unique_ptr<wl_event_source, SourceDeleter> exit;
+    };
+
     void index_environment();
     std::expected<pid_t, int> spawn(const char *program, char *const *argv, char *const *env,
-                                    int wayland_fd = -1);
+                                    Ended ended, int wayland_fd = -1);
+    static int on_exit(int fd, std::uint32_t mask, void *self) noexcept;
 
+    wl_event_loop *loop_;
     std::vector<std::string> values_;
     std::size_t inherited_environment_size_ = 0;
     std::vector<char *> environment_;
-    std::vector<pid_t> children_;
+    std::vector<Child> children_;
 };
 
 // The startup command list runs once, at the first of: the portal names being
