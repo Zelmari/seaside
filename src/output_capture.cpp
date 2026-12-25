@@ -49,6 +49,7 @@ struct OutputCaptureState final : LegacyCaptureObserver {
     struct wl_display *display;
     struct wl_global *output_global;
     struct wlr_ext_image_copy_capture_manager_v1 *copy_manager;
+    struct wlr_security_context_manager_v1 *sandboxes;
     LegacyCapture legacy;
     struct wlr_output_layout *layout;
     struct wl_list output_resources;
@@ -703,6 +704,7 @@ OutputCapture::create(wl_display *display) noexcept {
     if (!sandboxes) {
         return std::unexpected(OutputCaptureError::security_context_creation);
     }
+    capture->sandboxes = sandboxes;
     // Privileged session protocols share the local session's UID boundary, and
     // stay hidden from sandboxed apps.
     wl_display_set_global_filter(display, session_global_visible, sandboxes);
@@ -729,6 +731,10 @@ OutputCapture::create(wl_display *display) noexcept {
         return std::unexpected(OutputCaptureError::legacy_manager_creation);
     }
     return OutputCapture(std::move(capture));
+}
+
+wlr_security_context_manager_v1 *OutputCapture::sandboxes() const noexcept {
+    return state_ ? state_->sandboxes : nullptr;
 }
 
 wlr_ext_image_copy_capture_manager_v1 *OutputCapture::copy_manager() const noexcept {

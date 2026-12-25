@@ -10,6 +10,7 @@
 struct wl_display;
 struct wlr_ext_image_copy_capture_manager_v1;
 struct wlr_output;
+struct wlr_security_context_manager_v1;
 
 namespace seaside {
 namespace detail {
@@ -39,6 +40,8 @@ class OutputCapture final {
 
     // The shared image-copy manager is owned by the display.
     wlr_ext_image_copy_capture_manager_v1 *copy_manager() const noexcept;
+    // Knows which clients are sandboxed. The display owns it.
+    wlr_security_context_manager_v1 *sandboxes() const noexcept;
     // Removing an output stops its capture sessions. Global bindings survive.
     bool add_output(wlr_output *output, int x, int y) noexcept;
     bool position(wlr_output *output, int x, int y) noexcept;
