@@ -128,6 +128,22 @@ constexpr std::array methods{
     Method{"events.subscribe"},
 };
 
+constexpr auto method_list = [] {
+    std::array<std::string_view, methods.size()> names;
+    std::ranges::transform(methods, names.begin(), &Method::name);
+    return names;
+}();
+
+constexpr std::array<std::string_view, 14> event_list{
+    "window.mapped",      "window.unmapped",
+    "window.destroyed",   "window.changed",
+    "window.focused",     "window.attention",
+    "workspace.changed",  "output.changed",
+    "settings.changed",   "settings.effective_changed",
+    "config.error",       "config.recovered",
+    "integration.failed", "integration.recovered",
+};
+
 struct Field {
     std::string_view name;
     Parameter bit;
@@ -203,6 +219,31 @@ bool valid_field(Parameter field, const IpcJson &value) {
 }
 
 } // namespace
+
+std::span<const std::string_view> method_names() noexcept {
+    return method_list;
+}
+
+std::span<const std::string_view> event_names() noexcept {
+    return event_list;
+}
+
+std::vector<ParameterInfo> method_parameters(std::string_view name) {
+    // decode_setting_edit checks these, because they depend on the setting.
+    if (name == "action.settings_update") {
+        return {{"setting", true}, {"value", true}, {"chord", false}, {"revision", false}};
+    }
+    std::vector<ParameterInfo> parameters;
+    if (const auto method = std::ranges::find(methods, name, &Method::name);
+        method != methods.end()) {
+        for (const auto &field : fields) {
+            if (field.bit & (method->required | method->optional)) {
+                parameters.push_back({field.name, (field.bit & method->required) != 0});
+            }
+        }
+    }
+    return parameters;
+}
 
 ParsedRecord parse_record(std::string_view record) {
     ParsedRecord parsed;

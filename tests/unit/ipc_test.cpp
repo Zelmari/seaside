@@ -536,6 +536,20 @@ TEST_F(IpcFixture, DeferredReplyKeepsIdUntilFlushAndUsesCompletionWatermark) {
     EXPECT_EQ(receive(fd)["error"]["message"], "export did not finish");
 }
 
+TEST(IpcProtocol, ListedParametersMatchWhatRequestsAccept) {
+    const auto accepted = [](std::string_view method, IpcJson params) {
+        return !ipc::validate_request(ipc::parse_record(request(1, method, std::move(params))));
+    };
+    for (const auto method : ipc::method_names()) {
+        SCOPED_TRACE(method);
+        const auto parameters = ipc::method_parameters(method);
+        EXPECT_EQ(accepted(method, IpcJson::object()),
+                  std::ranges::none_of(parameters, &ipc::ParameterInfo::required));
+        EXPECT_FALSE(accepted(method, {{"unlisted", 1}}));
+    }
+    EXPECT_TRUE(ipc::method_parameters("query.absent").empty());
+}
+
 TEST(IpcProtocol, AdaptiveSyncSettingAcceptsModesAndToggle) {
     for (const auto *mode : {"off", "fullscreen", "always", "toggle"}) {
         SCOPED_TRACE(mode);
