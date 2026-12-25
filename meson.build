@@ -871,7 +871,7 @@ test('part8-input-before-frame', input_before_frame, suite: ['integration', 'par
 tearing_fixture_sources = [
   'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
   xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
-  display_protocols['content-type-v1'],
+  display_protocols['content-type-v1'], layer_client, layer_client_code,
 ]
 tearing_fixture_link_args = [
   '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',

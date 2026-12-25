@@ -5,6 +5,7 @@
 #include "content-type-v1-client-protocol.h"
 #include "scene_bridge.hpp"
 #include "tearing_fixture.hpp"
+#include "wlr_layer_shell_client_compat.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,6 +161,53 @@ bool check_switch() {
     return true;
 }
 
+// A layer drawn above the game pauses tearing while it is mapped, even if every
+// pixel is transparent, because the scene cannot know that. The first frame
+// after it goes tears again. Everything else leaves the game alone.
+bool check_overlays() {
+    using Content = TearingFixture::LayerContent;
+    constexpr uint32_t overlay = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    const struct {
+        bool shown, on_game;
+        uint32_t layer;
+        Content content;
+        bool tears;
+    } cases[] = {
+        {false, true, overlay, Content::opaque, true},
+        {true, true, overlay, Content::opaque, false},
+        {true, true, overlay, Content::transparent, false},
+        {true, true, overlay, Content::none, true},
+        {true, true, ZWLR_LAYER_SHELL_V1_LAYER_TOP, Content::opaque, true},
+        {true, false, overlay, Content::opaque, true},
+    };
+    for (const auto &[shown, on_game, layer, content, tears] : cases) {
+        auto fixture = TearingFixture::create();
+        CHECK(fixture);
+        auto *other = fixture->add_output();
+        CHECK(other);
+        fixture->set_fullscreen(shown);
+        TearingFixture::Frame frame{};
+        unsigned async = 0, attempts = 0;
+        CHECK(present(*fixture, &frame) && frame.async);
+        CHECK(fixture->open_layer(on_game ? fixture->output() : other, layer, content));
+        CHECK(count(*fixture, &async, &attempts));
+        CHECK(async == (tears ? FRAMES : 0) && attempts == async);
+        CHECK(fixture->close_layer() && present(*fixture, &frame) && frame.async);
+    }
+    // The setting changes while the overlay is open.
+    auto fixture = TearingFixture::create();
+    CHECK(fixture);
+    fixture->set_fullscreen(false);
+    CHECK(fixture->open_layer(fixture->output(), overlay, Content::opaque));
+    TearingFixture::Frame frame{};
+    for (const bool shown : {false, true, false, true}) {
+        fixture->set_fullscreen(shown);
+        CHECK(fixture->sync() && present(*fixture, &frame) && frame.async == !shown);
+    }
+    CHECK(fixture->unmap_layer() && present(*fixture, &frame) && frame.async);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -170,9 +218,10 @@ int main() {
     ok &= check_content_type();
     ok &= check_content_subsurface();
     ok &= check_switch();
+    ok &= check_overlays();
     if (ok) {
         puts("tearing mode PASS client=hint off=never always=forced video,photo=sync "
-             "switch=next-frame");
+             "switch=next-frame overlay=pause");
     }
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
