@@ -53,7 +53,7 @@ private_wlroots = subproject('wlroots', default_options: [
 wlroots = private_wlroots.get_variable('wlroots').as_system('system')
 wayland_server = dependency('wayland-server')
 wayland_client = dependency('wayland-client')
-wayland_protocols = dependency('wayland-protocols')
+wayland_protocols = dependency('wayland-protocols', version: '>=1.45')
 wayland_protocol_dir = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir').replace('//', '/')
 wlr_protocols = dependency('wlr-protocols', method: 'pkg-config', required: false)
 if wlr_protocols.found()
@@ -118,6 +118,7 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/security-context/security-context-v1',
                     'staging/ext-workspace/ext-workspace-v1',
                     'staging/ext-idle-notify/ext-idle-notify-v1',
+                    'staging/ext-background-effect/ext-background-effect-v1',
                     'staging/xdg-toplevel-icon/xdg-toplevel-icon-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
@@ -131,6 +132,12 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
   )
   display_protocols += {name: [header, code]}
 endforeach
+background_effect_server = custom_target(
+  'background-effect-server-header',
+  input: wayland_protocol_dir / 'staging/ext-background-effect/ext-background-effect-v1.xml',
+  output: 'ext-background-effect-v1-server-protocol.h',
+  command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
 xdg_shell_xml = wayland_protocol_dir / 'stable/xdg-shell/xdg-shell.xml'
 xdg_shell_client_header = custom_target(
   'xdg-shell-client-header', input: xdg_shell_xml, output: 'xdg-shell-client-protocol.h',
@@ -278,6 +285,7 @@ core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
+   'src/background_effect.cpp', background_effect_server, display_protocols['ext-background-effect-v1'][1],
    'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'] + blur_gpu_sources,
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib] + gles_dependencies,
@@ -1116,7 +1124,8 @@ backdrop_blur_test = executable(
    display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
    display_protocols['ext-workspace-v1'], window_list_client, window_list_code,
    foreign_toplevel_client, display_protocols['xdg-toplevel-icon-v1'],
-   seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
+   seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer'],
+   display_protocols['ext-background-effect-v1'][0]],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   cpp_args: ['-Wno-unused-function'],
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -1126,8 +1135,10 @@ backdrop_blur_test = executable(
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
-test('part11-window-blur', backdrop_blur_test, args: ['windows'], suite: ['integration', 'part11'],
-  timeout: 30)
+foreach scenario : ['windows', 'protocol']
+  test('part11-backdrop-' + scenario, backdrop_blur_test, args: [scenario],
+    suite: ['integration', 'part11'], timeout: 30)
+endforeach
 projection_sync_model = shared_library('seaside-projection-sync-model',
   'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)
