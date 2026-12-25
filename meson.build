@@ -465,10 +465,19 @@ config_foundation = static_library(
 
 desktop_foundation = static_library(
   'seaside-desktop-foundation',
-  ['src/desktop.cpp', 'src/layout.cpp', 'src/window_list.cpp', 'src/window_manager.cpp',
-   'src/workspace_list.cpp'],
+  ['src/desktop.cpp', 'src/layout.cpp', 'src/update_limiter.cpp', 'src/window_list.cpp',
+   'src/window_manager.cpp', 'src/workspace_list.cpp'],
   include_directories: include_directories('src'), dependencies: [wlroots, wayland_server],
   install: false,
+)
+
+update_limiter_tests = executable(
+  'seaside-update-limiter-tests', 'tests/unit/update_limiter_test.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [gtest, wayland_server], link_with: desktop_foundation, install: false,
+)
+test('part13-update-limiter', update_limiter_tests, suite: ['unit', 'part13'], timeout: 15,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '11'},
 )
 
 window_manager_tests = executable(
