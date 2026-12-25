@@ -115,7 +115,8 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1',
                     'staging/alpha-modifier/alpha-modifier-v1',
-                    'staging/security-context/security-context-v1']
+                    'staging/security-context/security-context-v1',
+                    'staging/ext-workspace/ext-workspace-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
   header = custom_target(
@@ -464,7 +465,8 @@ config_foundation = static_library(
 
 desktop_foundation = static_library(
   'seaside-desktop-foundation',
-  ['src/desktop.cpp', 'src/layout.cpp', 'src/window_list.cpp', 'src/window_manager.cpp'],
+  ['src/desktop.cpp', 'src/layout.cpp', 'src/window_list.cpp', 'src/window_manager.cpp',
+   'src/workspace_list.cpp'],
   include_directories: include_directories('src'), dependencies: [wlroots, wayland_server],
   install: false,
 )
@@ -1031,7 +1033,7 @@ part4_fixture = executable(
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
-   window_list_client, window_list_code,
+   display_protocols['ext-workspace-v1'], window_list_client, window_list_code,
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -1064,7 +1066,7 @@ pointer_path_bench = executable(
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
-   window_list_client, window_list_code,
+   display_protocols['ext-workspace-v1'], window_list_client, window_list_code,
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   cpp_args: ['-Wno-unused-function'],
@@ -1167,6 +1169,10 @@ test('part13-window-stacking', part4_fixture, args: ['window-stacking'],
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,6.1,6.2,7.2'},
 )
 test('part13-window-list', part4_fixture, args: ['window-list'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,11'},
+)
+test('part13-workspace-list', part4_fixture, args: ['workspace-list'],
   suite: ['integration', 'part13'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,11'},
 )

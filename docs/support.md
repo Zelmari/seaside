@@ -18,8 +18,8 @@ checks remain open. [Install prerequisites](user-guide.md#install) · [Native ha
 | Native Arch with AMD graphics | Test actions and the read-only display collector are available. | Real AMD renderer and cursor paths, DMA-BUF and explicit sync, scanout, VRR and tearing, night light, mixed outputs and hotplug, suspend/resume, physical audio and input, Steam/Proton, and OBS/Discord compatibility remain [open](#native-hardware-checks). |
 
 The installed session provides compositing, layouts, local control, Wayland
-layer-shell support, a window list for taskbars, and integrations for external
-clients. An optional panel or launcher can run separately. Seaside starts checking login services when the Wayland desktop becomes usable.
+layer-shell support, a window list for taskbars, workspace buttons for bars, and
+integrations for external clients. An optional panel or launcher can run separately. Seaside starts checking login services when the Wayland desktop becomes usable.
 The session reports and retries portal, user bus and PipeWire failures at startup
 and during operation.
 [How to start and exit](user-guide.md#start-and-exit)

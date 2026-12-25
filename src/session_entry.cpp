@@ -25,6 +25,7 @@
 #include "wlroots_bridge.hpp"
 #include "work_queue.hpp"
 #include "workspace_launch.hpp"
+#include "workspace_list.hpp"
 
 #include <algorithm>
 #include <array>
@@ -356,14 +357,17 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 2}); queue)
             browser_queue_ = std::move(*queue);
         outputs_.on_adaptive_sync_changed([this] { publish(); });
-        window_list_ = seaside::WindowList::create(
-            server_.display(), desktop_, [this] { return ready_ && !stopping_ && !ipc_exiting_; });
-        if (!window_list_) {
+        const auto accepts_requests = [this] { return ready_ && !stopping_ && !ipc_exiting_; };
+        window_list_ = seaside::WindowList::create(server_.display(), desktop_, accepts_requests);
+        workspace_list_ =
+            seaside::WorkspaceList::create(server_.display(), desktop_, accepts_requests);
+        if (!window_list_ || !workspace_list_) {
             return false;
         }
         desktop_.on_metadata([this](seaside::WindowId id) { window_list_->update_metadata(id); });
         desktop_.on_projection([this] {
             window_list_->sync();
+            workspace_list_->sync();
             if (automation_) {
                 automation_->projection_changed();
             }
@@ -1096,9 +1100,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void attention(seaside::WindowId window, seaside::WorkspaceId workspace) noexcept try {
+        // The request changes no placement, so no projection reports the new flag.
+        workspace_list_->sync();
         ipc_->event("window.attention",
                     seaside::ipc_workspace_reference(workspace, {{"window_id", window}}));
-        // The request changes no placement, so no projection reports the new flag.
         publish();
     } catch (const std::exception &error) {
         std::fprintf(stderr, "seaside: could not publish attention event: %s\n", error.what());
@@ -1612,6 +1617,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::optional<seaside::Config::Cursor> cursor_requested_;
     seaside::Desktop desktop_;
     std::unique_ptr<seaside::WindowList> window_list_;
+    std::unique_ptr<seaside::WorkspaceList> workspace_list_;
     std::optional<seaside::Automation> automation_;
     seaside::OutputConfig outputs_;
     seaside::SessionControl control_;

@@ -3,6 +3,7 @@
 #include "desktop.hpp"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+#include "ext-workspace-v1-client-protocol.h"
 #include "ipc.hpp"
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "live_config.hpp"
@@ -25,6 +26,7 @@
 #include "wlr_layer_shell_client_compat.hpp"
 #include "wlroots_bridge.hpp"
 #include "workspace_launch.hpp"
+#include "workspace_list.hpp"
 #include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -274,6 +276,7 @@ struct Client {
     std::vector<std::string> interfaces;
     std::map<std::string, std::uint32_t, std::less<>> versions;
     std::uint32_t window_list_global = 0;
+    std::uint32_t workspace_list_global = 0;
     std::uint32_t sandbox_global = 0;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
@@ -481,6 +484,8 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     client.versions[interface] = version;
     if (std::strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
         client.window_list_global = name;
+    } else if (std::strcmp(interface, ext_workspace_manager_v1_interface.name) == 0) {
+        client.workspace_list_global = name;
     } else if (std::strcmp(interface, wp_security_context_manager_v1_interface.name) == 0) {
         client.sandbox_global = name;
     } else if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
@@ -5557,7 +5562,8 @@ bool run_sandboxed_app(const Fixture &fixture) {
     auto output = fixture.output();
     auto capture = seaside::OutputCapture::create(fixture.display);
     const auto list = seaside::WindowList::create(fixture.display, fixture.desktop);
-    REQUIRE(output && capture && list && wlr_idle_inhibit_v1_create(fixture.display));
+    const auto workspaces = seaside::WorkspaceList::create(fixture.display, fixture.desktop);
+    REQUIRE(output && capture && list && workspaces && wlr_idle_inhibit_v1_create(fixture.display));
     REQUIRE(fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
                                                 capture->copy_manager()));
     REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
@@ -5606,8 +5612,8 @@ bool run_sandboxed_app(const Fixture &fixture) {
     };
     for (const std::string_view name :
          {"zwlr_layer_shell_v1", "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
-          "zwlr_screencopy_manager_v1", "ext_image_copy_capture_manager_v1",
-          "ext_output_image_capture_source_manager_v1",
+          "ext_workspace_manager_v1", "zwlr_screencopy_manager_v1",
+          "ext_image_copy_capture_manager_v1", "ext_output_image_capture_source_manager_v1",
           "ext_foreign_toplevel_image_capture_source_manager_v1", "ext_data_control_manager_v1",
           "zwlr_data_control_manager_v1", "wp_security_context_manager_v1"}) {
         REQUIRE(std::ranges::contains(sandbox.interfaces, name) && !allowed(name));
@@ -7179,29 +7185,36 @@ bool run_attention(const Fixture &fixture) {
     return true;
 }
 
-// Publishes the window list the way the session does.
-struct PublishedList {
-    explicit PublishedList(const Fixture &fixture)
+// Publishes the window and workspace lists the way the session does.
+struct PublishedLists {
+    explicit PublishedLists(const Fixture &fixture)
         : desktop(fixture.desktop),
-          list(seaside::WindowList::create(fixture.display, fixture.desktop,
-                                           [this] { return accepting; })) {
+          windows(seaside::WindowList::create(fixture.display, fixture.desktop,
+                                              [this] { return accepting; })),
+          workspaces(seaside::WorkspaceList::create(fixture.display, fixture.desktop,
+                                                    [this] { return accepting; })) {
         desktop.on_projection([this] {
             ++projections;
-            list->sync();
+            windows->sync();
+            workspaces->sync();
         });
-        desktop.on_metadata([this](WindowId id) { list->update_metadata(id); });
+        desktop.on_metadata([this](WindowId id) { windows->update_metadata(id); });
+        desktop.on_attention([this](WindowId, seaside::WorkspaceId) { workspaces->sync(); });
     }
-    ~PublishedList() { clear(); }
-    PublishedList(const PublishedList &) = delete;
-    PublishedList &operator=(const PublishedList &) = delete;
+    ~PublishedLists() { clear(); }
+    PublishedLists(const PublishedLists &) = delete;
+    PublishedLists &operator=(const PublishedLists &) = delete;
     void clear() {
         desktop.on_projection({});
         desktop.on_metadata({});
-        list.reset();
+        desktop.on_attention({});
+        windows.reset();
+        workspaces.reset();
     }
 
     seaside::Desktop &desktop;
-    std::unique_ptr<seaside::WindowList> list;
+    std::unique_ptr<seaside::WindowList> windows;
+    std::unique_ptr<seaside::WorkspaceList> workspaces;
     unsigned projections = 0;
     bool accepting = true;
 };
@@ -7332,13 +7345,193 @@ struct Taskbar {
     bool finished = false;
 };
 
+// A bar that knows the desktop only through workspace events.
+struct WorkspaceBar {
+    struct Group {
+        WorkspaceBar &bar;
+        ext_workspace_group_handle_v1 *handle;
+        std::set<wl_output *> outputs{};
+        std::size_t members = 0;
+        std::optional<std::uint32_t> capabilities{};
+        bool removed = false;
+    };
+    struct Workspace {
+        WorkspaceBar &bar;
+        ext_workspace_handle_v1 *handle;
+        std::string id{}, name{};
+        std::vector<std::uint32_t> coordinates{};
+        std::uint32_t state = 0, capabilities = 0;
+        Group *group = nullptr;
+        unsigned states = 0;
+        bool removed = false;
+
+        bool active() const { return state & EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE; }
+        bool urgent() const { return state & EXT_WORKSPACE_HANDLE_V1_STATE_URGENT; }
+    };
+
+    ~WorkspaceBar() { release(); }
+
+    bool start(Connection &connection) {
+        REQUIRE(connection.connect(client) && client.workspace_list_global);
+        manager = static_cast<ext_workspace_manager_v1 *>(wl_registry_bind(
+            client.registry, client.workspace_list_global, &ext_workspace_manager_v1_interface, 1));
+        static const ext_workspace_manager_v1_listener listener{
+            .workspace_group = group_added,
+            .workspace = workspace_added,
+            .done =
+                [](void *data, ext_workspace_manager_v1 *) {
+                    auto &bar = *static_cast<WorkspaceBar *>(data);
+                    bar.pending = false;
+                    ++bar.dones;
+                },
+            .finished =
+                [](void *data, ext_workspace_manager_v1 *manager) {
+                    auto &bar = *static_cast<WorkspaceBar *>(data);
+                    ext_workspace_manager_v1_destroy(manager);
+                    bar.manager = nullptr;
+                }};
+        ext_workspace_manager_v1_add_listener(manager, &listener, this);
+        return true;
+    }
+    void release() {
+        for (const auto &workspace : workspaces) {
+            ext_workspace_handle_v1_destroy(workspace->handle);
+        }
+        for (const auto &group : groups) {
+            ext_workspace_group_handle_v1_destroy(group->handle);
+        }
+        workspaces.clear();
+        groups.clear();
+        if (manager) {
+            ext_workspace_manager_v1_destroy(std::exchange(manager, nullptr));
+        }
+    }
+
+    std::size_t open() const {
+        return std::ranges::count(workspaces, false,
+                                  [](const auto &entry) { return entry->removed; });
+    }
+    std::size_t open_groups() const {
+        return std::ranges::count(groups, false, [](const auto &entry) { return entry->removed; });
+    }
+    const Workspace &at(std::size_t id) const { return *workspaces.at(id - 1); }
+    void activate(std::size_t id) const { ext_workspace_handle_v1_activate(at(id).handle); }
+
+    WorkspaceBar &changed() {
+        pending = true;
+        return *this;
+    }
+    // Each event must fit what the bar was told before it.
+    void expect(bool valid) { broken = broken || !valid; }
+
+    static void group_added(void *data, ext_workspace_manager_v1 *,
+                            ext_workspace_group_handle_v1 *handle) {
+        static const ext_workspace_group_handle_v1_listener listener{
+            .capabilities =
+                [](void *data, ext_workspace_group_handle_v1 *, std::uint32_t capabilities) {
+                    auto &group = *static_cast<Group *>(data);
+                    group.bar.changed();
+                    group.capabilities = capabilities;
+                },
+            .output_enter =
+                [](void *data, ext_workspace_group_handle_v1 *, wl_output *output) {
+                    auto &group = *static_cast<Group *>(data);
+                    group.bar.changed().expect(output && group.outputs.insert(output).second);
+                },
+            .output_leave =
+                [](void *data, ext_workspace_group_handle_v1 *, wl_output *output) {
+                    auto &group = *static_cast<Group *>(data);
+                    group.bar.changed().expect(group.outputs.erase(output) == 1);
+                },
+            .workspace_enter =
+                [](void *data, ext_workspace_group_handle_v1 *, ext_workspace_handle_v1 *handle) {
+                    auto &group = *static_cast<Group *>(data);
+                    auto &workspace =
+                        *static_cast<Workspace *>(ext_workspace_handle_v1_get_user_data(handle));
+                    group.bar.changed().expect(!workspace.group && !workspace.removed);
+                    workspace.group = &group;
+                    ++group.members;
+                },
+            .workspace_leave =
+                [](void *data, ext_workspace_group_handle_v1 *, ext_workspace_handle_v1 *handle) {
+                    auto &group = *static_cast<Group *>(data);
+                    auto &workspace =
+                        *static_cast<Workspace *>(ext_workspace_handle_v1_get_user_data(handle));
+                    group.bar.changed().expect(workspace.group == &group);
+                    workspace.group = nullptr;
+                    --group.members;
+                },
+            .removed =
+                [](void *data, ext_workspace_group_handle_v1 *) {
+                    auto &group = *static_cast<Group *>(data);
+                    group.bar.changed().expect(!group.members && !group.removed);
+                    group.removed = true;
+                }};
+        auto &bar = static_cast<WorkspaceBar *>(data)->changed();
+        auto &group = *bar.groups.emplace_back(new Group{.bar = bar, .handle = handle});
+        ext_workspace_group_handle_v1_add_listener(handle, &listener, &group);
+    }
+    static void workspace_added(void *data, ext_workspace_manager_v1 *,
+                                ext_workspace_handle_v1 *handle) {
+        static const ext_workspace_handle_v1_listener listener{
+            .id =
+                [](void *data, ext_workspace_handle_v1 *, const char *id) {
+                    auto &workspace = *static_cast<Workspace *>(data);
+                    workspace.bar.changed().expect(workspace.id.empty());
+                    workspace.id = id;
+                },
+            .name =
+                [](void *data, ext_workspace_handle_v1 *, const char *name) {
+                    auto &workspace = *static_cast<Workspace *>(data);
+                    workspace.bar.changed();
+                    workspace.name = name;
+                },
+            .coordinates =
+                [](void *data, ext_workspace_handle_v1 *, wl_array *coordinates) {
+                    auto &workspace = *static_cast<Workspace *>(data);
+                    const auto *first = static_cast<const std::uint32_t *>(coordinates->data);
+                    workspace.bar.changed();
+                    workspace.coordinates = {first, first + coordinates->size / sizeof(*first)};
+                },
+            .state =
+                [](void *data, ext_workspace_handle_v1 *, std::uint32_t state) {
+                    auto &workspace = *static_cast<Workspace *>(data);
+                    workspace.bar.changed().expect(!workspace.states++ || workspace.state != state);
+                    workspace.state = state;
+                },
+            .capabilities =
+                [](void *data, ext_workspace_handle_v1 *, std::uint32_t capabilities) {
+                    auto &workspace = *static_cast<Workspace *>(data);
+                    workspace.bar.changed();
+                    workspace.capabilities = capabilities;
+                },
+            .removed =
+                [](void *data, ext_workspace_handle_v1 *) {
+                    auto &workspace = *static_cast<Workspace *>(data);
+                    workspace.bar.changed().expect(!workspace.group && !workspace.removed);
+                    workspace.removed = true;
+                }};
+        auto &bar = static_cast<WorkspaceBar *>(data)->changed();
+        auto &workspace = *bar.workspaces.emplace_back(new Workspace{.bar = bar, .handle = handle});
+        ext_workspace_handle_v1_add_listener(handle, &listener, &workspace);
+    }
+
+    Client client;
+    ext_workspace_manager_v1 *manager = nullptr;
+    std::vector<std::unique_ptr<Group>> groups;
+    std::vector<std::unique_ptr<Workspace>> workspaces;
+    unsigned dones = 0;
+    bool pending = true;
+    bool broken = false;
+};
+
 struct WindowListTest {
     explicit WindowListTest(const Fixture &fixture)
         : fixture(fixture), desktop(fixture.desktop), left(fixture.output()),
           right(fixture.output()), seat(fixture), published(fixture), connection(fixture.display) {}
 
     bool start() {
-        REQUIRE(left && right && published.list && seat.start());
+        REQUIRE(left && right && published.windows && published.workspaces && seat.start());
         REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
         REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
         return true;
@@ -7411,7 +7604,7 @@ struct WindowListTest {
     seaside::Desktop &desktop;
     Output left, right;
     LayerSeat seat;
-    PublishedList published;
+    PublishedLists published;
     Connection connection;
 };
 
@@ -7733,7 +7926,7 @@ bool run_window_list_requests(const Fixture &fixture) {
     auto launched = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
     Client app;
     REQUIRE(connection.connect_background(app, 4, [launched](auto result) { *launched = result; }));
-    REQUIRE(!app.window_list_global && connection.open(app));
+    REQUIRE(!app.window_list_global && !app.workspace_list_global && connection.open(app));
     xdg_toplevel_set_title(app.toplevel, "launched");
     REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
     REQUIRE(*launched && launched->value());
@@ -7812,10 +8005,11 @@ bool run_window_list_after_display(const seaside::Config &config) {
                           (*server)->backend(),
                           (*server)->allocator(),
                           (*server)->renderer()};
-    PublishedList published(fixture);
-    REQUIRE(published.list);
+    PublishedLists published(fixture);
+    REQUIRE(published.windows && published.workspaces);
     Client one;
     Taskbar bar;
+    WorkspaceBar buttons;
     {
         auto output = fixture.output();
         REQUIRE(output);
@@ -7825,12 +8019,303 @@ bool run_window_list_after_display(const seaside::Config &config) {
         REQUIRE(connection.attach(one, ordinary_width, ordinary_height));
         REQUIRE(bar.start(connection));
         REQUIRE(connection.wait(bar.client, [&] { return bar.open() == 1 && bar.settled(); }));
+        REQUIRE(buttons.start(connection));
+        REQUIRE(connection.wait(buttons.client, [&] { return buttons.open() == 10; }));
         desktop.remove_output(part3_output_handle(output.get()));
     }
     server->reset();
-    published.list->sync();
-    published.list->update_metadata(1);
+    published.windows->sync();
+    published.windows->update_metadata(1);
+    published.workspaces->sync();
     return !desktop.failed();
+}
+
+struct WorkspaceListTest : WindowListTest {
+    using WindowListTest::WindowListTest;
+
+    // The bar has the ten workspaces, each with its monitor and current state.
+    bool agrees(const WorkspaceBar &bar) const {
+        const auto &windows = desktop.windows();
+        std::set<const wlr_output *> owners;
+        for (std::size_t id = 1; id <= seaside::workspace_count; ++id) {
+            const auto number = static_cast<seaside::WorkspaceId>(id);
+            const auto *owner = desktop.workspace_output_handle(number);
+            if (bar.workspaces.size() != seaside::workspace_count) {
+                return false;
+            }
+            const auto &shown = bar.at(id);
+            const bool urgent = std::ranges::any_of(windows.state().windows(), [&](auto &entry) {
+                return entry.second.mapped && entry.second.home_workspace == number &&
+                       windows.window_flags(entry.first).attention;
+            });
+            if (shown.id != std::to_string(id) || shown.name != shown.id || shown.removed ||
+                shown.coordinates != std::vector{number} ||
+                shown.capabilities != EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE ||
+                shown.active() != windows.workspace_visible(number) || shown.urgent() != urgent ||
+                !shown.group != !owner) {
+                return false;
+            }
+            if (owner) {
+                owners.insert(owner);
+                const auto *monitor =
+                    bar.client.outputs[owner == handle(right) ? right_slot : left_slot];
+                if (!monitor || shown.group->removed || shown.group->capabilities != 0U ||
+                    shown.group->outputs != std::set{const_cast<wl_output *>(monitor)}) {
+                    return false;
+                }
+            }
+        }
+        return bar.open_groups() == owners.size() && !bar.pending && !bar.broken;
+    }
+    bool start_bar(WorkspaceBar &bar) { return bar.start(connection) && wait_agreement(bar); }
+    bool wait_agreement(WorkspaceBar &bar) {
+        return connection.wait(bar.client, [&] { return agrees(bar); });
+    }
+    // Sends what the bar queued and checks that it learns the outcome.
+    bool commit(WorkspaceBar &bar) {
+        ext_workspace_manager_v1_commit(bar.manager);
+        return connection.roundtrip(bar.client) && wait_agreement(bar);
+    }
+    bool activate(WorkspaceBar &bar, std::size_t id) {
+        bar.activate(id);
+        return commit(bar);
+    }
+
+    bool plug(Output &output, WorkspaceBar &bar) {
+        // The client keeps a new monitor in its first free slot.
+        const bool is_left = &output == &left;
+        const auto free = std::ranges::find(bar.client.outputs, nullptr);
+        (is_left ? left_slot : right_slot) = free - bar.client.outputs.begin();
+        output = fixture.output();
+        REQUIRE(output &&
+                desktop.add_output(handle(output), is_left ? "left" : "right",
+                                   is_left ? output_bounds : WindowRect{160, 0, 160, 90}));
+        return wait_agreement(bar);
+    }
+    bool unplug(Output &output, WorkspaceBar &bar) {
+        auto &bound = bar.client.outputs[&output == &left ? left_slot : right_slot];
+        desktop.remove_output(handle(output));
+        REQUIRE(wait_agreement(bar));
+        output.reset();
+        REQUIRE(connection.roundtrip(bar.client) && agrees(bar));
+        wl_output_destroy(std::exchange(bound, nullptr));
+        return true;
+    }
+
+    // Asks for attention as an app without the keyboard does.
+    bool ask(Client &client) {
+        const xdg_activation_token_v1_listener listener{.done = token_created};
+        std::string token;
+        auto *request = xdg_activation_v1_get_activation_token(client.activation);
+        xdg_activation_token_v1_add_listener(request, &listener, &token);
+        xdg_activation_token_v1_set_surface(request, client.surface);
+        xdg_activation_token_v1_commit(request);
+        const bool issued = connection.wait(client, [&] { return !token.empty(); });
+        xdg_activation_token_v1_destroy(request);
+        REQUIRE(issued);
+        xdg_activation_v1_activate(client.activation, token.c_str(), client.surface);
+        return connection.roundtrip(client);
+    }
+
+    static wlr_output *handle(const Output &output) {
+        return output ? part3_output_handle(output.get()) : nullptr;
+    }
+
+    std::size_t left_slot = 0, right_slot = 1;
+};
+
+bool run_workspace_list_monitors(const Fixture &fixture) {
+    WorkspaceListTest test(fixture);
+    auto &desktop = test.desktop;
+    const auto &windows = desktop.windows();
+    test.left.reset();
+    test.right.reset();
+    REQUIRE(test.seat.start() && test.published.workspaces);
+    WorkspaceBar bar;
+    const auto group_of = [&](std::size_t id) { return bar.at(id).group; };
+
+    // Without a monitor the workspaces exist, but in no group.
+    REQUIRE(test.start_bar(bar) && bar.groups.empty());
+    REQUIRE(test.activate(bar, 3) && !windows.focused_workspace());
+    REQUIRE(test.plug(test.left, bar) && bar.open_groups() == 1);
+    REQUIRE(bar.at(1).active() && group_of(1) == group_of(10));
+
+    // A second monitor takes the upper half, and the primary keeps the lower.
+    REQUIRE(desktop.action(action(ActionKind::workspace, 8)) && test.wait_agreement(bar));
+    REQUIRE(test.plug(test.right, bar) && bar.open_groups() == 2);
+    REQUIRE(group_of(1) == group_of(5) && group_of(6) == group_of(10) &&
+            group_of(5) != group_of(6));
+    REQUIRE(bar.at(1).active() && bar.at(8).active());
+    const auto *lower = group_of(1);
+    desktop.set_primary_output("right");
+    REQUIRE(test.wait_agreement(bar) && group_of(6) == lower && group_of(1) != lower);
+    desktop.set_primary_output("left");
+    REQUIRE(test.wait_agreement(bar) && group_of(1) == lower);
+
+    // Moving or resizing a monitor changes no workspace.
+    const auto dones = bar.dones;
+    REQUIRE(desktop.update_output(test.handle(test.right), {160, 0, 120, 90}));
+    REQUIRE(test.connection.roundtrip(bar.client) && bar.dones == dones);
+
+    REQUIRE(test.unplug(test.right, bar) && bar.open_groups() == 1 && group_of(8) == lower);
+    REQUIRE(test.plug(test.right, bar) && test.unplug(test.left, bar) && bar.open_groups() == 1);
+    REQUIRE(group_of(1) == group_of(10) && lower->removed);
+    REQUIRE(test.unplug(test.right, bar) && bar.open_groups() == 0);
+
+    // Plug, unplug and switch in changing order. A bar started late agrees too.
+    for (unsigned round = 0; round < 24; ++round) {
+        auto &first = round & 1 ? test.left : test.right;
+        auto &second = round & 1 ? test.right : test.left;
+        REQUIRE(test.plug(first, bar) && test.activate(bar, round % 10 + 1));
+        REQUIRE(test.plug(second, bar) && test.activate(bar, (round * 7) % 10 + 1));
+        if (round % 8 == 0) {
+            WorkspaceBar late;
+            REQUIRE(late.start(test.connection) && test.connection.wait(late.client, [&] {
+                return !late.pending && late.open() == 10 && late.open_groups() == 2;
+            }));
+        }
+        REQUIRE(test.unplug(round & 2 ? first : second, bar));
+        REQUIRE(test.unplug(round & 2 ? second : first, bar));
+    }
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+bool run_workspace_list_states(const Fixture &fixture) {
+    WorkspaceListTest test(fixture);
+    REQUIRE(test.start());
+    auto &desktop = test.desktop;
+    Client one, two;
+    WindowId one_id{}, two_id{};
+    REQUIRE(test.map(one, one_id, "one") && test.map(two, two_id, "two"));
+    WorkspaceBar bar;
+    REQUIRE(test.start_bar(bar));
+    const auto urgent = [&] {
+        std::set<std::size_t> marked;
+        for (std::size_t id = 1; id <= seaside::workspace_count; ++id) {
+            if (bar.at(id).urgent()) {
+                marked.insert(id);
+            }
+        }
+        return marked;
+    };
+    using Ids = std::set<std::size_t>;
+
+    // A window can ask while its workspace is shown, and stays marked until it
+    // gets the keyboard.
+    REQUIRE(test.ask(one) && test.wait_agreement(bar) && urgent() == Ids{1} && bar.at(1).active());
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    REQUIRE(test.wait_agreement(bar) && urgent() == Ids{1} && !bar.at(1).active());
+    REQUIRE(test.ask(two) && test.wait_agreement(bar) && urgent() == Ids{1});
+    REQUIRE(desktop.move_background_window(one_id, 9).value_or(false));
+    REQUIRE(test.wait_agreement(bar) && urgent() == (Ids{1, 9}));
+    REQUIRE(desktop.focus_window(one_id).value_or(false));
+    REQUIRE(test.wait_agreement(bar) && urgent() == Ids{1} && bar.at(9).active());
+    two.destroy_window();
+    REQUIRE(test.connection.roundtrip(two) && test.wait_agreement(bar) && urgent().empty());
+
+    // The scratchpad is not listed. While it covers the primary monitor, no
+    // workspace is shown there.
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    REQUIRE(desktop.focus_window(one_id));
+    REQUIRE(desktop.action(action(ActionKind::move_to_scratchpad)));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)) && test.ask(one));
+    REQUIRE(desktop.windows().window_flags(one_id).attention);
+    REQUIRE(test.wait_agreement(bar) && urgent().empty() && bar.at(2).active());
+    REQUIRE(desktop.action(action(ActionKind::toggle_scratchpad)) && test.wait_agreement(bar));
+    for (std::size_t id = 1; id <= 5; ++id) {
+        REQUIRE(!bar.at(id).active());
+    }
+    REQUIRE(desktop.action(action(ActionKind::toggle_scratchpad)) && test.wait_agreement(bar));
+    REQUIRE(bar.at(2).active());
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+bool run_workspace_list_requests(const Fixture &fixture) {
+    WorkspaceListTest test(fixture);
+    REQUIRE(test.start());
+    auto &desktop = test.desktop;
+    auto &connection = test.connection;
+    const auto &windows = desktop.windows();
+    Client one;
+    WindowId one_id{};
+    REQUIRE(test.map(one, one_id, "one"));
+    WorkspaceBar bar;
+    REQUIRE(test.start_bar(bar));
+
+    // Requests wait for the commit.
+    bar.activate(3);
+    REQUIRE(connection.roundtrip(bar.client) && windows.focused_workspace() == 1);
+    REQUIRE(test.commit(bar) && windows.focused_workspace() == 3 && !desktop.keyboard_window());
+    REQUIRE(test.activate(bar, 1) && desktop.keyboard_window() == one_id);
+    // The other monitor keeps its workspace, and one commit can set both.
+    REQUIRE(test.activate(bar, 7) && windows.focused_workspace() == 7 && bar.at(1).active());
+    bar.activate(9);
+    bar.activate(4);
+    REQUIRE(test.commit(bar) && windows.focused_workspace() == 4 && bar.at(9).active());
+    // Activating a shown workspace moves the focus to its monitor.
+    REQUIRE(test.activate(bar, 9) && windows.focused_workspace() == 9 && bar.at(4).active());
+
+    // Nothing else is offered, so nothing else happens.
+    const auto dones = bar.dones;
+    ext_workspace_handle_v1_deactivate(bar.at(4).handle);
+    ext_workspace_handle_v1_remove(bar.at(4).handle);
+    ext_workspace_handle_v1_assign(bar.at(4).handle, bar.at(9).group->handle);
+    ext_workspace_group_handle_v1_create_workspace(bar.at(4).group->handle, "eleventh");
+    REQUIRE(test.commit(bar) && bar.dones == dones && bar.workspaces.size() == 10);
+
+    // The session ignores requests while it starts and stops.
+    test.published.accepting = false;
+    REQUIRE(test.activate(bar, 2) && windows.focused_workspace() == 9 && bar.dones == dones);
+    test.published.accepting = true;
+    REQUIRE(test.activate(bar, 2) && windows.focused_workspace() == 2);
+
+    // Activating a workspace puts the scratchpad away.
+    REQUIRE(desktop.action(action(ActionKind::toggle_scratchpad)) && test.wait_agreement(bar));
+    REQUIRE(windows.focused_workspace() == seaside::scratchpad_workspace && !bar.at(2).active());
+    REQUIRE(test.activate(bar, 2) && windows.focused_workspace() == 2 && bar.at(2).active());
+
+    // The monitor and its group can go while requests wait for their commit.
+    ext_workspace_handle_v1_assign(bar.at(2).handle, bar.at(9).group->handle);
+    bar.activate(8);
+    REQUIRE(connection.roundtrip(bar.client) && test.unplug(test.right, bar));
+    REQUIRE(test.commit(bar) && windows.focused_workspace() == 8 && bar.open_groups() == 1);
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+bool run_workspace_list_clients(const Fixture &fixture) {
+    WorkspaceListTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    const auto &windows = test.desktop.windows();
+    WorkspaceBar bar, stopping;
+    auto leaving = std::make_unique<WorkspaceBar>();
+    REQUIRE(test.start_bar(bar) && test.start_bar(stopping) && test.start_bar(*leaving));
+
+    // A stopped bar hears nothing more. Another can vanish with requests queued.
+    ext_workspace_manager_v1_stop(stopping.manager);
+    REQUIRE(connection.wait(stopping.client, [&] { return !stopping.manager; }));
+    leaving->activate(5);
+    REQUIRE(connection.roundtrip(leaving->client));
+    leaving.reset();
+    REQUIRE(test.activate(bar, 4) && windows.focused_workspace() == 4);
+    stopping.activate(5);
+    REQUIRE(connection.roundtrip(stopping.client) && stopping.at(1).active());
+    REQUIRE(windows.focused_workspace() == 4 && !stopping.pending);
+
+    // Destroying the list removes everything but leaves the client connected.
+    bar.activate(2);
+    REQUIRE(connection.roundtrip(bar.client));
+    test.published.clear();
+    REQUIRE(connection.wait(
+        bar.client, [&] { return bar.open() == 0 && bar.open_groups() == 0 && !bar.pending; }));
+    bar.activate(3);
+    ext_workspace_manager_v1_commit(bar.manager);
+    REQUIRE(connection.roundtrip(bar.client) && !bar.broken && windows.focused_workspace() == 4);
+    REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
 }
 
 bool run_binding_reload(const Fixture &fixture) {
@@ -8138,6 +8623,15 @@ int main(int argc, char **argv) {
                        run_fixture(config, run_window_list_clients) &&
                        run_fixture(tiled, run_window_list_opening) &&
                        run_window_list_after_display(config)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "workspace-list") {
+        config.window.tiling = false;
+        return run_fixture(config, run_workspace_list_monitors) &&
+                       run_fixture(config, run_workspace_list_states) &&
+                       run_fixture(config, run_workspace_list_requests) &&
+                       run_fixture(config, run_workspace_list_clients)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
