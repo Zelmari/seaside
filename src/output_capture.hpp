@@ -19,6 +19,7 @@ struct OutputCaptureState;
 enum class OutputCaptureError {
     invalid_display,
     allocation,
+    security_context_creation,
     layout_creation,
     source_manager_creation,
     copy_manager_creation,
@@ -56,6 +57,8 @@ class OutputCapture final {
 
 // Globals a client launched into an isolated workspace may bind.
 std::span<const std::string_view> ordinary_app_globals() noexcept;
+// Globals a sandboxed app may bind on top of the ordinary ones.
+std::span<const std::string_view> sandboxed_app_globals() noexcept;
 
 } // namespace seaside
 

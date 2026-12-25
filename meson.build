@@ -114,7 +114,8 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/content-type/content-type-v1',
                     'staging/linux-drm-syncobj/linux-drm-syncobj-v1',
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1',
-                    'staging/alpha-modifier/alpha-modifier-v1']
+                    'staging/alpha-modifier/alpha-modifier-v1',
+                    'staging/security-context/security-context-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
   header = custom_target(
@@ -1029,7 +1030,8 @@ part4_fixture = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
-   display_protocols['alpha-modifier-v1'], window_list_client, window_list_code,
+   display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
+   window_list_client, window_list_code,
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -1061,7 +1063,8 @@ pointer_path_bench = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
-   display_protocols['alpha-modifier-v1'], window_list_client, window_list_code,
+   display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
+   window_list_client, window_list_code,
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   cpp_args: ['-Wno-unused-function'],
@@ -1166,6 +1169,10 @@ test('part13-window-stacking', part4_fixture, args: ['window-stacking'],
 test('part13-window-list', part4_fixture, args: ['window-list'],
   suite: ['integration', 'part13'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,11'},
+)
+test('part13-sandboxed-app', part4_fixture, args: ['sandboxed-app'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.4,11'},
 )
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},

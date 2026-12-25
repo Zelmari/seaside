@@ -11,6 +11,7 @@
 #include "pointer-constraints-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
 #include "satellite.hpp"
+#include "security-context-v1-client-protocol.h"
 #include "server.hpp"
 #include "storage_fd.hpp"
 #include "test_directory.hpp"
@@ -52,6 +53,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -65,6 +67,7 @@ extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_seat.h>
@@ -271,6 +274,7 @@ struct Client {
     std::vector<std::string> interfaces;
     std::map<std::string, std::uint32_t, std::less<>> versions;
     std::uint32_t window_list_global = 0;
+    std::uint32_t sandbox_global = 0;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
     Configure pending;
@@ -477,6 +481,8 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     client.versions[interface] = version;
     if (std::strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
         client.window_list_global = name;
+    } else if (std::strcmp(interface, wp_security_context_manager_v1_interface.name) == 0) {
+        client.sandbox_global = name;
     } else if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
         client.alpha_modifier = static_cast<wp_alpha_modifier_v1 *>(
             wl_registry_bind(registry, name, &wp_alpha_modifier_v1_interface, 1));
@@ -649,6 +655,11 @@ class Connection {
             return false;
         }
         return bind_globals(client);
+    }
+
+    bool connect_socket(Client &client, const std::filesystem::path &socket) {
+        client.display = wl_display_connect(socket.c_str());
+        return client.display && bind_globals(client);
     }
 
     bool connect_background(Client &client, seaside::WorkspaceId workspace,
@@ -5541,6 +5552,98 @@ bool run_workspace_globals(const Fixture &fixture) {
     return true;
 }
 
+// A sandbox hands its app a socket of its own, as Flatpak does.
+bool run_sandboxed_app(const Fixture &fixture) {
+    auto output = fixture.output();
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    const auto list = seaside::WindowList::create(fixture.display, fixture.desktop);
+    REQUIRE(output && capture && list && wlr_idle_inhibit_v1_create(fixture.display));
+    REQUIRE(fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                capture->copy_manager()));
+    REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start(true));
+    Connection connection(fixture.display);
+    Client sandbox;
+    REQUIRE(connection.connect(sandbox) && sandbox.sandbox_global && sandbox.window_list_global);
+
+    const seaside::test::Directory temporary;
+    const auto path = temporary.path() / "wayland";
+    sockaddr_un address{.sun_family = AF_UNIX, .sun_path = {}};
+    REQUIRE(path.string().size() < sizeof(address.sun_path));
+    std::ranges::copy(path.string(), address.sun_path);
+    const int listening = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int alive[2];
+    REQUIRE(listening >= 0 && pipe2(alive, O_CLOEXEC) == 0);
+    REQUIRE(bind(listening, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0);
+    REQUIRE(listen(listening, 8) == 0);
+    auto *manager = static_cast<wp_security_context_manager_v1 *>(wl_registry_bind(
+        sandbox.registry, sandbox.sandbox_global, &wp_security_context_manager_v1_interface, 1));
+    auto *context = wp_security_context_manager_v1_create_listener(manager, listening, alive[0]);
+    wp_security_context_v1_set_sandbox_engine(context, "org.flatpak");
+    wp_security_context_v1_set_app_id(context, "org.example.App");
+    wp_security_context_v1_set_instance_id(context, "1");
+    wp_security_context_v1_commit(context);
+    wp_security_context_v1_destroy(context);
+    wp_security_context_manager_v1_destroy(manager);
+    REQUIRE(connection.roundtrip(sandbox));
+    close(listening);
+    close(alive[0]);
+
+    // The app is offered exactly the listed part of what the desktop has.
+    const auto allowed = [](std::string_view name) {
+        return std::ranges::contains(seaside::ordinary_app_globals(), name) ||
+               std::ranges::contains(seaside::sandboxed_app_globals(), name);
+    };
+    const auto restricted = [&](const Client &client) {
+        for (const auto &name : sandbox.interfaces) {
+            if (std::ranges::contains(client.interfaces, name) != allowed(name)) {
+                std::fprintf(stderr, "Wrong access to %s from a sandbox\n", name.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+    for (const std::string_view name :
+         {"zwlr_layer_shell_v1", "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
+          "zwlr_screencopy_manager_v1", "ext_image_copy_capture_manager_v1",
+          "ext_output_image_capture_source_manager_v1",
+          "ext_foreign_toplevel_image_capture_source_manager_v1", "ext_data_control_manager_v1",
+          "zwlr_data_control_manager_v1", "wp_security_context_manager_v1"}) {
+        REQUIRE(std::ranges::contains(sandbox.interfaces, name) && !allowed(name));
+    }
+    for (const auto name : seaside::sandboxed_app_globals()) {
+        REQUIRE(std::ranges::contains(sandbox.interfaces, name));
+    }
+    Client app;
+    REQUIRE(connection.connect_socket(app, path) && restricted(app));
+
+    // It still works as an ordinary app.
+    REQUIRE(connection.open(app));
+    REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
+    REQUIRE(fixture.desktop.keyboard_window());
+
+    // Knowing the number of a hidden global does not help.
+    for (const auto name : {sandbox.window_list_global, sandbox.sandbox_global}) {
+        Client curious;
+        REQUIRE(connection.connect_socket(curious, path) && restricted(curious));
+        auto *bound = static_cast<wl_proxy *>(wl_registry_bind(
+            curious.registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 1));
+        REQUIRE(!connection.roundtrip(curious));
+        REQUIRE(wl_display_get_error(curious.display) == EPROTO);
+        wl_proxy_destroy(bound);
+    }
+
+    // When the sandbox ends, nothing new connects and the app stays restricted.
+    close(alive[1]);
+    REQUIRE(connection.roundtrip(sandbox));
+    Client late, again;
+    REQUIRE(!connection.connect_socket(late, path));
+    REQUIRE(connection.connect_sibling(again, app) && restricted(again));
+    fixture.desktop.remove_output(part3_output_handle(output.get()));
+    return true;
+}
+
 bool run_background_acceptance(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -7906,6 +8009,9 @@ int main(int argc, char **argv) {
                        run_fixture(tiled, run_hidden_tile_configures)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "sandboxed-app") {
+        return run_fixture(config, run_sandboxed_app) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "titlebars") {
         return run_fixture(config, run_titlebars) ? EXIT_SUCCESS : EXIT_FAILURE;
