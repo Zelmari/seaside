@@ -1580,7 +1580,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
         }
         if (session.ready_) {
-            session.power_.tick(display.active);
+            session.power_.set_active(display.active);
         }
         session.idle_->set_active(session.ready_ && display.active);
         if (std::exchange(session.idle_power_changed_, false)) {
