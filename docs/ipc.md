@@ -632,7 +632,7 @@ No parameters. Command: `seasidectl windows`
 | `windows[].workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
 | `windows[].output_id` | string or null | The monitor its workspace belongs to, also while the workspace is hidden. Null without a monitor. |
 | `windows[].identifier` | string or null | The ID the same window has in the `ext_foreign_toplevel_list_v1` Wayland protocol, for live thumbnails. Null while it is not mapped. |
-| `windows[].sandbox` | object or null | The sandbox the app runs in, see below. Null if none is known. |
+| `windows[].sandbox` | object or null | The sandbox the app runs in, see below. Null if none is known, and while the window is not mapped. |
 | `windows[].mapped` | boolean | Whether the window has something to show |
 | `windows[].floating` | boolean | Whether it is outside the tiling layout |
 | `windows[].fullscreen` | boolean | Whether it is fullscreen |
