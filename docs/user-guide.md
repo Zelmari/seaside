@@ -560,6 +560,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl keybind set Super+N 'night_light toggle'` | Save and apply a shortcut. Use `keybind unset CHORD` to remove it or `keybind reset` for defaults. |
 | `seasidectl debug render` | Show rendering, presentation, and trace status |
 | `seasidectl events` | Print live events until interrupted with Ctrl+C |
+| `seasidectl events window.focused workspace.changed` | Print only the events you name |
 | `seasidectl exit` | End the session and return to the console |
 | `seasidectl --help` | List the available CLI forms |
 

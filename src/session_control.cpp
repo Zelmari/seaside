@@ -511,7 +511,7 @@ void SessionControl::publish(IpcServer &ipc) {
             } else {
                 published_metadata_.erase(id);
             }
-            ipc.event(window.mapped ? "window.mapped" : "window.unmapped",
+            ipc.event(window.mapped ? IpcEvent("window.mapped") : IpcEvent("window.unmapped"),
                       ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
         } else if (!inserted && previous->second != next) {
             auto data = next.json();

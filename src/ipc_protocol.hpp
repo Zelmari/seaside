@@ -36,6 +36,9 @@ std::vector<ParameterInfo> method_parameters(std::string_view method);
 ParsedRecord parse_record(std::string_view record);
 std::optional<IpcError> validate_request(const ParsedRecord &record);
 std::expected<SettingEdit, IpcError> decode_setting_edit(const IpcJson &params);
+// The chosen events, one bit each in the order of event_names(). Without a
+// list this is all of them.
+std::expected<std::uint64_t, IpcError> decode_event_choice(const IpcJson &params);
 // An empty result means serialization would exceed the record limit.
 std::optional<std::string> serialize(const IpcJson &object);
 

@@ -226,12 +226,20 @@ def main():
             env["WAYLAND_DISPLAY"] = runtime + "/wayland-cli"
             ack = dict(success, result={"subscribed": True})
             event = {"v": 1, "event": "window.destroyed", "seq": 5, "data": {"window_id": 3}}
-            request, status, stderr = exchange(binary, listener, env, ["events"], ack, event)
-            assert request["method"] == "events.subscribe"
-            assert status != 0 and b"closed the connection" in stderr, (status, stderr)
+            for args, params in ((["events"], {}),
+                                 (["events", "window.destroyed", "window.focused"],
+                                  {"events": ["window.destroyed", "window.focused"]})):
+                request, status, stderr = exchange(binary, listener, env, args, ack, event)
+                assert request["method"] == "events.subscribe" and request["params"] == params
+                assert status != 0 and b"closed the connection" in stderr, (status, stderr)
 
         invalid = subprocess.run([binary, "workspace", "0"], env=env, capture_output=True, timeout=5)
         assert invalid.returncode != 0 and not invalid.stdout and b"workspace_id" in invalid.stderr
+        invalid = subprocess.run([binary, "events", "window.mapped", "window.closed"], env=env,
+                                 capture_output=True, timeout=5)
+        assert invalid.returncode != 0 and not invalid.stdout, invalid
+        assert b'Unknown event "window.closed"' in invalid.stderr, invalid
+        assert b"window.destroyed" in invalid.stderr, invalid
         missing = subprocess.run([binary, "status"], env=env, capture_output=True, timeout=5)
         assert missing.returncode != 0 and not missing.stdout and missing.stderr
 
