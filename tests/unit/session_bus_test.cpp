@@ -1182,6 +1182,25 @@ TEST_F(SessionBusTest, ALossWithoutPendingCallsOrBeforeAskingIsStillReported) {
     EXPECT_TRUE(pump_until([&] { return reports == 11; }, 20s));
 }
 
+TEST_F(SessionBusTest, ALossDuringACallFromTheOwnerIsReportedLater) {
+    ASSERT_TRUE(connect());
+    ASSERT_TRUE(start_service());
+    const auto call = request("Hold", [](const BusReply &) { ADD_FAILURE() << "cancelled"; }, 60s);
+    ASSERT_TRUE(call);
+    unsigned losses = 0;
+    bus->on_lost([&] {
+        ++losses;
+        bus.reset();
+    });
+    fail_bus_timer_updates = true;
+    EXPECT_TRUE(bus->cancel(*call));
+    fail_bus_timer_updates = false;
+    EXPECT_NE(bus->last_error(), BusError::none);
+    EXPECT_EQ(losses, 0U);
+    ASSERT_TRUE(pump_until([&] { return losses == 1; }, 20s));
+    EXPECT_FALSE(bus);
+}
+
 TEST_F(SessionBusTest, ShutdownSuppressesPendingCallsAndContainsThrowingCallbacks) {
     ASSERT_TRUE(connect());
     ASSERT_TRUE(start_service());

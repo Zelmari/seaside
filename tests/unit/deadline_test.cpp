@@ -60,6 +60,16 @@ TEST_F(DeadlineTest, GroupsWorkUntilTheCurrentEventsAreHandled) {
     EXPECT_EQ(runs, 1);
 }
 
+TEST_F(DeadlineTest, SteadyRequestsDoNotPostponeIt) {
+    Deadline deadline(loop, [&] { ++runs; });
+    const auto limit = Clock::now() + 5s;
+    while (runs == 0 && Clock::now() < limit) {
+        deadline.set_soon();
+        ASSERT_EQ(wl_event_loop_dispatch(loop, 0), 0);
+    }
+    EXPECT_EQ(runs, 1);
+}
+
 TEST_F(DeadlineTest, CanBeSetAgainFromItsCallbackAndSurvivesAnError) {
     Deadline deadline(loop, [&] {
         if (++runs < 3) {
