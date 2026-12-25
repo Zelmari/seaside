@@ -4503,7 +4503,7 @@ bool seaside_scene_window_at(struct seaside_scene_bridge *scene, double x, doubl
     if (target->surface) {
         return regular_surface_at(scene, x, y, target);
     }
-    if (seaside_layer_scene_at(scene->layers, true, x, y, target)) {
+    if (!target->below_layers && seaside_layer_scene_at(scene->layers, true, x, y, target)) {
         return true;
     }
     struct wlr_scene_node *node =

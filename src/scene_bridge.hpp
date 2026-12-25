@@ -130,6 +130,8 @@ struct seaside_scene_target {
     struct wlr_surface *surface;
     uint64_t id;
     double sx, sy;
+    /* Input: ignore the layers above the windows. */
+    bool below_layers = false;
 };
 
 struct seaside_scene_size_limits {
