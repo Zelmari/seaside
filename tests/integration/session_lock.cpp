@@ -2518,6 +2518,46 @@ bool run_lock_random(const Fixture &fixture, unsigned seed, int steps) {
     return test.clean();
 }
 
+// An app drags something without offering data, opens a menu during the drag,
+// and closes behind the lock. wlroots stops Seaside if a listener is left over.
+bool run_lock_drag_and_menu(const Fixture &fixture) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    auto &seat = test.seat;
+    Client app;
+    WindowId id{};
+    REQUIRE(test.map(app, id, 40, red, "app") && test.shows(app, 0, red));
+    const auto geometry = test.desktop.windows().view(id).geometry;
+    seat.x = geometry.x + 20;
+    seat.y = geometry.y + 20;
+    part3_input_relative(seat.devices.get(), 1, 0, 1, 0);
+    app.button_serial = 0;
+    part3_input_button(seat.devices.get(), BTN_LEFT, true);
+    REQUIRE(connection.wait(app, [&] { return app.button_serial != 0; }));
+    const std::unique_ptr<wl_data_device, decltype(&wl_data_device_release)> device{
+        wl_data_device_manager_get_data_device(app.data_devices, app.seat), wl_data_device_release};
+    wl_data_device_start_drag(device.get(), nullptr, app.surface, nullptr, app.button_serial);
+    REQUIRE(connection.roundtrip(app) && part3_seat_has_drag(seat.input->seat()));
+    {
+        Popup menu;
+        (void)connection.open_popup(app, menu, nullptr, app.button_serial, 0, nullptr, blue);
+    }
+    REQUIRE(connection.roundtrip(app));
+
+    LockScreen screen;
+    REQUIRE(test.lock_with(screen) && !part3_seat_has_drag(seat.input->seat()));
+    part3_input_button(seat.devices.get(), BTN_LEFT, false);
+    app.destroy_window();
+    REQUIRE(connection.roundtrip(app) && test.lock->active());
+    seat.click(60, 45);
+    seat.key(KEY_ESC);
+    REQUIRE(connection.wait(screen.client, [&] {
+        return screen.client.button_releases == 1 && screen.released.size() == 1;
+    }));
+    return test.clean();
+}
+
 // The session ends while it is locked.
 bool run_lock_teardown(const Fixture &fixture, int state) {
     LockTest test(fixture);
@@ -2568,6 +2608,7 @@ int main(int argc, char **argv) {
         {"second-lock", [&] { return run_fixture(config, run_second_lock); }},
         {"held-input", [&] { return run_fixture(config, run_lock_held_input); }},
         {"grabs", [&] { return run_fixture(config, run_lock_grabs); }},
+        {"drag-and-menu", [&] { return run_fixture(config, run_lock_drag_and_menu); }},
         {"input-method", [&] { return run_fixture(config, run_lock_input_method); }},
         {"requests", [&] { return run_fixture(config, run_lock_requests); }},
         {"capture", [&] { return run_fixture(config, run_lock_capture); }},
