@@ -252,8 +252,10 @@ An always-on-top window can cover part or all of the region. The request
 stays pending if the region is fully covered.
 
 Under `[render.blur]`, set `enabled = true`
-to blur the backdrop behind translucent windows. Blur is off by default.
-Use `strength` from `0.0` through `1.0` and `passes` from `1` through `4`.
+to blur the backdrop behind translucent windows, and
+[behind bars and menus](#blur-behind-bars-and-menus) that ask for it. Blur is off
+by default. Use `strength` from `0.0` through `1.0` and `passes` from `1` through
+`4`.
 
 Set `[audio].default_output` and `default_input` independently. Run
 `wpctl status --name` and copy a node name from Sinks or Sources. `"auto"`
@@ -757,8 +759,9 @@ asked for exclusive keyboard use.
 - **Panels.** External panels that use Wayland layer-shell can
   run alongside Seaside. Ordinary layers hide while an app is fullscreen on
   that display and return afterward. A panel can also
-  [list and control windows](#taskbars-and-docks) and
-  [show the workspaces](#workspace-buttons).
+  [list and control windows](#taskbars-and-docks),
+  [show the workspaces](#workspace-buttons) and
+  [blur what is behind it](#blur-behind-bars-and-menus).
 
 [Verified app and hardware coverage](support.md#tested-environments)
 
@@ -821,6 +824,42 @@ Seaside. For example, add Waybar's workspace buttons to
   is open, no workspace of the primary monitor counts as shown.
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks).
+
+### Blur behind bars and menus
+
+A see-through bar, menu or window can ask Seaside to blur what is behind it
+through the standard background effect protocol (`ext_background_effect_v1`).
+Turn blur on in your config first:
+
+```toml
+[render.blur]
+enabled = true
+```
+
+If you write a bar:
+
+- **Ask for the parts you want.** Call `set_blur_region` with the shape of your
+  bar, for example without its rounded corners, and commit the surface. Seaside
+  blurs exactly that shape, cut to the size of the surface. It works for layer
+  surfaces, menus, windows and their subsurfaces.
+- **Draw it see-through.** The blur is behind your surface, so it shows only
+  where your pixels are not opaque.
+- **Watch `capabilities`.** It contains `blur` while blur works, and Seaside
+  sends it again when the config changes. Use a more opaque color without it, so
+  that text stays readable. Your region is remembered in the meantime.
+- **Keep the shape simple.** Seaside draws every rectangle of the region
+  separately and ignores a region of more than 4096.
+- **Windows** that set no region get blur wherever they are see-through.
+- **Who can use it.** The same programs as the
+  [window list](#taskbars-and-docks). Seaside offers the protocol only when it
+  draws with OpenGL ES, which it does with a working graphics driver.
+
+A blurred bar costs some graphics time whenever something behind it changes, and
+nothing otherwise. Fullscreen apps are not affected, because Seaside hides bars
+over them.
+
+The terminal `foot` asks for blur too if you set `blur=yes` and an `alpha` below 1
+in its colors.
 
 ### Dimming and other idle actions
 

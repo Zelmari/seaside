@@ -172,7 +172,8 @@ tearing = "client"
 fullscreen_aspect = "preserve"
 
 [render.blur]
-# Blur the backdrop behind translucent windows. Off by default.
+# Blur the backdrop behind translucent windows, and behind bars that ask
+# for it. Off by default.
 enabled = false
 # Normalized strength from 0.0 (off) to 1.0 (maximum).
 strength = 0.5
