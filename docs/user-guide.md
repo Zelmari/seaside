@@ -883,7 +883,9 @@ If you write a bar:
 
 A blurred bar costs some graphics time whenever something behind it changes, and
 nothing otherwise. Fullscreen apps are not affected, because Seaside hides bars
-over them.
+over them. Popups that you
+[keep visible there](#popups-over-fullscreen-apps) can be blurred too, and cost
+that time while they are open.
 
 The terminal `foot` asks for blur too if you set `blur=yes` and an `alpha` below 1
 in its colors.
