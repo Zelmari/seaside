@@ -4272,6 +4272,13 @@ void seaside_scene_lock_retry(struct seaside_scene_bridge *scene) {
     }
 }
 
+void seaside_scene_lock_blank(struct seaside_scene_bridge *scene,
+                              bool (*blank)(struct wlr_output *output, void *data), void *data) {
+    if (scene && scene->attached && scene->lock && blank) {
+        scene->lock->blank_uncovered(blank, data);
+    }
+}
+
 void seaside_scene_lock_abandoned(struct seaside_scene_bridge *scene, bool abandoned) {
     if (scene && scene->attached && scene->lock) {
         scene->lock->set_abandoned(abandoned);

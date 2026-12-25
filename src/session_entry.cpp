@@ -374,6 +374,11 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             server_.display(), scene_, *input_, desktop_,
             {.available = [this] { return ready_ && !stopping_ && !ipc_exiting_; },
              .others_dark = [this] { return drm_.darken_unused(); },
+             .blank =
+                 [this](wlr_output *output) {
+                     const bool dark = drm_.set_output_power(output, false);
+                     return dark && (drm_.set_output_power(output, true), true);
+                 },
              .pointer =
                  [this] {
                      std::pair position{0.0, 0.0};

@@ -6,6 +6,7 @@
 #include <utility>
 
 struct wl_display;
+struct wlr_output;
 
 namespace seaside {
 
@@ -29,6 +30,9 @@ class SessionLock final {
         std::function<bool()> available = [] { return true; };
         // Whether every monitor that the scene doesn't draw on is switched off.
         std::function<bool()> others_dark = [] { return true; };
+        // Switches a monitor off, and on again if possible. True if it went dark.
+        // Must not remove the monitor before it returns.
+        std::function<bool(wlr_output *output)> blank = [](wlr_output *) { return false; };
         // The pointer's place, which chooses the monitor to type on.
         std::function<std::pair<double, double>()> pointer = [] { return std::pair{0.0, 0.0}; };
         // Runs with true before anything else can ask for the desktop, and with

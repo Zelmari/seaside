@@ -40,6 +40,7 @@ class Scene final {
     // Whether no output still shows a frame from before the lock.
     bool lock_covers() const noexcept;
     void lock_retry() noexcept;
+    void lock_blank(bool (*blank)(wlr_output *output, void *data), void *data) noexcept;
     void lock_abandoned(bool abandoned) noexcept;
     bool add_lock_surface(wlr_session_lock_surface_v1 *surface) noexcept;
     wlr_surface *lock_keyboard(double x, double y) const noexcept;

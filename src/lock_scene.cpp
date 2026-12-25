@@ -274,6 +274,15 @@ void LockScene::frame_presented(const wlr_output *output,
     }
 }
 
+void LockScene::blank_uncovered(bool (*blank)(wlr_output *output, void *data),
+                                void *data) noexcept {
+    for (auto &entry : state_->outputs) {
+        if (entry.output->enabled && !entry.presented && blank(entry.output, data)) {
+            entry.presented = true;
+        }
+    }
+}
+
 bool LockScene::covers_every_output() const noexcept {
     return std::ranges::all_of(state_->outputs, [](const LockOutput &entry) {
         return !entry.output->enabled || entry.presented;

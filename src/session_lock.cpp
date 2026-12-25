@@ -21,6 +21,8 @@ namespace {
 
 // How soon to draw again when a monitor has not shown a locked frame.
 constexpr int retry_ms = 100;
+// After this many tries, a monitor that still shows the desktop is switched off.
+constexpr int tries_before_blank = 10;
 
 struct Screen {
     SessionLockState *owner;
@@ -117,11 +119,32 @@ struct SessionLockState {
         }
     }
 
+    void try_again() noexcept {
+        retry_armed = false;
+        if (active && !covered && !everything_covered()) {
+            if (++tries % tries_before_blank == 0) {
+                scene.lock_blank(
+                    [](wlr_output *output, void *data) {
+                        try {
+                            return static_cast<SessionLockState *>(data)->hooks.blank(output);
+                        } catch (...) {
+                            return false;
+                        }
+                    },
+                    this);
+            }
+            scene.lock_retry();
+        }
+        settle();
+    }
+
     void settle() noexcept {
         if (!active || (covered && (told || !holder))) {
             return;
         }
-        if (!everything_covered()) {
+        // Once the desktop is gone it stays away, also from monitors that are
+        // added later. They must not hold up a lock screen that takes over.
+        if (!covered && !everything_covered()) {
             // Frames on other monitors get here too and must not put it off.
             if (!std::exchange(retry_armed, true)) {
                 wl_event_source_timer_update(retry, retry_ms);
@@ -175,6 +198,7 @@ struct SessionLockState {
             scene.lock_abandoned(false);
         } else {
             covered = false;
+            tries = 0;
             // The desktop is already gone from the scene. First stop what can
             // still act on it, then take its keyboard and pointer away.
             changed(true);
@@ -252,6 +276,7 @@ struct SessionLockState {
     bool covered = false;
     bool told = false;
     bool retry_armed = false;
+    int tries = 0;
     SessionLock::Status reported;
     Listener<SessionLockState> new_lock, manager_destroy, new_surface, unlock, holder_destroy;
 };
@@ -263,12 +288,7 @@ std::unique_ptr<SessionLock> SessionLock::create(wl_display *display, Scene &sce
     state->retry = wl_event_loop_add_timer(
         state->loop,
         [](void *data) {
-            auto &lock = *static_cast<SessionLockState *>(data);
-            lock.retry_armed = false;
-            if (lock.active && !lock.everything_covered()) {
-                lock.scene.lock_retry();
-            }
-            lock.settle();
+            static_cast<SessionLockState *>(data)->try_again();
             return 0;
         },
         state.get());

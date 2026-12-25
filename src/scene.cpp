@@ -272,6 +272,10 @@ void Scene::lock_retry() noexcept {
     seaside_scene_lock_retry(bridge_.get());
 }
 
+void Scene::lock_blank(bool (*blank)(wlr_output *output, void *data), void *data) noexcept {
+    seaside_scene_lock_blank(bridge_.get(), blank, data);
+}
+
 void Scene::lock_abandoned(bool abandoned) noexcept {
     seaside_scene_lock_abandoned(bridge_.get(), abandoned);
 }

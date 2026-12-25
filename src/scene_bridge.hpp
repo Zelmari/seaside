@@ -239,6 +239,10 @@ void seaside_scene_lock_unwatch(struct seaside_scene_bridge *scene);
 bool seaside_scene_lock_covers(const struct seaside_scene_bridge *scene);
 /* Draws again where a frame was lost or refused. */
 void seaside_scene_lock_retry(struct seaside_scene_bridge *scene);
+/* For monitors that show the desktop and take no new frame. The function returns
+ * whether it made one dark, and must not remove it. */
+void seaside_scene_lock_blank(struct seaside_scene_bridge *scene,
+                              bool (*blank)(struct wlr_output *output, void *data), void *data);
 /* The lock screen has gone, so only the plain colour is left. */
 void seaside_scene_lock_abandoned(struct seaside_scene_bridge *scene, bool abandoned);
 bool seaside_scene_add_lock_surface(struct seaside_scene_bridge *scene,

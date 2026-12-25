@@ -48,6 +48,9 @@ class LockScene final {
     void frame_committed(const wlr_output *output, std::uint32_t sequence) noexcept;
     void frame_presented(const wlr_output *output, const wlr_output_event_present &event) noexcept;
     bool covers_every_output() const noexcept;
+    // Tries to blank the outputs that keep showing something older. It returns
+    // true if the output went dark, even if it is on again.
+    void blank_uncovered(bool (*blank)(wlr_output *output, void *data), void *data) noexcept;
 
   private:
     explicit LockScene(std::unique_ptr<LockSceneState> state) noexcept;
