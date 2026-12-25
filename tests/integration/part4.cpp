@@ -77,6 +77,7 @@ extern "C" {
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_session_lock_v1.h>
 }
 
 extern "C" int __real_wl_event_source_remove(wl_event_source *source);
@@ -5589,7 +5590,8 @@ bool run_sandboxed_app(const Fixture &fixture) {
     const auto workspaces = seaside::WorkspaceList::create(fixture.display, fixture.desktop);
     REQUIRE(output && capture && list && workspaces &&
             wlr_idle_inhibit_v1_create(fixture.display) &&
-            wlr_idle_notifier_v1_create(fixture.display));
+            wlr_idle_notifier_v1_create(fixture.display) &&
+            wlr_session_lock_manager_v1_create(fixture.display));
     REQUIRE(fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
                                                 capture->copy_manager()));
     REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
@@ -5638,8 +5640,9 @@ bool run_sandboxed_app(const Fixture &fixture) {
     };
     for (const std::string_view name :
          {"zwlr_layer_shell_v1", "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
-          "ext_workspace_manager_v1", "ext_idle_notifier_v1", "zwlr_screencopy_manager_v1",
-          "ext_image_copy_capture_manager_v1", "ext_output_image_capture_source_manager_v1",
+          "ext_workspace_manager_v1", "ext_idle_notifier_v1", "ext_session_lock_manager_v1",
+          "zwlr_screencopy_manager_v1", "ext_image_copy_capture_manager_v1",
+          "ext_output_image_capture_source_manager_v1",
           "ext_foreign_toplevel_image_capture_source_manager_v1", "ext_data_control_manager_v1",
           "zwlr_data_control_manager_v1", "wp_security_context_manager_v1"}) {
         REQUIRE(std::ranges::contains(sandbox.interfaces, name) && !allowed(name));
@@ -5980,6 +5983,14 @@ bool run_background_automation(const Fixture &fixture) {
     seat.click(foreground_geometry.x + 5, foreground_geometry.y + 5);
     REQUIRE(status("ready"));
 
+    // Letting go of everything keeps the connection ready for more.
+    REQUIRE(request("automation.key", shift) && request("automation.button", pointer));
+    REQUIRE(connection.roundtrip(automated) && automated.depressed_modifiers != 0);
+    automation.release_all();
+    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 2 &&
+            automated.button_releases == 3 && automated.depressed_modifiers == 0 &&
+            !automated.keyboard_surface && !automated.pointer_surface && status("ready"));
+
     // Unrelated toplevels on a Wayland connection can share toolkit focus.
     REQUIRE(connection.connect_sibling(sibling, background) && connection.open(sibling));
     REQUIRE(connection.attach(sibling, 30, 24, true, blue));
@@ -5998,7 +6009,7 @@ bool run_background_automation(const Fixture &fixture) {
     seat.y = sibling_geometry.y + 5;
     seat.input->refresh_pointer();
     REQUIRE(desktop.keyboard_window() == foreground_id && status("paused"));
-    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 2);
+    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 3);
     sibling.destroy_window();
     REQUIRE(connection.roundtrip(sibling) && desktop.keyboard_window() == foreground_id &&
             status("ready"));
@@ -6029,7 +6040,7 @@ bool run_background_automation(const Fixture &fixture) {
     // regular client still receives actual keyboard input.
     REQUIRE(request("automation.key", shift));
     automation.disconnect(42);
-    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 3);
+    REQUIRE(connection.roundtrip(automated) && automated.key_releases == 4);
     REQUIRE(failed(request("automation.status"), "not_found"));
     REQUIRE(request("automation.open", open));
     background.destroy_window();

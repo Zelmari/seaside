@@ -1505,6 +1505,18 @@ void TtyDrm::reconcile_cursor() noexcept {
     }
 }
 
+bool TtyDrm::darken_unused() noexcept {
+    bool dark = true;
+    struct tty_output *view;
+    wl_list_for_each(view, &state_->outputs, link) {
+        if (view->output->enabled && !available(view)) {
+            // enable_pending() removes a rejected display from the session first.
+            dark &= !view->rejected && set_output_enabled(view->output, false, nullptr);
+        }
+    }
+    return dark;
+}
+
 void TtyDrm::reject_unpresented_cursors() noexcept {
     auto *drm = state_.get();
     if (!drm->evidence.active) {

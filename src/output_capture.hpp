@@ -48,6 +48,8 @@ class OutputCapture final {
     void remove_output(wlr_output *output) noexcept;
     // A hardware cursor update may leave the underlying scene undamaged.
     void cursor_changed() noexcept;
+    // Forgets frames that wait to be shown. The next frame serves the captures.
+    void drop_pending() noexcept;
 
     // Match a live client with the peer credentials and capture bindings on
     // this display, including an output binding when an output is enabled.

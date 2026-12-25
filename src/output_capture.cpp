@@ -432,6 +432,14 @@ void OutputCaptureState::legacy_copy_event(wlr_output *output, LegacyCopyEvent e
     update_render_lock(target, was_locked);
 }
 
+void OutputCapture::drop_pending() noexcept {
+    struct capture_output *target;
+    wl_list_for_each(target, &state_->outputs, link) {
+        release_pending(target);
+        release_composite(target);
+    }
+}
+
 void OutputCapture::cursor_changed() noexcept {
     const auto *capture = state_.get();
     if (!capture) {
@@ -659,6 +667,7 @@ static bool session_global_visible(const struct wl_client *client, const struct 
         strcmp(interface, "zwlr_foreign_toplevel_manager_v1") != 0 &&
         strcmp(interface, "ext_workspace_manager_v1") != 0 &&
         strcmp(interface, "ext_idle_notifier_v1") != 0 &&
+        strcmp(interface, "ext_session_lock_manager_v1") != 0 &&
         strcmp(interface, "zwlr_screencopy_manager_v1") != 0 &&
         strcmp(interface, "wp_security_context_manager_v1") != 0 &&
         strcmp(interface, "ext_data_control_manager_v1") != 0 &&

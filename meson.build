@@ -118,6 +118,7 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/security-context/security-context-v1',
                     'staging/ext-workspace/ext-workspace-v1',
                     'staging/ext-idle-notify/ext-idle-notify-v1',
+                    'staging/ext-session-lock/ext-session-lock-v1',
                     'staging/xdg-toplevel-icon/xdg-toplevel-icon-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
@@ -467,7 +468,7 @@ config_foundation = static_library(
 
 desktop_foundation = static_library(
   'seaside-desktop-foundation',
-  ['src/desktop.cpp', 'src/layout.cpp', 'src/update_limiter.cpp', 'src/window_list.cpp',
+  ['src/desktop.cpp', 'src/layout.cpp', 'src/session_lock.cpp', 'src/update_limiter.cpp', 'src/window_list.cpp',
    'src/window_manager.cpp', 'src/workspace_list.cpp'],
   include_directories: include_directories('src'), dependencies: [wlroots, wayland_server],
   install: false,
@@ -1263,6 +1264,32 @@ wayland_input_client = executable('seaside-wayland-input-client',
   ['tests/integration/wayland_input_client.cpp', wayland_input_protocols],
   dependencies: [wayland_client], install: false,
 )
+# Reuses the headless desktop fixtures above, so it shares their sources and wraps.
+session_lock_test = executable(
+  'seaside-session-lock-test',
+  ['tests/integration/session_lock.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   'src/output_config.cpp', 'src/session_control.cpp', wayland_input_protocols,
+   capture_source_client, capture_copy_client, capture_copy_code, legacy_capture_client,
+   activation_client_header, activation_private_code,
+   layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
+   display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
+   display_protocols['ext-workspace-v1'], display_protocols['ext-session-lock-v1'],
+   window_list_client, window_list_code, foreign_toplevel_client,
+   seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
+  include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
+  cpp_args: ['-Wno-unused-function'],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
+  link_args: ['-Wl,--wrap=wl_event_source_timer_update',
+              '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
+              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
+              automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
+)
+foreach scenario : ['unlock', 'confirmation', 'hotplug', 'crash', 'second-lock', 'held-input', 'grabs',
+                    'input-method', 'requests', 'capture', 'scanout']
+  test('session-lock-' + scenario, session_lock_test, args: [scenario], suite: 'integration', timeout: 30)
+endforeach
 test('native-wayland-input', part4_fixture, args: ['wayland-input', wayland_input_client],
   suite: 'integration', timeout: 15,
 )

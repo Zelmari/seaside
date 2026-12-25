@@ -142,6 +142,9 @@ class TtyDrm final : public DrmOutputControl {
 
     // Power transitions preserve the logical output, mode selection and workspace.
     bool set_output_power(wlr_output *output, bool on) noexcept;
+    // Tries again to switch off displays that the session doesn't draw on. They
+    // could still show an old frame. True once all of them are dark.
+    bool darken_unused() noexcept;
     // Reject unverified outputs when the first active presentation expires.
     void reject_unpresented_cursors() noexcept;
     // Position and relative deltas use logical output-layout coordinates.
