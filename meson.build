@@ -1139,6 +1139,7 @@ foreach scenario : ['windows', 'protocol', 'regions', 'transforms', 'content', '
   test('part11-backdrop-' + scenario, backdrop_blur_test, args: [scenario],
     suite: ['integration', 'part11'], timeout: 30)
 endforeach
+benchmark('backdrop-blur', backdrop_blur_test, args: ['cost'], timeout: 60)
 projection_sync_model = shared_library('seaside-projection-sync-model',
   'tests/integration/projection_sync_model.cpp', include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm], install: false)

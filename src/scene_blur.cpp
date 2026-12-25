@@ -23,6 +23,10 @@ extern "C" {
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/transform.h>
+
+// Exported, but missing from the public headers.
+struct wlr_client_buffer *wlr_client_buffer_create(struct wlr_buffer *buffer,
+                                                   struct wlr_renderer *renderer);
 }
 
 static_assert(std::is_standard_layout_v<wlr_scene_node>);
@@ -667,6 +671,13 @@ static bool ignore_blur_input(struct wlr_scene_buffer *buffer, double *sx, doubl
     return false;
 }
 
+// One texture for all the nodes that show an image. Without it each node would
+// upload its own copy. The caller unlocks the buffer.
+static struct wlr_buffer *share_image(struct blur_image *image, struct wlr_renderer *renderer) {
+    struct wlr_client_buffer *shared = wlr_client_buffer_create(&image->buffer, renderer);
+    return shared ? &shared->base : wlr_buffer_lock(&image->buffer);
+}
+
 static struct blur_patch *create_patch(struct seaside_scene_blur *blur,
                                        struct wlr_scene_tree *window, struct wlr_output *output,
                                        const struct wlr_box *sample,
@@ -692,16 +703,20 @@ static struct blur_patch *create_patch(struct seaside_scene_blur *blur,
     pixman_region32_copy(&patch->region, region);
     wl_list_insert(&blur->patches, &patch->link);
     wlr_scene_node_lower_to_bottom(&patch->tree->node);
+    // Shown at the end, so that the scene is updated once and not for each node.
+    wlr_scene_node_set_enabled(&patch->tree->node, false);
     int x, y, count;
     wlr_scene_node_coords(&window->node, &x, &y);
     wlr_scene_node_set_position(&patch->tree->node, sample->x - x, sample->y - y);
     const pixman_box32_t *rects = pixman_region32_rectangles(&patch->region, &count);
     const double sx = (double)image->buffer.width / sample->width;
     const double sy = (double)image->buffer.height / sample->height;
+    struct wlr_buffer *shared = share_image(image, output->renderer);
     for (int i = 0; i < count; ++i) {
         const pixman_box32_t r = rects[i];
-        struct wlr_scene_buffer *buffer = wlr_scene_buffer_create(patch->tree, &image->buffer);
+        struct wlr_scene_buffer *buffer = wlr_scene_buffer_create(patch->tree, shared);
         if (!buffer) {
+            wlr_buffer_unlock(shared);
             destroy_patch(patch);
             return nullptr;
         }
@@ -718,6 +733,8 @@ static struct blur_patch *create_patch(struct seaside_scene_blur *blur,
         wlr_scene_buffer_set_opacity(buffer, opacity);
         wlr_scene_node_set_position(&buffer->node, r.x1 - sample->x, r.y1 - sample->y);
     }
+    wlr_buffer_unlock(shared);
+    wlr_scene_node_set_enabled(&patch->tree->node, true);
     return patch;
 }
 
@@ -751,16 +768,18 @@ static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window
     wlr_scene_node_coords(&window->node, &x, &y);
     wlr_scene_node_set_position(&patch->tree->node, patch->sample.x - x, patch->sample.y - y);
     const bool changed = image && patch->image->pixels != image->pixels;
+    struct wlr_buffer *shared = changed ? share_image(image, patch->renderer) : nullptr;
     struct wlr_scene_node *node;
     wl_list_for_each(node, &patch->tree->children, link) {
         struct wlr_scene_buffer *buffer = wlr_scene_buffer_from_node(node);
         if (changed) {
-            wlr_scene_buffer_set_buffer(buffer, &image->buffer);
+            wlr_scene_buffer_set_buffer(buffer, shared);
             seaside_scene_blur_mark_image(buffer, true);
         }
         wlr_scene_buffer_set_opacity(buffer, opacity);
     }
     if (changed) {
+        wlr_buffer_unlock(shared);
         wlr_buffer_lock(&image->buffer);
         wlr_buffer_unlock(&patch->image->buffer);
         patch->image = image;

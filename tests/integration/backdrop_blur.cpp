@@ -10,6 +10,7 @@
 #include <drm_fourcc.h>
 
 extern "C" {
+#include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/util/box.h>
@@ -679,6 +680,82 @@ bool run_window_regions(const Fixture &fixture) {
     return true;
 }
 
+// Prints how long a frame takes on a big monitor while a window below a bar
+// keeps changing: without blur, with a plain region and with rounded corners.
+bool run_cost(const Fixture &fixture) {
+    constexpr int width = 2560, height = 1440, bar_height = 40, frame_count = 300;
+    wlr_output *output = wlr_headless_add_output(fixture.backend, width, height);
+    REQUIRE(output && wlr_output_init_render(output, fixture.allocator, fixture.renderer));
+    wlr_output_state enable;
+    wlr_output_state_init(&enable);
+    wlr_output_state_set_enabled(&enable, true);
+    wlr_output_state_set_custom_mode(&enable, width, height, 1'000'000);
+    const bool enabled = wlr_output_commit_state(output, &enable);
+    wlr_output_state_finish(&enable);
+    REQUIRE(enabled && fixture.desktop.add_output(output, "big", {0, 0, width, height}));
+    fixture.scene.set_blur(true, 1, 2);
+
+    using Clock = std::chrono::steady_clock;
+    struct Timer {
+        Clock::time_point start;
+        std::vector<double> frames;
+        seaside::Listener<Timer> commit;
+    } timer;
+    fixture.scene.set_before_frame(
+        [](void *data, wlr_output *) noexcept { static_cast<Timer *>(data)->start = Clock::now(); },
+        &timer);
+    timer.commit.connect(output->events.commit, timer, [](wl_listener *listener, void *) noexcept {
+        auto &timer = seaside::Listener<Timer>::from(listener);
+        timer.frames.push_back(
+            std::chrono::duration<double, std::micro>(Clock::now() - timer.start).count());
+    });
+
+    Stage stage(fixture);
+    REQUIRE(stage.start({}));
+    auto &client = stage.client;
+    Layer bar;
+    REQUIRE(stage.show_bar(bar, bar_height));
+    REQUIRE(stage.connection.open(client) && stage.connection.attach(client, 1200, 800, true, red));
+    const auto id = newest_window(fixture);
+    auto placement = placed({600, 0, 1200, 800}, id);
+    placement.output = placement.clip = {0, 0, width, height};
+    fixture.scene.place_window(id, placement);
+    auto *blur =
+        ext_background_effect_manager_v1_get_background_effect(stage.effects.manager, bar.surface);
+    const auto measure = [&](const char *name) {
+        wl_surface_commit(bar.surface);
+        REQUIRE(stage.connection.roundtrip(client));
+        timer.frames.clear();
+        for (int i = 0; timer.frames.size() < frame_count; ++i) {
+            const auto count = timer.frames.size();
+            REQUIRE(paint_argb(client, client.surface, 1200, 800, solid(0xff000000 | i * 77777)));
+            REQUIRE(stage.connection.wait(client, [&] { return timer.frames.size() > count; }));
+        }
+        std::ranges::sort(timer.frames);
+        std::printf("%-28s median %6.0f us, 95%% below %6.0f us\n", name,
+                    timer.frames[frame_count / 2], timer.frames[frame_count * 95 / 100]);
+        return true;
+    };
+    REQUIRE(measure("bar without blur"));
+    set_blur_region(client, blur, {{0, 0, width, bar_height}});
+    REQUIRE(measure("blurred bar"));
+    auto *rounded = wl_compositor_create_region(client.compositor);
+    for (int button = 0; button < 40; ++button) {
+        for (int y = 0; y < 32; ++y) {
+            const int inset = std::abs(y - 16) / 2;
+            wl_region_add(rounded, button * 64 + inset, y + 4, 60 - 2 * inset, 1);
+        }
+    }
+    ext_background_effect_surface_v1_set_blur_region(blur, rounded);
+    wl_region_destroy(rounded);
+    REQUIRE(measure("bar with 40 rounded buttons"));
+    ext_background_effect_surface_v1_destroy(blur);
+    wl_list_remove(&timer.commit.listener.link);
+    fixture.scene.set_before_frame(nullptr, nullptr);
+    fixture.desktop.remove_output(output);
+    return true;
+}
+
 } // namespace
 
 // Draws with the graphics card if a render node such as /dev/dri/renderD128
@@ -697,6 +774,7 @@ int main(int argc, char **argv) {
         {"regions", [&] { return run(run_regions); }},
         {"content", [&] { return run(run_moving_content); }},
         {"window-regions", [&] { return run(run_window_regions); }},
+        {"cost", [&] { return run(run_cost); }},
         {"transforms",
          [&] {
              constexpr std::pair<float, wl_output_transform> modes[]{
