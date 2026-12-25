@@ -1,8 +1,10 @@
 #include "deadline.hpp"
+#include "service_retry.hpp"
 #include "test_loop.hpp"
 
 #include <gtest/gtest.h>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
@@ -68,5 +70,63 @@ TEST_F(DeadlineTest, CanBeSetAgainFromItsCallbackAndSurvivesAnError) {
     deadline.set_soon();
     ASSERT_TRUE(loop.run_until([&] { return runs == 3; }));
     EXPECT_EQ(loop.wakeups(50ms), 0);
+}
+
+class ServiceRetryTest : public testing::Test {
+  protected:
+    seaside::test::Loop loop;
+    std::vector<Clock::time_point> attempts;
+    seaside::ServiceRetry retry{loop,
+                                [&] { attempts.push_back(Clock::now()); },
+                                {.after_fault = 40ms, .first = 60ms, .longest = 100ms}};
+
+    bool attempted(std::size_t count) {
+        return loop.run_until([&] { return attempts.size() == count; });
+    }
+};
+
+TEST_F(ServiceRetryTest, PausesLongerAfterEachFailureUpToALimit) {
+    retry.start();
+    ASSERT_TRUE(attempted(1));
+    std::vector<Clock::time_point> failures;
+    for (std::size_t count = 2; count <= 5; ++count) {
+        failures.push_back(Clock::now());
+        retry.failed();
+        ASSERT_TRUE(attempted(count));
+    }
+    EXPECT_GE(attempts[1] - failures[0], 59ms);
+    for (std::size_t i = 1; i < failures.size(); ++i) {
+        EXPECT_GE(attempts[i + 1] - failures[i], 99ms);
+    }
+    // A working service starts over and needs no wakeups.
+    retry.succeeded();
+    EXPECT_EQ(loop.wakeups(200ms), 0);
+    retry.start();
+    ASSERT_TRUE(attempted(6));
+    retry.failed();
+    ASSERT_TRUE(attempted(7));
+    retry.succeeded();
+    EXPECT_EQ(seaside::ServiceRetry::Delays{}.longest, 1min);
+}
+
+TEST_F(ServiceRetryTest, IgnoresFaultsDuringAnAttemptAndItsPause) {
+    const auto start = Clock::now();
+    retry.fault();
+    retry.fault();
+    ASSERT_TRUE(attempted(1));
+    EXPECT_GE(attempts[0] - start, 39ms);
+    retry.fault();
+    EXPECT_EQ(loop.wakeups(150ms), 0);
+    const auto failure = Clock::now();
+    retry.failed();
+    retry.fault();
+    ASSERT_TRUE(attempted(2));
+    EXPECT_GE(attempts[1] - failure, 59ms);
+    retry.succeeded();
+    retry.fault();
+    ASSERT_TRUE(attempted(3));
+    retry.failed();
+    retry.stop();
+    EXPECT_EQ(loop.wakeups(200ms), 0);
 }
 } // namespace

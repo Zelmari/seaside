@@ -8,6 +8,7 @@
 #include "satellite.hpp"
 #include "scene.hpp"
 #include "server.hpp"
+#include "service_retry.hpp"
 #include "session_activation.hpp"
 #include "session_browser.hpp"
 #include "session_commands.hpp"
@@ -74,33 +75,6 @@ seaside_tearing_mode scene_tearing_mode(seaside::TearingMode mode) noexcept {
 
 constexpr auto appearance_timeout = 5s;
 constexpr auto probe_timeout = 10s;
-
-struct RecoveryRetry {
-    void request() noexcept {
-        if (!running && !due) {
-            due = Clock::now() + 250ms;
-        }
-    }
-
-    bool begin(Clock::time_point now) noexcept {
-        if (!due || now < *due) {
-            return false;
-        }
-        due.reset();
-        running = true;
-        return true;
-    }
-
-    void failed() noexcept {
-        running = false;
-        due = Clock::now() + delay;
-        delay = std::min(delay * 2, 8s);
-    }
-
-    std::optional<Clock::time_point> due;
-    std::chrono::seconds delay = 1s;
-    bool running = false;
-};
 
 std::optional<seaside::LoadedConfig> read_recovery(const seaside::ConfigStore &store,
                                                    const seaside::ConfigPaths &paths,
@@ -410,6 +384,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         automation_.reset();
         timer_.reset();
         autostart_->cancel();
+        portal_retry_.stop();
+        pipewire_retry_.stop();
         update_clipboard_history(false);
         browser_queue_.reset();
         scene_.set_frame_observer(nullptr, nullptr);
@@ -1252,6 +1228,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         config_->session_ready();
         update_clipboard_history(config_->transaction().active().clipboard.history);
         autostart_->ready();
+        portal_retry_.start();
+        pipewire_retry_.start();
     }
 
     void update_clipboard_history(bool wanted) noexcept {
@@ -1267,7 +1245,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             return;
         }
         mark_integration_failed(service, detail);
-        (service == StartupService::pipewire ? pipewire_retry_ : portal_retry_).request();
+        (service == StartupService::pipewire ? pipewire_retry_ : portal_retry_).fault();
     }
 
     std::optional<StartupService> blocked_by(StartupService service) const noexcept {
@@ -1340,7 +1318,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             mark_integration_recovered(StartupService::capture_backend);
             mark_integration_recovered(StartupService::gtk_backend);
             portal_blocker_.reset();
-            portal_retry_ = {};
+            portal_retry_.succeeded();
         }
     }
 
@@ -1399,6 +1377,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void retry_portal() noexcept {
+        if (ending()) {
+            return;
+        }
         portal_.reset();
         systemd_.reset();
         if (!bus_ || bus_->last_error() != seaside::BusError::none) {
@@ -1444,6 +1425,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void start_pipewire() noexcept {
+        if (ending()) {
+            return;
+        }
+        pipewire_.reset();
         const auto complete = [this](ServiceReport detail) {
             if (stopping_ || ipc_exiting_) {
                 return;
@@ -1453,7 +1438,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 pipewire_retry_.failed();
             } else {
                 mark_integration_recovered(StartupService::pipewire);
-                pipewire_retry_ = {};
+                pipewire_retry_.succeeded();
             }
         };
         auto probe = seaside::PipeWireProbe::create(
@@ -1476,14 +1461,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void recover_integrations() noexcept {
-        const auto now = Clock::now();
-        if (portal_retry_.begin(now)) {
-            retry_portal();
-        }
-        if (pipewire_retry_.begin(now)) {
-            pipewire_.reset();
-            start_pipewire();
-        }
         if (pipewire_) {
             pipewire_->refresh_audio_routes();
         }
@@ -1598,7 +1575,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             if (display.cursor_presented || (!has_output && !display.output_pending)) {
                 session.appearance_deadline_.reset();
                 session.mark_ready(display.cursor_plane_id);
-                session.portal_retry_.due = session.pipewire_retry_.due = Clock::now();
             } else if (has_output) {
                 const auto now = Clock::now();
                 if (!session.appearance_deadline_) {
@@ -1670,7 +1646,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::unique_ptr<seaside::PortalProbe> portal_;
     std::array<std::optional<ServiceReport>, 5> integrations_{};
     std::optional<StartupService> portal_blocker_;
-    RecoveryRetry portal_retry_, pipewire_retry_;
+    seaside::ServiceRetry portal_retry_{loop_, [this] { retry_portal(); }};
+    seaside::ServiceRetry pipewire_retry_{loop_, [this] { start_pipewire(); }};
     std::optional<Clock::time_point> appearance_deadline_;
     Outcome outcome_;
     bool attaching_startup_ = true;
