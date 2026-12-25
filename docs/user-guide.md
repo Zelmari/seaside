@@ -699,10 +699,11 @@ the first accepted save after a `config.error`.
 
 `launch --workspace` executes a standalone Wayland command with a dedicated
 connection and a private runtime directory. Use a command that opens a new
-native Wayland instance. Session D-Bus activation, X11, layer-shell, and
-privileged clipboard control are unavailable to that client. Ordinary
-clipboard requests require a serial from the app’s seat. Apps with their own
-instance-reuse mechanism need their app-specific isolated-instance options.
+native Wayland instance. Session D-Bus activation, X11, layer-shell, the
+[window list](#taskbars-and-docks), and privileged clipboard control are
+unavailable to that client. Ordinary clipboard requests require a serial from
+the app’s seat. Apps with their own instance-reuse mechanism need their
+app-specific isolated-instance options.
 Launch `foot` directly for a fresh terminal. `footclient` requires an existing
 server and can try a shared socket, so Seaside rejects it for scoped launches.
 The command returns the first mapped `window_id`. If the app closes its
@@ -770,9 +771,42 @@ asked for exclusive keyboard use.
   copy the screenshot bindings from the [example config](config.example.toml).
 - **Panels.** External panels that use Wayland layer-shell can
   run alongside Seaside. Ordinary layers hide while an app is fullscreen on
-  that display and return afterward.
+  that display and return afterward. A panel can also
+  [list and control windows](#taskbars-and-docks).
 
 [Verified app and hardware coverage](support.md#tested-environments)
+
+### Taskbars and docks
+
+Taskbars and docks that use the wlroots window list protocol
+(`zwlr_foreign_toplevel_management_v1`) work in Seaside. For example, add
+Waybar's taskbar to `~/.config/waybar/config.jsonc`:
+
+```jsonc
+{
+  "modules-left": ["wlr/taskbar"],
+  "wlr/taskbar": {
+    "on-click": "activate",
+    "on-click-middle": "close",
+    "on-click-right": "fullscreen"
+  }
+}
+```
+
+- **What they see.** The title, app ID, monitor and parent window of every
+  mapped window, and whether it is active, maximized or fullscreen. A window on
+  a hidden workspace belongs to the monitor that owns the workspace, and a
+  scratchpad window to the primary monitor. Waybar shows only the windows of its
+  own monitor unless you set `"all-outputs": true`.
+- **What they can do.** Focus or close a window, and turn maximize and
+  fullscreen on or off. Focusing works like `seasidectl window focus`: it shows
+  the window's workspace or the scratchpad first if hidden. Seaside has no
+  minimized state and ignores minimize requests.
+- **Workspaces.** The protocol does not say which workspace a window is on. Use
+  `seasidectl windows` or the IPC for that.
+- **Who can use it.** Any program running as your user, including a sandboxed
+  app that can reach the Wayland socket. Apps started with
+  `seasidectl launch --workspace` cannot.
 
 ## Troubleshoot
 

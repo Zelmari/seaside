@@ -75,7 +75,8 @@ endless row of columns instead of splitting the screen.
   while your own keyboard and mouse stay with you.
 - Its own cursor set, drawn sharply at every display scale, or any XCursor
   theme you prefer.
-- Works with your own Wayland panel, launcher and notifications, or none at all.
+- Works with your own Wayland panel, taskbar, launcher and notifications, or none
+  at all.
 
 ![The Wofi launcher over tiled windows](docs/assets/launcher.png)
 

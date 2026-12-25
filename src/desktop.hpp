@@ -36,7 +36,11 @@ class Desktop final {
     void on_attention(std::function<void(WindowId, WorkspaceId)> notify) {
         attention_ = std::move(notify);
     }
+    // A mapped window changed its title or app ID.
+    void on_metadata(std::function<void(WindowId)> notify) { metadata_ = std::move(notify); }
     wlr_output *focused_output_handle() const noexcept;
+    // The monitor that owns the window's workspace, also while it is hidden.
+    wlr_output *window_output_handle(WindowId id) const noexcept;
     WindowRect output_bounds(wlr_output *output) const noexcept;
     bool fullscreen_inhibits_idle(wlr_output *output) const noexcept;
     std::optional<WindowId> keyboard_window() const noexcept { return keyboard_window_; }
@@ -46,6 +50,9 @@ class Desktop final {
                                                      std::optional<WindowId> window = {}) noexcept;
     // Shows the window's workspace if needed and takes the keyboard from any panel.
     std::expected<bool, DesktopActionError> focus_window(WindowId id) noexcept;
+    // Unlike the toggle actions, these can be repeated safely.
+    std::expected<bool, DesktopActionError> set_window_maximized(WindowId id, bool on) noexcept;
+    std::expected<bool, DesktopActionError> set_window_fullscreen(WindowId id, bool on) noexcept;
     std::expected<bool, DesktopActionError> move_background_window(WindowId id,
                                                                    WorkspaceId workspace) noexcept;
     void modifiers_changed(std::uint8_t modifiers) noexcept;
@@ -123,7 +130,6 @@ class Desktop final {
     bool stage_opening(WindowId id);
     bool finish_opening(WorkspaceId workspace);
     void apply_drag_motion(double x, double y, bool paced_move = false);
-    wlr_output *window_output_handle(WindowId id) const noexcept;
     bool schedule_window_frames(WindowId id);
     bool update_size_limits(WindowId id);
     bool discard_drag();
@@ -135,6 +141,7 @@ class Desktop final {
     BindingMap bindings_;
     std::function<void()> projected_;
     std::function<void(WindowId, WorkspaceId)> attention_;
+    std::function<void(WindowId)> metadata_;
     FullscreenAspect fullscreen_aspect_ = FullscreenAspect::preserve;
     std::map<wlr_output *, Output> outputs_;
     std::map<WindowId, PresentedWindow> presented_;

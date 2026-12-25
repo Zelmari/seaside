@@ -181,12 +181,15 @@ void Desktop::remove_output(wlr_output *output) noexcept try {
         if (const auto shown = windows_.state().output(record->second.id)->shown) {
             finish_opening(*shown);
         }
-        scene_.remove_output(output);
+        scene_.detach_output(output);
         if (!windows_.remove_output(record->second.id)) {
             failed_ = true;
         }
         outputs_.erase(record);
+        // The window list tells taskbars which windows left the output. They
+        // can only be told while its global exists.
         project();
+        scene_.remove_output(output);
     }
 } catch (...) {
     failed_ = true;
@@ -830,6 +833,11 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
             }
         }
         return 0;
+    case SEASIDE_WINDOW_METADATA_CHANGED:
+        if (metadata_ && entry && entry->mapped) {
+            metadata_(event.id);
+        }
+        return 0;
     case SEASIDE_WINDOW_FULLSCREEN_REQUESTED:
         if (drag_ && drag_->window == event.id) {
             discard_drag();
@@ -1130,6 +1138,28 @@ std::expected<bool, DesktopActionError> Desktop::focus_window(WindowId id) noexc
 } catch (...) {
     failed_ = true;
     return std::unexpected(DesktopActionError::invalid_state);
+}
+
+std::expected<bool, DesktopActionError> Desktop::set_window_maximized(WindowId id,
+                                                                      bool on) noexcept {
+    const auto *window = windows_.state().window(id);
+    if (window && window->mapped && windows_.window_flags(id).maximized == on) {
+        return false;
+    }
+    Action action{};
+    action.kind = ActionKind::toggle_window_maximize;
+    return dispatch(action, 0, id);
+}
+
+std::expected<bool, DesktopActionError> Desktop::set_window_fullscreen(WindowId id,
+                                                                       bool on) noexcept {
+    const auto *window = windows_.state().window(id);
+    if (window && window->mapped && windows_.window_flags(id).fullscreen == on) {
+        return false;
+    }
+    Action action{};
+    action.kind = ActionKind::toggle_window_fullscreen;
+    return dispatch(action, 0, id);
 }
 
 std::expected<bool, DesktopActionError>

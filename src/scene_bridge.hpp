@@ -82,6 +82,7 @@ enum seaside_scene_window_event_kind {
     SEASIDE_WINDOW_DESTROYED,
     SEASIDE_WINDOW_COMMITTED,
     SEASIDE_WINDOW_PARENT_CHANGED,
+    SEASIDE_WINDOW_METADATA_CHANGED,
     SEASIDE_WINDOW_MAXIMIZE_REQUESTED,
     SEASIDE_WINDOW_FULLSCREEN_REQUESTED,
     SEASIDE_WINDOW_ATTENTION_REQUESTED,
@@ -214,6 +215,9 @@ void seaside_scene_set_input_popup(struct seaside_scene_bridge *scene,
 bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_output *output);
 bool seaside_scene_place_output(struct seaside_scene_bridge *scene, struct wlr_output *output,
                                 int x, int y);
+/* Stops drawing the output but keeps its global, so clients can still be told
+ * what leaves it. Follow with seaside_scene_remove_output. */
+void seaside_scene_detach_output(struct seaside_scene_bridge *scene, struct wlr_output *output);
 void seaside_scene_remove_output(struct seaside_scene_bridge *scene, struct wlr_output *output);
 struct seaside_scene_snapshot seaside_scene_get_snapshot(const struct seaside_scene_bridge *scene);
 

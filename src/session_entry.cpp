@@ -21,6 +21,7 @@
 #include "trace.hpp"
 #include "tty_drm.hpp"
 #include "tty_input.hpp"
+#include "window_list.hpp"
 #include "wlroots_bridge.hpp"
 #include "work_queue.hpp"
 #include "workspace_launch.hpp"
@@ -355,7 +356,14 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 2}); queue)
             browser_queue_ = std::move(*queue);
         outputs_.on_adaptive_sync_changed([this] { publish(); });
+        window_list_ = seaside::WindowList::create(
+            server_.display(), desktop_, [this] { return ready_ && !stopping_ && !ipc_exiting_; });
+        if (!window_list_) {
+            return false;
+        }
+        desktop_.on_metadata([this](seaside::WindowId id) { window_list_->update_metadata(id); });
         desktop_.on_projection([this] {
+            window_list_->sync();
             if (automation_) {
                 automation_->projection_changed();
             }
@@ -1459,8 +1467,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             return false;
         }
         if (!idle_->add(output.handle)) {
-            capture_->remove_output(output.handle);
             desktop_.remove_output(output.handle);
+            capture_->remove_output(output.handle);
             return false;
         }
         return true;
@@ -1482,10 +1490,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         output_config_pending_ = !attaching_startup_;
         idle_->remove(output);
         outputs_.enabled(output, false);
+        // Capture also withdraws the output's global. Desktop goes first, so
+        // taskbars still learn which windows left the output.
+        desktop_.remove_output(output);
         if (capture_) {
             capture_->remove_output(output);
         }
-        desktop_.remove_output(output);
     }
 
     void output_observed(wlr_output *output, const char *connector, const char *identity,
@@ -1601,6 +1611,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::CursorChoice cursor_;
     std::optional<seaside::Config::Cursor> cursor_requested_;
     seaside::Desktop desktop_;
+    std::unique_ptr<seaside::WindowList> window_list_;
     std::optional<seaside::Automation> automation_;
     seaside::OutputConfig outputs_;
     seaside::SessionControl control_;

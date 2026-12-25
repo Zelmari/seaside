@@ -943,6 +943,21 @@ TEST(WindowManager, RestoresEachWorkspaceRangeAndFocusAfterHotplug) {
     EXPECT_TRUE(manager.state().valid());
 }
 
+TEST(WindowManager, ParentFollowsTheDialogUntilTheParentIsDestroyed) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("left", left, left));
+    const auto first = open_window(manager);
+    const auto second = open_window(manager);
+    const auto dialog = open_window(manager, first);
+    EXPECT_EQ(manager.parent(dialog), first);
+    EXPECT_EQ(manager.parent(first), std::nullopt);
+    EXPECT_EQ(manager.parent(9999), std::nullopt);
+    ASSERT_TRUE(manager.set_parent(dialog, second));
+    EXPECT_EQ(manager.parent(dialog), second);
+    ASSERT_TRUE(manager.destroy_window(second));
+    EXPECT_EQ(manager.parent(dialog), std::nullopt);
+}
+
 TEST(WindowManager, PrimaryChangeSwapsTheRangesWithoutChangingWindowHomes) {
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left));

@@ -462,8 +462,10 @@ config_foundation = static_library(
 )
 
 desktop_foundation = static_library(
-  'seaside-desktop-foundation', ['src/desktop.cpp', 'src/layout.cpp', 'src/window_manager.cpp'],
-  include_directories: include_directories('src'), install: false,
+  'seaside-desktop-foundation',
+  ['src/desktop.cpp', 'src/layout.cpp', 'src/window_list.cpp', 'src/window_manager.cpp'],
+  include_directories: include_directories('src'), dependencies: [wlroots, wayland_server],
+  install: false,
 )
 
 window_manager_tests = executable(
@@ -1001,6 +1003,25 @@ test('part8-adaptive-sync', adaptive_sync_tests, suite: ['integration', 'part8']
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '8', 'SEASIDE_REQUIREMENTS': '6.1,8.2,12.2b'},
 )
 
+if wlr_protocols.found()
+  window_list_xml = wlr_protocol_dir / 'wlr-foreign-toplevel-management-unstable-v1.xml'
+else
+  foreach source : private_wlroots.get_variable('seaside_notice_sources')
+    if fs.name(source) == 'wlr-foreign-toplevel-management-unstable-v1.xml'
+      window_list_xml = source
+    endif
+  endforeach
+endif
+window_list_client = custom_target(
+  'window-list-client-header', input: window_list_xml,
+  output: 'wlr-foreign-toplevel-management-unstable-v1-client-protocol.h',
+  command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+window_list_code = custom_target(
+  'window-list-private-code', input: window_list_xml,
+  output: 'wlr-foreign-toplevel-management-unstable-v1-protocol.c',
+  command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
 part4_fixture = executable(
   'seaside-part4-fixture',
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
@@ -1008,7 +1029,7 @@ part4_fixture = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
-   display_protocols['alpha-modifier-v1'],
+   display_protocols['alpha-modifier-v1'], window_list_client, window_list_code,
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -1040,7 +1061,7 @@ pointer_path_bench = executable(
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
-   display_protocols['alpha-modifier-v1'],
+   display_protocols['alpha-modifier-v1'], window_list_client, window_list_code,
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   cpp_args: ['-Wno-unused-function'],
@@ -1141,6 +1162,10 @@ test('part13-fullscreen-lock-cycle', part4_fixture, args: ['fullscreen-lock-cycl
 test('part13-window-stacking', part4_fixture, args: ['window-stacking'],
   suite: ['integration', 'part13'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,6.1,6.2,7.2'},
+)
+test('part13-window-list', part4_fixture, args: ['window-list'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,11'},
 )
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},

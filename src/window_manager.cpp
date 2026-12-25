@@ -657,6 +657,11 @@ bool WindowManager::destroy_window(WindowId id) {
     return true;
 }
 
+std::optional<WindowId> WindowManager::parent(WindowId id) const {
+    const auto found = windows_.find(id);
+    return found == windows_.end() ? std::nullopt : found->second.parent;
+}
+
 bool WindowManager::is_descendant(WindowId id, WindowId ancestor) const {
     auto position = windows_.find(id);
     while (position != windows_.end() && position->second.parent) {

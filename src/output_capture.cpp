@@ -635,6 +635,7 @@ static bool session_global_visible(const struct wl_client *client, const struct 
         strcmp(interface, "ext_output_image_capture_source_manager_v1") != 0 &&
         strcmp(interface, "ext_foreign_toplevel_image_capture_source_manager_v1") != 0 &&
         strcmp(interface, "ext_foreign_toplevel_list_v1") != 0 &&
+        strcmp(interface, "zwlr_foreign_toplevel_manager_v1") != 0 &&
         strcmp(interface, "zwlr_screencopy_manager_v1") != 0 &&
         strcmp(interface, "ext_data_control_manager_v1") != 0 &&
         strcmp(interface, "zwlr_data_control_manager_v1") != 0 &&
