@@ -40,6 +40,10 @@ void seaside_window_capture_cursor_changed(struct seaside_window_capture *captur
 /* The source a capture session would drive. Benchmarks use it directly. */
 struct wlr_ext_image_capture_source_v1 *
 seaside_window_capture_source(struct seaside_window_source *source);
+/* Makes a client's title or app ID safe to pass on: printable UTF-8 on one
+ * line, cut to fit. A null input gives an empty string. */
+enum { SEASIDE_WINDOW_TEXT_SIZE = 513 };
+void seaside_window_sanitize_text(char out[SEASIDE_WINDOW_TEXT_SIZE], const char *input);
 bool seaside_window_capture_client_ready(const struct seaside_window_capture *capture, pid_t pid,
                                          uid_t uid);
 

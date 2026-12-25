@@ -217,6 +217,10 @@ bool Scene::place_output(wlr_output *output, int x, int y) noexcept {
     return seaside_scene_place_output(bridge_.get(), output, x, y);
 }
 
+void Scene::detach_output(wlr_output *output) noexcept {
+    seaside_scene_detach_output(bridge_.get(), output);
+}
+
 void Scene::remove_output(wlr_output *output) noexcept {
     seaside_scene_remove_output(bridge_.get(), output);
 }

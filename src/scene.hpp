@@ -29,6 +29,8 @@ class Scene final {
 
     std::expected<void, SceneError> add_output(wlr_output *output) noexcept;
     bool place_output(wlr_output *output, int x, int y) noexcept;
+    // Stops drawing the output but keeps its global until remove_output.
+    void detach_output(wlr_output *output) noexcept;
     void remove_output(wlr_output *output) noexcept;
     // Attach once the compositor exists, before dispatching client surfaces.
     void watch_surfaces(wlr_compositor *compositor) noexcept;

@@ -180,6 +180,7 @@ struct scene_view {
     struct wl_listener request_move;
     struct wl_listener request_resize;
     struct wl_listener set_parent;
+    struct wl_listener set_title, set_app_id;
     struct seaside_scene_window_placement placement;
     struct window_projection projection;
     struct wlr_box source_clip;
@@ -1774,6 +1775,16 @@ static void view_set_parent(struct wl_listener *listener, void *data) noexcept {
     emit_window(view, SEASIDE_WINDOW_PARENT_CHANGED, false, false);
 }
 
+static void view_set_title(struct wl_listener *listener, void *) noexcept {
+    struct scene_view *view = wl_container_of(listener, view, set_title);
+    emit_window(view, SEASIDE_WINDOW_METADATA_CHANGED, false, false);
+}
+
+static void view_set_app_id(struct wl_listener *listener, void *) noexcept {
+    struct scene_view *view = wl_container_of(listener, view, set_app_id);
+    emit_window(view, SEASIDE_WINDOW_METADATA_CHANGED, false, false);
+}
+
 static void destroy_view(struct scene_view *view) {
     view->toplevel->base->data = nullptr;
     seaside_scene_blur_destroy(&view->blur);
@@ -1799,6 +1810,8 @@ static void destroy_view(struct scene_view *view) {
     wl_list_remove(&view->request_move.link);
     wl_list_remove(&view->request_resize.link);
     wl_list_remove(&view->set_parent.link);
+    wl_list_remove(&view->set_title.link);
+    wl_list_remove(&view->set_app_id.link);
     wl_list_remove(&view->link);
     if (view->id) {
         view->owner->views_by_id.erase(view->id);
@@ -1867,6 +1880,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     view->request_move.notify = view_request_move;
     view->request_resize.notify = view_request_resize;
     view->set_parent.notify = view_set_parent;
+    view->set_title.notify = view_set_title;
+    view->set_app_id.notify = view_set_app_id;
     wl_signal_add(&toplevel->base->surface->events.commit, &view->commit);
     wl_signal_add(&toplevel->base->surface->events.map, &view->map);
     wl_signal_add(&toplevel->base->surface->events.unmap, &view->unmap);
@@ -1876,6 +1891,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     wl_signal_add(&toplevel->events.request_move, &view->request_move);
     wl_signal_add(&toplevel->events.request_resize, &view->request_resize);
     wl_signal_add(&toplevel->events.set_parent, &view->set_parent);
+    wl_signal_add(&toplevel->events.set_title, &view->set_title);
+    wl_signal_add(&toplevel->events.set_app_id, &view->set_app_id);
     wl_list_insert(&scene->views, &view->link);
     view->id = emit_window(view, SEASIDE_WINDOW_CREATED, false, false);
     bool indexed = false;
@@ -3642,15 +3659,22 @@ void seaside::set_scene_appearance_observer(seaside_scene_bridge *scene,
     }
 }
 
-void seaside_scene_remove_output(struct seaside_scene_bridge *scene, struct wlr_output *output) {
+void seaside_scene_detach_output(struct seaside_scene_bridge *scene, struct wlr_output *output) {
     if (!scene || !scene->attached || !output) {
         return;
     }
     struct wlr_scene_output *viewport = wlr_scene_get_scene_output(scene->scene, output);
     if (viewport) {
         wlr_scene_output_destroy(viewport);
-        wlr_output_destroy_global(output);
     }
+}
+
+void seaside_scene_remove_output(struct seaside_scene_bridge *scene, struct wlr_output *output) {
+    if (!scene || !scene->attached || !output) {
+        return;
+    }
+    seaside_scene_detach_output(scene, output);
+    wlr_output_destroy_global(output);
 }
 
 void seaside_scene_set_window_handler(struct seaside_scene_bridge *scene,

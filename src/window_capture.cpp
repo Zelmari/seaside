@@ -826,18 +826,17 @@ void seaside_window_capture_destroy(struct seaside_window_capture *capture) {
     }
 }
 
-enum { FOREIGN_METADATA_MAX = 512 };
-
 struct foreign_metadata {
-    char title[FOREIGN_METADATA_MAX + 1];
-    char app_id[FOREIGN_METADATA_MAX + 1];
+    char title[SEASIDE_WINDOW_TEXT_SIZE];
+    char app_id[SEASIDE_WINDOW_TEXT_SIZE];
 };
 
-static void sanitize_metadata(char *out, const char *input) {
+void seaside_window_sanitize_text(char out[SEASIDE_WINDOW_TEXT_SIZE], const char *input) {
+    constexpr size_t limit = SEASIDE_WINDOW_TEXT_SIZE - 1;
     size_t used = 0;
     // xdpw's chooser uses one source per line. Keep client metadata printable
     // and valid UTF-8, with enough space for the compositor-owned identifier.
-    for (const char *cursor = input; cursor && *cursor && used < FOREIGN_METADATA_MAX;) {
+    for (const char *cursor = input; cursor && *cursor && used < limit;) {
         gunichar value = g_utf8_get_char_validated(cursor, -1);
         if (value == (gunichar)-1 || value == (gunichar)-2) {
             value = 0xfffd;
@@ -852,7 +851,7 @@ static void sanitize_metadata(char *out, const char *input) {
         }
         char encoded[6];
         const size_t size = (size_t)g_unichar_to_utf8(value, encoded);
-        if (size > FOREIGN_METADATA_MAX - used) {
+        if (size > limit - used) {
             break;
         }
         memcpy(out + used, encoded, size);
@@ -863,8 +862,8 @@ static void sanitize_metadata(char *out, const char *input) {
 
 static struct wlr_ext_foreign_toplevel_handle_v1_state
 foreign_state(const struct wlr_xdg_toplevel *toplevel, struct foreign_metadata *metadata) {
-    sanitize_metadata(metadata->title, toplevel->title);
-    sanitize_metadata(metadata->app_id, toplevel->app_id);
+    seaside_window_sanitize_text(metadata->title, toplevel->title);
+    seaside_window_sanitize_text(metadata->app_id, toplevel->app_id);
     return wlr_ext_foreign_toplevel_handle_v1_state{
         .title = metadata->title,
         .app_id = metadata->app_id,

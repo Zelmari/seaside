@@ -699,10 +699,11 @@ the first accepted save after a `config.error`.
 
 `launch --workspace` executes a standalone Wayland command with a dedicated
 connection and a private runtime directory. Use a command that opens a new
-native Wayland instance. Session D-Bus activation, X11, layer-shell, and
-privileged clipboard control are unavailable to that client. Ordinary
-clipboard requests require a serial from the app’s seat. Apps with their own
-instance-reuse mechanism need their app-specific isolated-instance options.
+native Wayland instance. Session D-Bus activation, X11, layer-shell, the
+[window list](#taskbars-and-docks), and privileged clipboard control are
+unavailable to that client. Ordinary clipboard requests require a serial from
+the app’s seat. Apps with their own instance-reuse mechanism need their
+app-specific isolated-instance options.
 Launch `foot` directly for a fresh terminal. `footclient` requires an existing
 server and can try a shared socket, so Seaside rejects it for scoped launches.
 The command returns the first mapped `window_id`. If the app closes its
@@ -737,8 +738,9 @@ asked for exclusive keyboard use.
 - **Input methods.** Native Wayland apps can compose text through a Wayland
   input method running in your session. Seaside accepts one input method per
   seat and withholds surrounding text in password, PIN, and sensitive fields.
-- **Clipboard.** Local Wayland clients running as your user can read and replace
-  clipboard and primary selections in the background. Use `wl-copy` and
+- **Clipboard.** Local Wayland clients running as your user, except
+  [sandboxed apps](#sandboxed-apps), can read and replace clipboard and primary
+  selections in the background. Use `wl-copy` and
   `wl-paste` for command-line transfers. Seaside can
   [keep a history](#keep-a-clipboard-history). A background X11 app can also
   exchange either selection with a Wayland app while your current window keeps
@@ -770,9 +772,60 @@ asked for exclusive keyboard use.
   copy the screenshot bindings from the [example config](config.example.toml).
 - **Panels.** External panels that use Wayland layer-shell can
   run alongside Seaside. Ordinary layers hide while an app is fullscreen on
-  that display and return afterward.
+  that display and return afterward. A panel can also
+  [list and control windows](#taskbars-and-docks).
 
 [Verified app and hardware coverage](support.md#tested-environments)
+
+### Taskbars and docks
+
+Taskbars and docks that use the wlroots window list protocol
+(`zwlr_foreign_toplevel_management_v1`) work in Seaside. For example, add
+Waybar's taskbar to `~/.config/waybar/config.jsonc`:
+
+```jsonc
+{
+  "modules-left": ["wlr/taskbar"],
+  "wlr/taskbar": {
+    "on-click": "activate",
+    "on-click-middle": "close",
+    "on-click-right": "fullscreen"
+  }
+}
+```
+
+- **What they see.** The title, app ID, monitor and parent window of every
+  mapped window, and whether it is active, maximized or fullscreen. A window on
+  a hidden workspace belongs to the monitor that owns the workspace, and a
+  scratchpad window to the primary monitor. Waybar shows only the windows of its
+  own monitor unless you set `"all-outputs": true`.
+- **What they can do.** Focus or close a window, and turn maximize and
+  fullscreen on or off. Focusing works like `seasidectl window focus`: it shows
+  the window's workspace or the scratchpad first if hidden. Seaside has no
+  minimized state and ignores minimize requests.
+- **Workspaces.** The protocol does not say which workspace a window is on. Use
+  `seasidectl windows` or the IPC for that.
+- **Who can use it.** Any program running as your user, except
+  [sandboxed apps](#sandboxed-apps) and apps started with
+  `seasidectl launch --workspace`.
+
+### Sandboxed apps
+
+Seaside recognises Flatpak apps, and any other sandbox that uses the Wayland
+security context protocol (`wp_security_context_v1`). There is nothing to set
+up.
+
+- **What they can do.** Show windows, take input, copy and paste, keep the
+  screen awake and ask for focus, like any other app.
+- **What they cannot do.** Record the screen or other windows, list or control
+  windows, read the clipboard in the background, add panels or overlays, or
+  type into other apps. Screen sharing goes through the desktop portal instead,
+  where you choose what to share.
+- **Limits.** Many Flatpak apps also have X11 access, which Seaside cannot
+  restrict. Over X11 they can watch other X11 apps and use the clipboard in the
+  background. `flatpak override --user --nosocket=x11 --nosocket=fallback-x11 APP`
+  turns that off for one app. A sandbox that hands the normal Wayland socket to its
+  app, such as a plain `bwrap` command, looks like any other program.
 
 ## Troubleshoot
 

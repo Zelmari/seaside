@@ -25,6 +25,7 @@ extern "C" {
 #include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_security_context_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/util/box.h>
 #include <wlr/util/transform.h>
@@ -616,26 +617,47 @@ constexpr std::string_view ordinary_globals[]{
     "zwp_text_input_manager_v3",
 };
 
+// A sandboxed app runs in the foreground like any other, so it also gets these.
+constexpr std::string_view sandboxed_globals[]{
+    "wp_alpha_modifier_v1",
+    "xdg_activation_v1",
+    "zwp_idle_inhibit_manager_v1",
+    "zwp_primary_selection_device_manager_v1",
+};
+
 std::span<const std::string_view> ordinary_app_globals() noexcept {
     return ordinary_globals;
 }
 
+std::span<const std::string_view> sandboxed_app_globals() noexcept {
+    return sandboxed_globals;
+}
+
 static bool session_global_visible(const struct wl_client *client, const struct wl_global *global,
                                    void *data) noexcept {
-    (void)data;
+    auto *sandboxes = static_cast<wlr_security_context_manager_v1 *>(data);
     if (const auto visible = AutomationSeatVisibility::visible(client, global)) {
         return *visible;
     }
     const char *interface = wl_global_get_interface(global)->name;
+    const auto listed = [&](std::span<const std::string_view> globals) {
+        return std::ranges::find(globals, std::string_view(interface)) != globals.end();
+    };
     if (workspace_client(client)) {
-        const auto allowed = ordinary_app_globals();
-        return std::ranges::find(allowed, std::string_view(interface)) != allowed.end();
+        return listed(ordinary_globals);
+    }
+    // List what a sandboxed app may use, not what it may not, so a protocol
+    // added later stays hidden until someone decides otherwise.
+    if (wlr_security_context_manager_v1_lookup_client(sandboxes, client)) {
+        return listed(ordinary_globals) || listed(sandboxed_globals);
     }
     if (strcmp(interface, "ext_image_copy_capture_manager_v1") != 0 &&
         strcmp(interface, "ext_output_image_capture_source_manager_v1") != 0 &&
         strcmp(interface, "ext_foreign_toplevel_image_capture_source_manager_v1") != 0 &&
         strcmp(interface, "ext_foreign_toplevel_list_v1") != 0 &&
+        strcmp(interface, "zwlr_foreign_toplevel_manager_v1") != 0 &&
         strcmp(interface, "zwlr_screencopy_manager_v1") != 0 &&
+        strcmp(interface, "wp_security_context_manager_v1") != 0 &&
         strcmp(interface, "ext_data_control_manager_v1") != 0 &&
         strcmp(interface, "zwlr_data_control_manager_v1") != 0 &&
         strcmp(interface, "zwp_input_method_manager_v2") != 0 &&
@@ -668,8 +690,6 @@ OutputCapture::create(wl_display *display) noexcept {
         return std::unexpected(OutputCaptureError::allocation);
     }
     capture->display = display;
-    // Privileged session protocols share the local session's UID boundary.
-    wl_display_set_global_filter(display, session_global_visible, nullptr);
     capture->display_destroy = {.listener = {.link = {}, .notify = on_display_destroy},
                                 .owner = capture.get()};
     capture->new_session.notify = on_new_session;
@@ -677,6 +697,14 @@ OutputCapture::create(wl_display *display) noexcept {
     wl_list_init(&capture->outputs);
     // Remove the new_session listener before wlroots destroys its manager.
     wl_display_add_destroy_listener(display, &capture->display_destroy.listener);
+    // Sandboxes such as Flatpak use this to mark the connections of their apps.
+    auto *sandboxes = wlr_security_context_manager_v1_create(display);
+    if (!sandboxes) {
+        return std::unexpected(OutputCaptureError::security_context_creation);
+    }
+    // Privileged session protocols share the local session's UID boundary, and
+    // stay hidden from sandboxed apps.
+    wl_display_set_global_filter(display, session_global_visible, sandboxes);
     // The layout and xdg-output manager share the display lifetime. Keeping
     // them alive through output removal also keeps existing client bindings.
     capture->layout = wlr_output_layout_create(display);

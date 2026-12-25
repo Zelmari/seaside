@@ -11,12 +11,15 @@
 #include "pointer-constraints-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
 #include "satellite.hpp"
+#include "security-context-v1-client-protocol.h"
 #include "server.hpp"
 #include "storage_fd.hpp"
 #include "test_directory.hpp"
 #include "tty_input.hpp"
 #include "viewporter-client-protocol.h"
+#include "window_list.hpp"
 #include "window_screenshot.hpp"
+#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "wlr_compat.hpp"
 #include "wlr_layer_shell_client_compat.hpp"
@@ -44,11 +47,13 @@
 #include <memory>
 #include <png.h>
 #include <poll.h>
+#include <set>
 #include <span>
 #include <spawn.h>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -62,6 +67,7 @@ extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_seat.h>
@@ -267,6 +273,8 @@ struct Client {
     unsigned seat_index = 1;
     std::vector<std::string> interfaces;
     std::map<std::string, std::uint32_t, std::less<>> versions;
+    std::uint32_t window_list_global = 0;
+    std::uint32_t sandbox_global = 0;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
     Configure pending;
@@ -471,7 +479,11 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
     auto &client = *static_cast<Client *>(data);
     client.interfaces.emplace_back(interface);
     client.versions[interface] = version;
-    if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
+    if (std::strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
+        client.window_list_global = name;
+    } else if (std::strcmp(interface, wp_security_context_manager_v1_interface.name) == 0) {
+        client.sandbox_global = name;
+    } else if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
         client.alpha_modifier = static_cast<wp_alpha_modifier_v1 *>(
             wl_registry_bind(registry, name, &wp_alpha_modifier_v1_interface, 1));
     } else if (std::strcmp(interface, wl_compositor_interface.name) == 0 && version >= 4) {
@@ -643,6 +655,11 @@ class Connection {
             return false;
         }
         return bind_globals(client);
+    }
+
+    bool connect_socket(Client &client, const std::filesystem::path &socket) {
+        client.display = wl_display_connect(socket.c_str());
+        return client.display && bind_globals(client);
     }
 
     bool connect_background(Client &client, seaside::WorkspaceId workspace,
@@ -5535,6 +5552,98 @@ bool run_workspace_globals(const Fixture &fixture) {
     return true;
 }
 
+// A sandbox hands its app a socket of its own, as Flatpak does.
+bool run_sandboxed_app(const Fixture &fixture) {
+    auto output = fixture.output();
+    auto capture = seaside::OutputCapture::create(fixture.display);
+    const auto list = seaside::WindowList::create(fixture.display, fixture.desktop);
+    REQUIRE(output && capture && list && wlr_idle_inhibit_v1_create(fixture.display));
+    REQUIRE(fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                capture->copy_manager()));
+    REQUIRE(fixture.desktop.add_output(part3_output_handle(output.get()), "left", output_bounds));
+    LayerSeat seat(fixture);
+    REQUIRE(seat.start(true));
+    Connection connection(fixture.display);
+    Client sandbox;
+    REQUIRE(connection.connect(sandbox) && sandbox.sandbox_global && sandbox.window_list_global);
+
+    const seaside::test::Directory temporary;
+    const auto path = temporary.path() / "wayland";
+    sockaddr_un address{.sun_family = AF_UNIX, .sun_path = {}};
+    REQUIRE(path.string().size() < sizeof(address.sun_path));
+    std::ranges::copy(path.string(), address.sun_path);
+    const int listening = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int alive[2];
+    REQUIRE(listening >= 0 && pipe2(alive, O_CLOEXEC) == 0);
+    REQUIRE(bind(listening, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0);
+    REQUIRE(listen(listening, 8) == 0);
+    auto *manager = static_cast<wp_security_context_manager_v1 *>(wl_registry_bind(
+        sandbox.registry, sandbox.sandbox_global, &wp_security_context_manager_v1_interface, 1));
+    auto *context = wp_security_context_manager_v1_create_listener(manager, listening, alive[0]);
+    wp_security_context_v1_set_sandbox_engine(context, "org.flatpak");
+    wp_security_context_v1_set_app_id(context, "org.example.App");
+    wp_security_context_v1_set_instance_id(context, "1");
+    wp_security_context_v1_commit(context);
+    wp_security_context_v1_destroy(context);
+    wp_security_context_manager_v1_destroy(manager);
+    REQUIRE(connection.roundtrip(sandbox));
+    close(listening);
+    close(alive[0]);
+
+    // The app is offered exactly the listed part of what the desktop has.
+    const auto allowed = [](std::string_view name) {
+        return std::ranges::contains(seaside::ordinary_app_globals(), name) ||
+               std::ranges::contains(seaside::sandboxed_app_globals(), name);
+    };
+    const auto restricted = [&](const Client &client) {
+        for (const auto &name : sandbox.interfaces) {
+            if (std::ranges::contains(client.interfaces, name) != allowed(name)) {
+                std::fprintf(stderr, "Wrong access to %s from a sandbox\n", name.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+    for (const std::string_view name :
+         {"zwlr_layer_shell_v1", "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
+          "zwlr_screencopy_manager_v1", "ext_image_copy_capture_manager_v1",
+          "ext_output_image_capture_source_manager_v1",
+          "ext_foreign_toplevel_image_capture_source_manager_v1", "ext_data_control_manager_v1",
+          "zwlr_data_control_manager_v1", "wp_security_context_manager_v1"}) {
+        REQUIRE(std::ranges::contains(sandbox.interfaces, name) && !allowed(name));
+    }
+    for (const auto name : seaside::sandboxed_app_globals()) {
+        REQUIRE(std::ranges::contains(sandbox.interfaces, name));
+    }
+    Client app;
+    REQUIRE(connection.connect_socket(app, path) && restricted(app));
+
+    // It still works as an ordinary app.
+    REQUIRE(connection.open(app));
+    REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
+    REQUIRE(fixture.desktop.keyboard_window());
+
+    // Knowing the number of a hidden global does not help.
+    for (const auto name : {sandbox.window_list_global, sandbox.sandbox_global}) {
+        Client curious;
+        REQUIRE(connection.connect_socket(curious, path) && restricted(curious));
+        auto *bound = static_cast<wl_proxy *>(wl_registry_bind(
+            curious.registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 1));
+        REQUIRE(!connection.roundtrip(curious));
+        REQUIRE(wl_display_get_error(curious.display) == EPROTO);
+        wl_proxy_destroy(bound);
+    }
+
+    // When the sandbox ends, nothing new connects and the app stays restricted.
+    close(alive[1]);
+    REQUIRE(connection.roundtrip(sandbox));
+    Client late, again;
+    REQUIRE(!connection.connect_socket(late, path));
+    REQUIRE(connection.connect_sibling(again, app) && restricted(again));
+    fixture.desktop.remove_output(part3_output_handle(output.get()));
+    return true;
+}
+
 bool run_background_acceptance(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -7070,6 +7179,660 @@ bool run_attention(const Fixture &fixture) {
     return true;
 }
 
+// Publishes the window list the way the session does.
+struct PublishedList {
+    explicit PublishedList(const Fixture &fixture)
+        : desktop(fixture.desktop),
+          list(seaside::WindowList::create(fixture.display, fixture.desktop,
+                                           [this] { return accepting; })) {
+        desktop.on_projection([this] {
+            ++projections;
+            list->sync();
+        });
+        desktop.on_metadata([this](WindowId id) { list->update_metadata(id); });
+    }
+    ~PublishedList() { clear(); }
+    PublishedList(const PublishedList &) = delete;
+    PublishedList &operator=(const PublishedList &) = delete;
+    void clear() {
+        desktop.on_projection({});
+        desktop.on_metadata({});
+        list.reset();
+    }
+
+    seaside::Desktop &desktop;
+    std::unique_ptr<seaside::WindowList> list;
+    unsigned projections = 0;
+    bool accepting = true;
+};
+
+// A taskbar that knows the desktop only through window list events.
+struct Taskbar {
+    struct Window {
+        zwlr_foreign_toplevel_handle_v1 *handle = nullptr;
+        std::string title, app_id;
+        std::set<wl_output *> outputs;
+        std::set<std::uint32_t> states;
+        zwlr_foreign_toplevel_handle_v1 *parent = nullptr;
+        unsigned titles = 0, app_ids = 0, dones = 0;
+        bool pending = true;
+        bool closed = false;
+
+        bool active() const {
+            return states.contains(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED);
+        }
+        bool maximized() const {
+            return states.contains(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED);
+        }
+        bool fullscreen() const {
+            return states.contains(ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN);
+        }
+    };
+
+    ~Taskbar() { release(); }
+
+    bool start(Connection &connection) { return connection.connect(client) && bind(client); }
+    bool bind(const Client &through) {
+        REQUIRE(through.window_list_global);
+        manager = static_cast<zwlr_foreign_toplevel_manager_v1 *>(
+            wl_registry_bind(through.registry, through.window_list_global,
+                             &zwlr_foreign_toplevel_manager_v1_interface, 3));
+        static const zwlr_foreign_toplevel_manager_v1_listener listener{
+            .toplevel = added, .finished = [](void *data, zwlr_foreign_toplevel_manager_v1 *) {
+                static_cast<Taskbar *>(data)->finished = true;
+            }};
+        zwlr_foreign_toplevel_manager_v1_add_listener(manager, &listener, this);
+        return true;
+    }
+    void release() {
+        for (const auto &window : windows) {
+            zwlr_foreign_toplevel_handle_v1_destroy(window->handle);
+        }
+        windows.clear();
+        if (manager) {
+            zwlr_foreign_toplevel_manager_v1_destroy(manager);
+            manager = nullptr;
+        }
+    }
+
+    std::size_t open() const {
+        return std::ranges::count(windows, false,
+                                  [](const auto &window) { return window->closed; });
+    }
+    std::size_t active() const {
+        return std::ranges::count_if(
+            windows, [](const auto &window) { return !window->closed && window->active(); });
+    }
+    const Window *find(std::string_view title) const {
+        const auto found = std::ranges::find_if(
+            windows, [&](const auto &window) { return !window->closed && window->title == title; });
+        return found == windows.end() ? nullptr : found->get();
+    }
+    zwlr_foreign_toplevel_handle_v1 *handle(std::string_view title) const {
+        const auto *window = find(title);
+        return window ? window->handle : nullptr;
+    }
+    bool settled() const {
+        return std::ranges::none_of(windows, [](const auto &window) { return window->pending; });
+    }
+
+    static Window &changed(void *data) {
+        auto &window = *static_cast<Window *>(data);
+        window.pending = true;
+        return window;
+    }
+    static void added(void *data, zwlr_foreign_toplevel_manager_v1 *,
+                      zwlr_foreign_toplevel_handle_v1 *handle) {
+        static const zwlr_foreign_toplevel_handle_v1_listener listener{
+            .title =
+                [](void *window, zwlr_foreign_toplevel_handle_v1 *, const char *title) {
+                    auto &listed = changed(window);
+                    listed.title = title;
+                    ++listed.titles;
+                },
+            .app_id =
+                [](void *window, zwlr_foreign_toplevel_handle_v1 *, const char *app_id) {
+                    auto &listed = changed(window);
+                    listed.app_id = app_id;
+                    ++listed.app_ids;
+                },
+            .output_enter = [](void *window, zwlr_foreign_toplevel_handle_v1 *,
+                               wl_output *output) { changed(window).outputs.insert(output); },
+            .output_leave = [](void *window, zwlr_foreign_toplevel_handle_v1 *,
+                               wl_output *output) { changed(window).outputs.erase(output); },
+            .state =
+                [](void *window, zwlr_foreign_toplevel_handle_v1 *, wl_array *states) {
+                    const auto *first = static_cast<const std::uint32_t *>(states->data);
+                    changed(window).states = {first, first + states->size / sizeof(*first)};
+                },
+            .done =
+                [](void *data, zwlr_foreign_toplevel_handle_v1 *) {
+                    auto &window = *static_cast<Window *>(data);
+                    window.pending = false;
+                    ++window.dones;
+                },
+            .closed =
+                [](void *data, zwlr_foreign_toplevel_handle_v1 *) {
+                    auto &window = *static_cast<Window *>(data);
+                    window.closed = true;
+                    window.pending = false;
+                },
+            .parent =
+                [](void *window, zwlr_foreign_toplevel_handle_v1 *,
+                   zwlr_foreign_toplevel_handle_v1 *parent) { changed(window).parent = parent; }};
+        auto &bar = *static_cast<Taskbar *>(data);
+        auto &window = *bar.windows.emplace_back(std::make_unique<Window>());
+        window.handle = handle;
+        zwlr_foreign_toplevel_handle_v1_add_listener(handle, &listener, &window);
+    }
+
+    Client client;
+    zwlr_foreign_toplevel_manager_v1 *manager = nullptr;
+    std::vector<std::unique_ptr<Window>> windows;
+    bool finished = false;
+};
+
+struct WindowListTest {
+    explicit WindowListTest(const Fixture &fixture)
+        : fixture(fixture), desktop(fixture.desktop), left(fixture.output()),
+          right(fixture.output()), seat(fixture), published(fixture), connection(fixture.display) {}
+
+    bool start() {
+        REQUIRE(left && right && published.list && seat.start());
+        REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
+        REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
+        return true;
+    }
+
+    // Maps a window on the focused workspace and returns it with the keyboard.
+    bool map(Client &client, WindowId &id, const char *title) {
+        REQUIRE(client.display || connection.connect(client));
+        REQUIRE(connection.open(client));
+        xdg_toplevel_set_title(client.toplevel, title);
+        xdg_toplevel_set_app_id(client.toplevel, "org.example.Window");
+        REQUIRE(connection.attach(client, ordinary_width, ordinary_height, true, red));
+        id = desktop.keyboard_window().value_or(0);
+        REQUIRE(id);
+        return true;
+    }
+
+    bool settle(Taskbar &bar) {
+        return connection.roundtrip(bar.client) && connection.roundtrip(bar.client) &&
+               bar.settled();
+    }
+
+    // The list has exactly the mapped windows, each with its current state.
+    bool agrees(const Taskbar &bar, std::span<const wlr_output *const> monitors) const {
+        const auto &windows = desktop.windows();
+        std::size_t mapped = 0;
+        for (const auto &[id, state] : windows.state().windows()) {
+            if (!state.mapped) {
+                continue;
+            }
+            ++mapped;
+            const auto title = [&](WindowId window) {
+                const char *text = fixture.scene.window_metadata(window).title;
+                return std::string_view(text ? text : "");
+            };
+            const auto *shown = bar.find(title(id));
+            if (!shown) {
+                return false;
+            }
+            const auto flags = windows.window_flags(id);
+            const auto parent = windows.parent(id);
+            const bool parent_listed = parent && windows.state().window(*parent)->mapped;
+            const auto *monitor = desktop.window_output_handle(id);
+            std::set<wl_output *> outputs;
+            for (std::size_t i = 0; i < monitors.size(); ++i) {
+                if (monitor && monitors[i] == monitor) {
+                    outputs.insert(bar.client.outputs[i]);
+                }
+            }
+            if (outputs.empty() != !monitor || shown->outputs != outputs ||
+                shown->active() != (desktop.keyboard_window() == id) ||
+                shown->maximized() != flags.maximized || shown->fullscreen() != flags.fullscreen ||
+                shown->parent != (parent_listed ? bar.handle(title(*parent)) : nullptr)) {
+                return false;
+            }
+        }
+        return bar.open() == mapped && bar.settled();
+    }
+    bool agrees(const Taskbar &bar) const {
+        const std::array<const wlr_output *, 2> monitors{part3_output_handle(left.get()),
+                                                         part3_output_handle(right.get())};
+        return agrees(bar, monitors);
+    }
+    bool start_bar(Taskbar &bar) { return bar.start(connection) && wait_agreement(bar); }
+    bool wait_agreement(Taskbar &bar) {
+        return connection.wait(bar.client, [&] { return agrees(bar); });
+    }
+
+    const Fixture &fixture;
+    seaside::Desktop &desktop;
+    Output left, right;
+    LayerSeat seat;
+    PublishedList published;
+    Connection connection;
+};
+
+bool run_window_list_details(const Fixture &fixture) {
+    WindowListTest test(fixture);
+    REQUIRE(test.start());
+    auto &desktop = test.desktop;
+    auto &connection = test.connection;
+    Client one, two, untitled;
+    WindowId one_id{}, two_id{}, untitled_id{};
+    REQUIRE(test.map(one, one_id, "one"));
+
+    // A new taskbar learns about existing windows, then about later ones.
+    Taskbar bar;
+    REQUIRE(test.start_bar(bar));
+    const auto *first = bar.find("one");
+    REQUIRE(first && first->app_id == "org.example.Window" && first->active() && first->dones &&
+            first->outputs == std::set{bar.client.outputs[0]});
+    REQUIRE(test.map(two, two_id, "two") && test.wait_agreement(bar));
+    REQUIRE(bar.open() == 2 && bar.active() == 1 && bar.find("two")->active());
+
+    // Titles arrive without waiting for a layout change.
+    const auto projections = test.published.projections;
+    const auto rename = [&](const std::string &title, std::string_view shown) {
+        xdg_toplevel_set_title(one.toplevel, title.c_str());
+        return connection.roundtrip(one) &&
+               connection.wait(bar.client, [&] { return first->title == shown && bar.settled(); });
+    };
+    const auto sent = [&] { return std::array{first->titles, first->app_ids}; };
+    REQUIRE((sent() == std::array{1U, 1U}));
+    REQUIRE(rename("renamed", "renamed") && (sent() == std::array{2U, 1U}));
+    xdg_toplevel_set_app_id(one.toplevel, "org.example.Renamed");
+    REQUIRE(connection.roundtrip(one));
+    REQUIRE(connection.wait(bar.client, [&] { return first->app_id == "org.example.Renamed"; }));
+    REQUIRE(test.settle(bar) && (sent() == std::array{2U, 2U}));
+    REQUIRE(rename("a\nb\x1b[31m\u2028caf\u00e9", "a b [31m caf\u00e9"));
+    REQUIRE(rename(std::string(3000, 'x'), std::string(512, 'x')));
+    // Only a visible difference is worth waking every taskbar for.
+    const auto before = sent();
+    const auto quiet = first->dones;
+    for (const std::size_t length : {3000, 2000}) {
+        xdg_toplevel_set_title(one.toplevel, std::string(length, 'x').c_str());
+        xdg_toplevel_set_app_id(one.toplevel, "org.example.Renamed");
+        REQUIRE(connection.roundtrip(one) && test.settle(bar));
+        REQUIRE(sent() == before && first->dones == quiet);
+    }
+    REQUIRE(rename(std::string(511, 'x') + "\u00e9", std::string(511, 'x')));
+    REQUIRE(test.published.projections == projections);
+    REQUIRE(rename("one", "one"));
+    const auto dones = first->dones;
+    REQUIRE(connection.attach(two, ordinary_width + 4, ordinary_height, true, green));
+    REQUIRE(test.settle(bar) && first->dones == dones);
+
+    REQUIRE(connection.connect(untitled) && connection.open(untitled));
+    REQUIRE(connection.attach(untitled, ordinary_width, ordinary_height));
+    untitled_id = desktop.keyboard_window().value_or(0);
+    REQUIRE(untitled_id && test.wait_agreement(bar) && bar.find("") && bar.open() == 3);
+    untitled.destroy_window();
+    REQUIRE(connection.roundtrip(untitled) && test.wait_agreement(bar) && bar.open() == 2);
+
+    // Only the window with the keyboard is active, so a panel can take it away.
+    REQUIRE(desktop.focus_window(one_id).value_or(false) && test.wait_agreement(bar));
+    REQUIRE(first->active() && bar.active() == 1);
+    {
+        Client panel;
+        REQUIRE(connection.connect(panel) && panel.layers);
+        Layer layer;
+        layer.create(panel, panel.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, 40, 10, 0);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            layer.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        zwlr_layer_surface_v1_add_listener(layer.role, &layer_listener, &layer);
+        wl_surface_commit(layer.surface);
+        REQUIRE(connection.wait(panel, [&] { return layer.serial != 0; }));
+        REQUIRE(connection.attach_layer(panel, layer, blue) && !desktop.keyboard_window());
+        REQUIRE(test.wait_agreement(bar) && bar.active() == 0);
+        layer.destroy();
+        REQUIRE(connection.roundtrip(panel));
+    }
+    REQUIRE(desktop.keyboard_window() == one_id && test.wait_agreement(bar) && first->active());
+
+    // Dialogs name their parent only while it is mapped.
+    Client dialog;
+    WindowId dialog_id{};
+    REQUIRE(connection.connect_sibling(dialog, one));
+    REQUIRE(connection.open(dialog));
+    xdg_toplevel_set_title(dialog.toplevel, "dialog");
+    xdg_toplevel_set_parent(dialog.toplevel, one.toplevel);
+    REQUIRE(connection.attach(dialog, ordinary_width, ordinary_height, true, blue));
+    dialog_id = desktop.keyboard_window().value_or(0);
+    REQUIRE(desktop.windows().parent(dialog_id) == one_id && test.wait_agreement(bar));
+    const auto *child = bar.find("dialog");
+    REQUIRE(child && child->parent == first->handle);
+    Taskbar late;
+    REQUIRE(test.start_bar(late) && late.find("dialog")->parent == late.handle("one"));
+    late.release();
+    xdg_toplevel_set_parent(dialog.toplevel, nullptr);
+    REQUIRE(connection.roundtrip(dialog) && test.wait_agreement(bar) && !child->parent);
+    xdg_toplevel_set_parent(dialog.toplevel, one.toplevel);
+    REQUIRE(connection.roundtrip(dialog) && test.wait_agreement(bar) && child->parent);
+
+    // Unmapping closes the handle for good. Mapping again makes a new one.
+    wl_surface_attach(one.surface, nullptr, 0, 0);
+    wl_surface_commit(one.surface);
+    REQUIRE(connection.roundtrip(one) && test.wait_agreement(bar));
+    REQUIRE(first->closed && !child->parent && bar.open() == 2);
+    auto *stale = first->handle;
+    zwlr_foreign_toplevel_handle_v1_activate(stale, bar.client.seat);
+    zwlr_foreign_toplevel_handle_v1_set_maximized(stale);
+    zwlr_foreign_toplevel_handle_v1_set_fullscreen(stale, bar.client.outputs[1]);
+    zwlr_foreign_toplevel_handle_v1_close(stale);
+    REQUIRE(test.settle(bar) && test.agrees(bar) && !one.close_requested);
+    REQUIRE(!desktop.windows().window_flags(one_id).maximized);
+    const auto unmapped = desktop.set_window_maximized(one_id, true);
+    REQUIRE(!unmapped && unmapped.error() == seaside::DesktopActionError::invalid_state);
+    const auto configures = one.configures;
+    wl_surface_commit(one.surface);
+    REQUIRE(connection.wait(one, [&] { return one.configures > configures; }));
+    REQUIRE(connection.attach(one, ordinary_width, ordinary_height, true, red));
+    REQUIRE(test.wait_agreement(bar) && bar.open() == 3 && bar.handle("one") != stale);
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+bool run_window_list_monitors(const Fixture &fixture) {
+    WindowListTest test(fixture);
+    REQUIRE(test.start());
+    auto &desktop = test.desktop;
+    auto &connection = test.connection;
+    Client one, two;
+    WindowId one_id{}, two_id{};
+    REQUIRE(test.map(one, one_id, "one") && test.map(two, two_id, "two"));
+    Taskbar bar;
+    REQUIRE(test.start_bar(bar));
+    const auto on = [&](std::string_view title, std::size_t monitor) {
+        const auto *window = bar.find(title);
+        return window && window->outputs == std::set{bar.client.outputs[monitor]};
+    };
+
+    // Hidden windows still belong to the monitor that owns their workspace.
+    REQUIRE(desktop.action(action(ActionKind::workspace, 2)));
+    REQUIRE(!desktop.windows().view(one_id).visible && test.wait_agreement(bar));
+    REQUIRE(on("one", 0) && on("two", 0) && bar.active() == 0);
+    REQUIRE(desktop.focus_window(two_id));
+    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 8)));
+    REQUIRE(test.wait_agreement(bar) && on("one", 0) && on("two", 1));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
+    REQUIRE(!desktop.windows().view(two_id).visible && test.wait_agreement(bar) && on("two", 1));
+
+    // Unplug and replug the right monitor, then both.
+    const auto unplug = [&](Output &output, std::size_t index) {
+        desktop.remove_output(part3_output_handle(output.get()));
+        const bool agreed = connection.wait(bar.client, [&] {
+            const std::array<const wlr_output *, 2> left_only{part3_output_handle(test.left.get()),
+                                                              nullptr};
+            return test.agrees(bar, index ? left_only : decltype(left_only){});
+        });
+        output.reset();
+        REQUIRE(agreed && test.settle(bar));
+        wl_output_destroy(std::exchange(bar.client.outputs[index], nullptr));
+        return true;
+    };
+    const auto plug = [&](Output &output, const char *id, WindowRect bounds) {
+        output = fixture.output();
+        REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), id, bounds));
+        return test.wait_agreement(bar);
+    };
+    REQUIRE(unplug(test.right, 1));
+    REQUIRE(plug(test.right, "right", {160, 0, 160, 90}) && on("one", 0) && on("two", 1));
+    REQUIRE(unplug(test.right, 1) && unplug(test.left, 0));
+    REQUIRE(bar.open() == 2 && bar.find("one")->outputs.empty() &&
+            bar.find("two")->outputs.empty());
+    REQUIRE(plug(test.left, "left", output_bounds));
+    REQUIRE(plug(test.right, "right", {160, 0, 160, 90}) && on("one", 0) && on("two", 1));
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+bool run_window_list_requests(const Fixture &fixture) {
+    WindowListTest test(fixture);
+    REQUIRE(test.start());
+    auto &desktop = test.desktop;
+    auto &connection = test.connection;
+    const auto &windows = desktop.windows();
+    const auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                           capture->copy_manager()));
+    Client hidden, remote, front;
+    WindowId hidden_id{}, remote_id{}, front_id{};
+    REQUIRE(desktop.action(action(ActionKind::workspace, 3)));
+    REQUIRE(test.map(hidden, hidden_id, "hidden"));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
+    REQUIRE(test.map(remote, remote_id, "remote"));
+    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(test.map(front, front_id, "front"));
+    Taskbar bar;
+    REQUIRE(test.start_bar(bar) && bar.open() == 3);
+    auto *seat = bar.client.seat;
+    REQUIRE(seat);
+    const auto activate = [&](std::string_view title) {
+        zwlr_foreign_toplevel_handle_v1_activate(bar.handle(title), seat);
+        return connection.roundtrip(bar.client) && test.wait_agreement(bar);
+    };
+
+    REQUIRE(activate("hidden") && desktop.keyboard_window() == hidden_id);
+    REQUIRE(windows.focused_workspace() == 3 && bar.find("hidden")->active());
+    REQUIRE(activate("remote") && desktop.keyboard_window() == remote_id);
+    REQUIRE(windows.focused_output() == "right" && windows.workspace_visible(3));
+    REQUIRE(activate("front") && desktop.keyboard_window() == front_id);
+    REQUIRE(!windows.view(hidden_id).visible);
+
+    // While the session refuses requests, the list still follows the desktop.
+    test.published.accepting = false;
+    auto *refused = bar.handle("hidden");
+    zwlr_foreign_toplevel_handle_v1_activate(refused, seat);
+    zwlr_foreign_toplevel_handle_v1_set_maximized(refused);
+    zwlr_foreign_toplevel_handle_v1_set_fullscreen(refused, nullptr);
+    zwlr_foreign_toplevel_handle_v1_close(refused);
+    REQUIRE(test.settle(bar) && connection.roundtrip(hidden) && test.agrees(bar));
+    REQUIRE(desktop.keyboard_window() == front_id && !hidden.close_requested);
+    REQUIRE(!windows.window_flags(hidden_id).maximized &&
+            !windows.window_flags(hidden_id).fullscreen);
+    xdg_toplevel_set_title(hidden.toplevel, "still listed");
+    REQUIRE(connection.roundtrip(hidden) && desktop.focus_window(hidden_id).value_or(false));
+    REQUIRE(test.wait_agreement(bar) && bar.find("still listed")->active());
+    xdg_toplevel_set_title(hidden.toplevel, "hidden");
+    REQUIRE(connection.roundtrip(hidden) && test.wait_agreement(bar));
+    test.published.accepting = true;
+    REQUIRE(activate("front") && desktop.keyboard_window() == front_id);
+
+    // On and off are absolute, so a repeated request changes nothing. Windows
+    // elsewhere change in place and leave the keyboard where it is.
+    struct Mode {
+        void (*on)(zwlr_foreign_toplevel_handle_v1 *);
+        void (*off)(zwlr_foreign_toplevel_handle_v1 *);
+        bool (Taskbar::Window::*shown)() const;
+        bool seaside::WindowFlags::*flag;
+    };
+    const Mode maximize{
+        [](auto *handle) { zwlr_foreign_toplevel_handle_v1_set_maximized(handle); },
+        [](auto *handle) { zwlr_foreign_toplevel_handle_v1_unset_maximized(handle); },
+        &Taskbar::Window::maximized, &seaside::WindowFlags::maximized};
+    const Mode fullscreen{
+        [](auto *handle) { zwlr_foreign_toplevel_handle_v1_set_fullscreen(handle, nullptr); },
+        [](auto *handle) { zwlr_foreign_toplevel_handle_v1_unset_fullscreen(handle); },
+        &Taskbar::Window::fullscreen, &seaside::WindowFlags::fullscreen};
+    for (const auto &mode : {maximize, fullscreen}) {
+        for (const auto &[title, id] :
+             {std::pair{"front", front_id}, std::pair{"remote", remote_id},
+              std::pair{"hidden", hidden_id}}) {
+            const auto *window = bar.find(title);
+            for (const bool enabled : {true, true, false, false}) {
+                const bool repeated = windows.window_flags(id).*mode.flag == enabled;
+                const auto placements = fixture.scene.snapshot().window_placements;
+                (enabled ? mode.on : mode.off)(window->handle);
+                REQUIRE(connection.roundtrip(bar.client) && test.wait_agreement(bar));
+                REQUIRE((window->*mode.shown)() == enabled);
+                REQUIRE(windows.window_flags(id).*mode.flag == enabled);
+                REQUIRE(!repeated || fixture.scene.snapshot().window_placements == placements);
+                REQUIRE(desktop.keyboard_window() == front_id && windows.focused_workspace() == 1);
+                REQUIRE(windows.workspace_visible(6) && !windows.workspace_visible(3));
+            }
+        }
+    }
+    REQUIRE(connection.wait(hidden, [&] { return !hidden.configured.fullscreen; }));
+
+    // Seaside has no minimize, and keeps a fullscreen window on its monitor.
+    const auto *shown = bar.find("front");
+    const auto dones = shown->dones;
+    zwlr_foreign_toplevel_handle_v1_set_minimized(shown->handle);
+    zwlr_foreign_toplevel_handle_v1_unset_minimized(shown->handle);
+    auto *button = wl_compositor_create_surface(bar.client.compositor);
+    zwlr_foreign_toplevel_handle_v1_set_rectangle(shown->handle, button, 1, 2, 3, 4);
+    wl_surface_destroy(button);
+    REQUIRE(test.settle(bar) && test.agrees(bar) && shown->dones == dones);
+    zwlr_foreign_toplevel_handle_v1_set_fullscreen(shown->handle, bar.client.outputs[1]);
+    REQUIRE(connection.roundtrip(bar.client) && test.wait_agreement(bar) && shown->fullscreen());
+    REQUIRE(windows.window_output(front_id) == "left");
+    zwlr_foreign_toplevel_handle_v1_unset_fullscreen(shown->handle);
+    REQUIRE(connection.roundtrip(bar.client) && test.wait_agreement(bar));
+
+    using Error = seaside::DesktopActionError;
+    const auto unknown = desktop.set_window_fullscreen(9999, true);
+    REQUIRE(!unknown && unknown.error() == Error::not_found);
+    REQUIRE(desktop.set_window_maximized(front_id, true) == true);
+    REQUIRE(desktop.set_window_maximized(front_id, true) == false);
+    REQUIRE(desktop.set_window_maximized(front_id, false) == true && test.wait_agreement(bar));
+
+    zwlr_foreign_toplevel_handle_v1_close(bar.handle("hidden"));
+    REQUIRE(connection.roundtrip(bar.client));
+    REQUIRE(connection.wait(hidden, [&] { return hidden.close_requested; }));
+    REQUIRE(!front.close_requested && !remote.close_requested && bar.open() == 3);
+    hidden.destroy_window();
+    REQUIRE(connection.roundtrip(hidden) && test.wait_agreement(bar) && bar.open() == 2);
+
+    // An automated app gets a private seat. It cannot use it to take the screen.
+    seaside::Automation automation(fixture.display, desktop, fixture.scene, {},
+                                   test.seat.input.get());
+    REQUIRE(desktop.action(action(ActionKind::workspace, 7)) && activate("front"));
+    REQUIRE(automation.request(42, "automation.open", {{"window_id", remote_id}}));
+    Client automated;
+    automated.seat_index = 2;
+    REQUIRE(connection.connect_sibling(automated, remote));
+    REQUIRE(automated.seat && automated.seat_globals == 2);
+    Taskbar inside;
+    REQUIRE(inside.bind(remote));
+    REQUIRE(connection.wait(remote, [&] { return inside.open() == 2 && inside.settled(); }));
+    zwlr_foreign_toplevel_handle_v1_activate(inside.handle("remote"), automated.seat);
+    REQUIRE(connection.roundtrip(remote) && desktop.keyboard_window() == front_id);
+    REQUIRE(!windows.view(remote_id).visible);
+    zwlr_foreign_toplevel_handle_v1_activate(inside.handle("remote"), remote.seat);
+    REQUIRE(connection.roundtrip(remote) && desktop.keyboard_window() == remote_id);
+    inside.release();
+    automation.disconnect(42);
+    REQUIRE(activate("front"));
+
+    // Taskbars list a window launched into a hidden workspace, but the app
+    // itself gets no window list.
+    auto launched = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
+    Client app;
+    REQUIRE(connection.connect_background(app, 4, [launched](auto result) { *launched = result; }));
+    REQUIRE(!app.window_list_global && connection.open(app));
+    xdg_toplevel_set_title(app.toplevel, "launched");
+    REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
+    REQUIRE(*launched && launched->value());
+    const auto app_id = *launched->value();
+    REQUIRE(test.wait_agreement(bar) && bar.open() == 3 && !bar.find("launched")->active());
+    REQUIRE(desktop.move_background_window(app_id, 9).value_or(false));
+    REQUIRE(test.wait_agreement(bar) &&
+            bar.find("launched")->outputs == std::set{bar.client.outputs[1]});
+    zwlr_foreign_toplevel_handle_v1_set_maximized(bar.handle("launched"));
+    REQUIRE(connection.roundtrip(bar.client) && test.wait_agreement(bar));
+    REQUIRE(bar.find("launched")->maximized() && desktop.keyboard_window() == front_id);
+    REQUIRE(connection.wait(app, [&] { return app.configured.maximized; }));
+    REQUIRE(!app.configured.activated);
+    REQUIRE(activate("launched") && desktop.keyboard_window() == app_id);
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+bool run_window_list_clients(const Fixture &fixture) {
+    WindowListTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    Client one, two;
+    WindowId one_id{}, two_id{};
+    REQUIRE(test.map(one, one_id, "one"));
+    Taskbar bar, stopping;
+    auto leaving = std::make_unique<Taskbar>();
+    REQUIRE(test.start_bar(bar) && test.start_bar(stopping) && test.start_bar(*leaving));
+
+    // A stopped taskbar hears about no new windows, and another can vanish
+    // with a request still in flight.
+    zwlr_foreign_toplevel_manager_v1_stop(stopping.manager);
+    REQUIRE(connection.wait(stopping.client, [&] { return stopping.finished; }));
+    zwlr_foreign_toplevel_handle_v1_set_maximized(leaving->handle("one"));
+    REQUIRE(wl_display_flush(leaving->client.display) >= 0);
+    leaving.reset();
+    REQUIRE(test.map(two, two_id, "two") && test.wait_agreement(bar));
+    REQUIRE(connection.roundtrip(stopping.client) && stopping.windows.size() == 1);
+
+    // Destroying the list closes every handle but leaves the client connected.
+    test.published.clear();
+    REQUIRE(connection.wait(bar.client, [&] { return bar.open() == 0; }));
+    zwlr_foreign_toplevel_handle_v1_close(bar.windows.front()->handle);
+    REQUIRE(connection.roundtrip(bar.client) && !one.close_requested);
+    one.destroy_window();
+    REQUIRE(connection.roundtrip(one) && connection.roundtrip(bar.client));
+    REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+// A neighbour that never redraws delays a new tile, but not for long.
+bool run_window_list_opening(const Fixture &fixture) {
+    WindowListTest test(fixture);
+    REQUIRE(test.start());
+    Client one, two;
+    WindowId one_id{};
+    REQUIRE(test.map(one, one_id, "one"));
+    Taskbar bar;
+    REQUIRE(test.start_bar(bar) && test.connection.connect(two) && test.connection.open(two));
+    xdg_toplevel_set_title(two.toplevel, "two");
+    REQUIRE(test.connection.attach(two, ordinary_width, ordinary_height));
+    REQUIRE(test.wait_agreement(bar) && bar.open() == 2);
+    return true;
+}
+
+bool run_window_list_after_display(const seaside::Config &config) {
+    auto server = seaside::Server::create();
+    REQUIRE(server && start_fixture_server(**server, false, nullptr));
+    auto *display = (*server)->display();
+    auto scene = seaside::Scene::create(display, (*server)->compositor());
+    REQUIRE(scene);
+    seaside::Desktop desktop(**scene, config);
+    const Fixture fixture{display,
+                          **scene,
+                          desktop,
+                          (*server)->backend(),
+                          (*server)->allocator(),
+                          (*server)->renderer()};
+    PublishedList published(fixture);
+    REQUIRE(published.list);
+    Client one;
+    Taskbar bar;
+    {
+        auto output = fixture.output();
+        REQUIRE(output);
+        REQUIRE(desktop.add_output(part3_output_handle(output.get()), "only", output_bounds));
+        Connection connection(display);
+        REQUIRE(connection.connect(one) && connection.open(one));
+        REQUIRE(connection.attach(one, ordinary_width, ordinary_height));
+        REQUIRE(bar.start(connection));
+        REQUIRE(connection.wait(bar.client, [&] { return bar.open() == 1 && bar.settled(); }));
+        desktop.remove_output(part3_output_handle(output.get()));
+    }
+    server->reset();
+    published.list->sync();
+    published.list->update_metadata(1);
+    return !desktop.failed();
+}
+
 bool run_binding_reload(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     const auto &windows = desktop.windows();
@@ -7247,6 +8010,9 @@ int main(int argc, char **argv) {
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
+    if (argc == 2 && scenario == "sandboxed-app") {
+        return run_fixture(config, run_sandboxed_app) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (argc == 2 && scenario == "titlebars") {
         return run_fixture(config, run_titlebars) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
@@ -7362,6 +8128,18 @@ int main(int argc, char **argv) {
     if (argc == 2 && scenario == "attention") {
         config.window.tiling = false;
         return run_fixture(config, run_attention) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "window-list") {
+        const auto tiled = config;
+        config.window.tiling = false;
+        return run_fixture(config, run_window_list_details) &&
+                       run_fixture(config, run_window_list_monitors) &&
+                       run_fixture(config, run_window_list_requests) &&
+                       run_fixture(config, run_window_list_clients) &&
+                       run_fixture(tiled, run_window_list_opening) &&
+                       run_window_list_after_display(config)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "binding-reload") {
         config.window.gaps_outer = 4;

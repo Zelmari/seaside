@@ -71,6 +71,7 @@ class WindowManager final {
     bool set_size_limits(WindowId id, int min_width, int min_height, int max_width, int max_height);
     WindowView view(WindowId id) const;
     WindowFlags window_flags(WindowId id) const;
+    std::optional<WindowId> parent(WindowId id) const;
     bool is_descendant(WindowId id, WindowId ancestor) const;
     WindowId transient_root(WindowId id) const;
 
