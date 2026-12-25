@@ -1,9 +1,15 @@
 #include "session_control.hpp"
 #include "trace.hpp"
+#include "wlr_compat.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+
+extern "C" {
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_security_context_v1.h>
+}
 
 namespace seaside {
 namespace {
@@ -274,7 +280,24 @@ IpcJson SessionControl::window_row(WindowId id, const WindowState &window) const
     row.update(window_metadata(id).json());
     const char *identifier = scene_.window_metadata(id).identifier;
     row["identifier"] = identifier ? Json(identifier) : Json(nullptr);
+    row["sandbox"] = window_sandbox(id);
     return row;
+}
+
+IpcJson SessionControl::window_sandbox(WindowId id) const {
+    auto *surface = scene_.window_surface(id);
+    const auto *sandbox = surface && sandboxes_
+                              ? wlr_security_context_manager_v1_lookup_client(
+                                    sandboxes_, wl_resource_get_client(surface->resource))
+                              : nullptr;
+    if (!sandbox) {
+        return nullptr;
+    }
+    // Set by the sandbox, not by the app inside it.
+    const auto text = [](const char *value) {
+        return value ? Json(bounded_utf8(value, 1024)) : Json(nullptr);
+    };
+    return {{"engine", text(sandbox->sandbox_engine)}, {"app_id", text(sandbox->app_id)}};
 }
 
 IpcJson SessionControl::windows() const {
