@@ -1672,6 +1672,11 @@ void TtyInput::set_auto_center_on_lock(bool enabled) noexcept {
     state_->auto_center_on_lock = enabled;
 }
 
+static void fail(TtyInputState *input) {
+    input->snapshot.failed = true;
+    input->observer->input_failed();
+}
+
 static void handle_new_input(struct wl_listener *listener, void *data) noexcept {
     TtyInputState *input = wl_container_of(listener, input, new_input);
     auto *base = static_cast<wlr_input_device *>(data);
@@ -1680,7 +1685,7 @@ static void handle_new_input(struct wl_listener *listener, void *data) noexcept 
     }
     struct tty_device *device = new (std::nothrow) tty_device{};
     if (!device) {
-        input->snapshot.failed = true;
+        fail(input);
         return;
     }
     device->input = input;
@@ -1688,7 +1693,7 @@ static void handle_new_input(struct wl_listener *listener, void *data) noexcept 
         device->keyboard = wlr_keyboard_from_input_device(base);
         if (!wlr_keyboard_set_keymap(device->keyboard, input->group->keyboard.keymap) ||
             !wlr_keyboard_group_add_keyboard(input->group, device->keyboard)) {
-            input->snapshot.failed = true;
+            fail(input);
             delete device;
             return;
         }

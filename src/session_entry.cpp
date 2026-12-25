@@ -427,6 +427,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         return outcome_;
     }
 
+    void input_failed() noexcept override { update_.set_soon(); }
+
     void input_activity(bool) noexcept override {
         if (!idle_ || stopping_ || ipc_exiting_) {
             return;
