@@ -439,6 +439,10 @@ seaside_scene_size_limits Scene::window_size_limits(std::uint64_t id) noexcept {
     return seaside_scene_window_size_limits(bridge_.get(), id);
 }
 
+void Scene::publish_window_text(std::uint64_t id) noexcept {
+    seaside_scene_publish_window_text(bridge_.get(), id);
+}
+
 seaside_scene_window_metadata Scene::window_metadata(std::uint64_t id) noexcept {
     return seaside_scene_get_window_metadata(bridge_.get(), id);
 }

@@ -659,6 +659,13 @@ std::uint64_t Desktop::on_window(void *self, const seaside_scene_window_event *e
     }
 }
 
+void Desktop::publish_metadata(WindowId id) {
+    scene_.publish_window_text(id);
+    if (metadata_) {
+        metadata_(id);
+    }
+}
+
 std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
     const auto parent = event.parent ? std::optional{event.parent} : std::nullopt;
     const auto launch = workspace_client(event.client);
@@ -730,6 +737,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         }
         presented_.erase(event.id);
         fitting_.erase(event.id);
+        metadata_limiter_.forget(event.id);
         if (event.kind == SEASIDE_WINDOW_DESTROYED) {
             windows_.destroy_window(event.id);
         } else {
@@ -839,8 +847,8 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
         }
         return 0;
     case SEASIDE_WINDOW_METADATA_CHANGED:
-        if (metadata_ && entry && entry->mapped) {
-            metadata_(event.id);
+        if (entry && entry->mapped) {
+            metadata_limiter_.changed(scene_.event_loop(), event.id);
         }
         return 0;
     case SEASIDE_WINDOW_FULLSCREEN_REQUESTED:

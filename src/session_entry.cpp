@@ -364,7 +364,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (!window_list_ || !workspace_list_) {
             return false;
         }
-        desktop_.on_metadata([this](seaside::WindowId id) { window_list_->update_metadata(id); });
+        desktop_.on_metadata([this](seaside::WindowId id) {
+            window_list_->update_metadata(id);
+            if (ipc_ && !stopping_) {
+                control_.publish_metadata(*ipc_, id);
+            }
+        });
         desktop_.on_projection([this] {
             window_list_->sync();
             workspace_list_->sync();
@@ -679,6 +684,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     IpcResult request(std::string_view method, const IpcJson &params) {
         const bool ending = ipc_exiting_ || stopping_;
+        if (method == "query.version") {
+            return seaside::ipc::version_info(SEASIDE_BUILD_VERSION, SEASIDE_BUILD_REVISION);
+        }
         if (method == "query.window_icon") {
             return control_.window_icon(params.at("window_id").get<seaside::WindowId>());
         }

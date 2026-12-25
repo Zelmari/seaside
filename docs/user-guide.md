@@ -531,6 +531,7 @@ prints a JSON response. An error response includes a code and message.
 | Command | What it does |
 |---|---|
 | `seasidectl status` | Check readiness, active layout and tiling, and the last error |
+| `seasidectl version` | Show the running Seaside's version and the IPC methods and events it supports |
 | `seasidectl bindings` | List active shortcuts and actions from the current configuration |
 | `seasidectl outputs` | List displays, selectors, modes, power state, and capabilities |
 | `seasidectl outputs --focused-connector` | Print only the active monitor's connector name, such as `DP-1`, for scripts |
@@ -560,6 +561,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl keybind set Super+N 'night_light toggle'` | Save and apply a shortcut. Use `keybind unset CHORD` to remove it or `keybind reset` for defaults. |
 | `seasidectl debug render` | Show rendering, presentation, and trace status |
 | `seasidectl events` | Print live events until interrupted with Ctrl+C |
+| `seasidectl events window.focused workspace.changed` | Print only the events you name |
 | `seasidectl exit` | End the session and return to the console |
 | `seasidectl --help` | List the available CLI forms |
 

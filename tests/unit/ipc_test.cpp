@@ -486,6 +486,65 @@ TEST_F(IpcFixture, QueuesSubscriptionReplyBeforeEventsAndTracksSnapshotWatermark
     EXPECT_EQ(receive(fd)["seq"], 2);
 }
 
+TEST_F(IpcFixture, ListenersHearOnlyTheEventsTheyChose) {
+    const auto subscribe = [this](int fd, std::uint64_t id, IpcJson params) {
+        send_all(fd, request(id, "events.subscribe", std::move(params)));
+        return receive(fd);
+    };
+    const int some = connect_to();
+    const int all = connect_to();
+    ASSERT_GE(some, 0);
+    ASSERT_GE(all, 0);
+    const auto reply =
+        subscribe(some, 1, {{"events", {"window.focused", "output.changed", "window.focused"}}});
+    EXPECT_EQ(reply["result"], (IpcJson{{"subscribed", true}}));
+    ASSERT_EQ(subscribe(all, 1, IpcJson::object())["ok"], true);
+
+    // Skipped events still count, so a listener sees gaps in seq.
+    server->event("workspace.changed", {{"workspace_id", 1}});
+    server->event("window.focused", {{"window_id", 7}});
+    server->event("window.changed", {{"window_id", 7}});
+    server->event("output.changed", {{"output_id", 1}});
+    for (const auto &[name, seq] : {std::pair{"window.focused", 2}, {"output.changed", 4}}) {
+        const auto event = receive(some);
+        EXPECT_EQ(event["event"], name);
+        EXPECT_EQ(event["seq"], seq);
+    }
+    for (int seq = 1; seq <= 4; ++seq) {
+        EXPECT_EQ(receive(all)["seq"], seq);
+    }
+
+    // The latest choice replaces the earlier one. A rejected one changes nothing.
+    EXPECT_EQ(subscribe(some, 2, {{"events", {"window.changed"}}})["ok"], true);
+    EXPECT_EQ(subscribe(some, 3, {{"events", {"window.focussed"}}})["ok"], false);
+    server->event("window.focused", {{"window_id", 8}});
+    server->event("window.changed", {{"window_id", 8}});
+    EXPECT_EQ(receive(some)["event"], "window.changed");
+    EXPECT_EQ(subscribe(some, 4, IpcJson::object())["ok"], true);
+    server->event("window.focused", {{"window_id", 9}});
+    EXPECT_EQ(receive(some)["data"]["window_id"], 9);
+}
+
+TEST_F(IpcFixture, OnlyListenersThatWantAnEventPayForIt) {
+    const int fd = connect_to();
+    ASSERT_GE(fd, 0);
+    send_all(fd, request(1, "events.subscribe", {{"events", {"window.focused"}}}));
+    ASSERT_EQ(receive(fd)["ok"], true);
+    // Neither a burst that would fill its queue nor an event too large to send
+    // disconnects a listener that skips them.
+    for (int count = 0; count < 1000; ++count) {
+        server->event("workspace.changed", {{"workspace_id", 3}});
+    }
+    server->event("config.error", {{"message", std::string(ipc::record_limit, 'x')}});
+    server->event("window.focused", {{"window_id", 7}});
+    EXPECT_EQ(receive(fd)["seq"], 1002);
+    // It also stays connected with nothing left to send and nothing more to say.
+    ASSERT_EQ(shutdown(fd, SHUT_WR), 0);
+    ASSERT_EQ(wl_event_loop_dispatch(loop, 1), 0);
+    server->event("window.focused", {{"window_id", 8}});
+    EXPECT_EQ(receive(fd)["seq"], 1003);
+}
+
 TEST_F(IpcFixture, HalfClosedSubscriberReceivesLaterEventsAfterQuietPeriod) {
     const int fd = connect_to();
     ASSERT_GE(fd, 0);
@@ -548,6 +607,48 @@ TEST(IpcProtocol, ListedParametersMatchWhatRequestsAccept) {
         EXPECT_FALSE(accepted(method, {{"unlisted", 1}}));
     }
     EXPECT_TRUE(ipc::method_parameters("query.absent").empty());
+}
+
+TEST(IpcProtocol, VersionListsEverythingAClientCanUse) {
+    const auto info = ipc::version_info("2.3.0", "abc123");
+    EXPECT_EQ(info["version"], "2.3.0");
+    EXPECT_EQ(info["revision"], "abc123");
+    EXPECT_EQ(info["protocol"], 1);
+    EXPECT_EQ(info["methods"].size(), ipc::method_names().size());
+    EXPECT_EQ(info["events"].size(), ipc::event_names().size());
+    const auto lists = [&](const char *kind, std::string_view name) {
+        return std::ranges::contains(info[kind], IpcJson(name));
+    };
+    EXPECT_TRUE(lists("methods", "query.version") && lists("methods", "events.subscribe"));
+    EXPECT_TRUE(lists("events", "window.mapped") && !lists("events", "window.maped"));
+    EXPECT_FALSE(ipc::validate_request(ipc::parse_record(request(1, "query.version"))));
+}
+
+TEST(IpcProtocol, EventChoicesNameTheMistake) {
+    const auto check = [](IpcJson events) {
+        return ipc::validate_request(
+            ipc::parse_record(request(1, "events.subscribe", {{"events", std::move(events)}})));
+    };
+    for (const auto name : ipc::event_names()) {
+        EXPECT_FALSE(check({name})) << name;
+    }
+    EXPECT_FALSE(check(ipc::event_names()));
+    for (const auto &wrong :
+         {IpcJson::array(), IpcJson(nullptr), IpcJson("window.mapped"), IpcJson(7),
+          IpcJson::array({"window.mapped", 7}), IpcJson::object({{"window.mapped", true}})}) {
+        const auto error = check(wrong);
+        ASSERT_TRUE(error) << wrong;
+        EXPECT_EQ(error->code, "invalid_args");
+        EXPECT_NE(error->message.find("at least one event name"), std::string::npos);
+    }
+    for (const auto *unknown : {"window.maped", "window", "", "*", "Window.mapped"}) {
+        const auto error = check({"window.mapped", unknown});
+        ASSERT_TRUE(error) << unknown;
+        EXPECT_EQ(error->code, "invalid_args");
+        EXPECT_TRUE(error->message.starts_with("Unknown event " + IpcJson(unknown).dump()))
+            << error->message;
+        EXPECT_NE(error->message.find("window.mapped, window.unmapped"), std::string::npos);
+    }
 }
 
 TEST(IpcProtocol, AdaptiveSyncSettingAcceptsModesAndToggle) {

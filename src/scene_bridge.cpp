@@ -31,6 +31,7 @@
 #include <time.h>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <wayland-server-core.h>
 #include <xf86drm.h>
@@ -160,6 +161,7 @@ struct scene_view {
     struct wlr_xdg_toplevel *toplevel;
     struct wlr_xdg_toplevel_icon_v1 *pending_icon;
     std::string icon_name, icon_png_base64;
+    uint64_t icon_revision;
     bool icon_dirty;
     struct wlr_xdg_toplevel_decoration_v1 *decoration;
     struct wl_listener request_decoration, decoration_destroy;
@@ -1632,8 +1634,8 @@ static void apply_icon(struct scene_view *view) noexcept {
         return;
     }
     view->icon_dirty = false;
-    view->icon_name.clear();
-    view->icon_png_base64.clear();
+    const auto old_name = std::exchange(view->icon_name, {});
+    const auto old_png = std::exchange(view->icon_png_base64, {});
     struct wlr_xdg_toplevel_icon_v1 *icon = view->pending_icon;
     if (icon) {
         try {
@@ -1648,6 +1650,10 @@ static void apply_icon(struct scene_view *view) noexcept {
         }
         wlr_xdg_toplevel_icon_v1_unref(icon);
         view->pending_icon = nullptr;
+    }
+    if (view->icon_name != old_name || view->icon_png_base64 != old_png) {
+        ++view->icon_revision;
+        emit_window(view, SEASIDE_WINDOW_METADATA_CHANGED, false, false);
     }
 }
 
@@ -4106,7 +4112,14 @@ seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t i
         .title = view->toplevel->title,
         .icon_name = view->icon_name.empty() ? nullptr : view->icon_name.c_str(),
         .icon_png_base64 = view->icon_png_base64.empty() ? nullptr : view->icon_png_base64.c_str(),
+        .icon_revision = view->icon_revision,
     };
+}
+
+void seaside_scene_publish_window_text(struct seaside_scene_bridge *scene, uint64_t id) {
+    if (struct scene_view *view = find_view(scene, id)) {
+        seaside_window_capture_update_text(view->capture);
+    }
 }
 
 static struct scene_view *node_view(struct seaside_scene_bridge *scene,

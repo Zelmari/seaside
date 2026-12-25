@@ -26,7 +26,8 @@ using Command = std::pair<std::string_view, IpcJson>;
 
 constexpr auto connection_timeout = std::chrono::seconds(5);
 constexpr std::string_view usage =
-    "Usage: seasidectl status|bindings|outputs|workspaces|windows|exit|events\n"
+    "Usage: seasidectl status|version|bindings|outputs|workspaces|windows|exit\n"
+    "       seasidectl events [NAME ...]\n"
     "       seasidectl outputs --focused-connector\n"
     "       seasidectl focus [left|right|up|down]\n"
     "       seasidectl workspace ID\n"
@@ -163,10 +164,15 @@ std::optional<Command> command(Args args) {
         return {};
     }
     constexpr std::pair<std::string_view, std::string_view> simple[]{
-        {"status", "query.status"},     {"bindings", "query.bindings"},
-        {"outputs", "query.outputs"},   {"workspaces", "query.workspaces"},
-        {"windows", "query.windows"},   {"focus", "query.focus"},
-        {"events", "events.subscribe"}, {"exit", "action.exit"},
+        {"status", "query.status"},
+        {"version", "query.version"},
+        {"bindings", "query.bindings"},
+        {"outputs", "query.outputs"},
+        {"workspaces", "query.workspaces"},
+        {"windows", "query.windows"},
+        {"focus", "query.focus"},
+        {"events", "events.subscribe"},
+        {"exit", "action.exit"},
         {"settings", "query.settings"},
     };
     const std::string_view group = args[0];
@@ -189,6 +195,13 @@ std::optional<Command> command(Args args) {
     }
     if (group == "window") {
         return window_command(args.subspan(1));
+    }
+    if (group == "events") {
+        auto names = IpcJson::array();
+        for (const auto *name : args.subspan(1)) {
+            names.push_back(name);
+        }
+        return Command{"events.subscribe", {{"events", std::move(names)}}};
     }
     if (group == "settings")
         return settings_command(args.subspan(1));
