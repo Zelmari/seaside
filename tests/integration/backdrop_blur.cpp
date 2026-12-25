@@ -818,6 +818,13 @@ bool run_idle(const Fixture &fixture) {
     REQUIRE(paint_argb(client, hidden.surface, 40, 32, solid(0xff000000 | blue)));
     REQUIRE(stage.connection.wait(client, [&] { return (tint() >> 16) < (tint() & 0xff); }));
     REQUIRE(stage.idle());
+
+    // The same after the monitor refused a frame and its repetition.
+    part8_reject_next_frame(screen.output(), 2);
+    REQUIRE(stage.idle() && screen.output()->needs_frame);
+    REQUIRE(paint_argb(client, hidden.surface, 40, 32, solid(0xff000000 | red)));
+    REQUIRE(stage.connection.wait(client, [&] { return (tint() >> 16) > (tint() & 0xff); }));
+    REQUIRE(stage.idle() && !screen.output()->needs_frame);
     ext_background_effect_surface_v1_destroy(blur);
     return true;
 }

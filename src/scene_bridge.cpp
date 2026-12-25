@@ -357,9 +357,10 @@ static void check_blur(void *data) noexcept {
     scene->blur_check = nullptr;
     struct scene_output *output;
     wl_list_for_each(output, &scene->outputs, link) {
-        // A frame that is already due brings the blur up to date by itself.
+        // A frame that is due brings the blur up to date by itself. Ask for it
+        // again, because nothing else does after the monitor refused it twice.
         struct wlr_output *handle = output->viewport->output;
-        if (handle->enabled && !handle->needs_frame && blur_outdated(output)) {
+        if (handle->enabled && (handle->needs_frame || blur_outdated(output))) {
             wlr_output_schedule_frame(handle);
         }
     }
