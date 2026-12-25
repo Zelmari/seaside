@@ -116,7 +116,8 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'unstable/xdg-decoration/xdg-decoration-unstable-v1',
                     'staging/alpha-modifier/alpha-modifier-v1',
                     'staging/security-context/security-context-v1',
-                    'staging/ext-workspace/ext-workspace-v1']
+                    'staging/ext-workspace/ext-workspace-v1',
+                    'staging/xdg-toplevel-icon/xdg-toplevel-icon-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
   header = custom_target(
@@ -1037,13 +1038,14 @@ window_list_code = custom_target(
 part4_fixture = executable(
   'seaside-part4-fixture',
   ['tests/integration/part4.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   'src/output_config.cpp', 'src/session_control.cpp',
    capture_source_client, capture_copy_client, capture_copy_code, legacy_capture_client,
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
    display_protocols['ext-workspace-v1'], window_list_client, window_list_code,
-   foreign_toplevel_client,
+   foreign_toplevel_client, display_protocols['xdg-toplevel-icon-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
@@ -1051,7 +1053,7 @@ part4_fixture = executable(
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
               '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
-              automation_foundation, ipc_foundation, session_foundation], install: false,
+              automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
 test('part4-headless-desktop', part4_fixture, suite: ['integration', 'part4'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '2.2,4,5,12.2b'},
@@ -1071,13 +1073,14 @@ benchmark('fullscreen-transition', fullscreen_transition_bench, timeout: 60)
 pointer_path_bench = executable(
   'seaside-bench-pointer-path',
   ['tests/bench/pointer_path_bench.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   'src/output_config.cpp', 'src/session_control.cpp',
    capture_source_client, capture_copy_client, capture_copy_code, legacy_capture_client,
    xdg_shell_client_header, xdg_shell_private_code, activation_client_header, activation_private_code,
    layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
    display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
    display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
    display_protocols['ext-workspace-v1'], window_list_client, window_list_code,
-   foreign_toplevel_client,
+   foreign_toplevel_client, display_protocols['xdg-toplevel-icon-v1'],
    seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
   include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
   cpp_args: ['-Wno-unused-function'],
@@ -1086,7 +1089,7 @@ pointer_path_bench = executable(
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
               '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
-              automation_foundation, ipc_foundation, session_foundation], install: false,
+              automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
 benchmark('pointer-path', pointer_path_bench, timeout: 60)
 projection_sync_model = shared_library('seaside-projection-sync-model',
@@ -1187,6 +1190,10 @@ test('part13-workspace-list', part4_fixture, args: ['workspace-list'],
   suite: ['integration', 'part13'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,4.4,11'},
 )
+test('part13-socket-windows', part4_fixture, args: ['socket-windows'],
+  suite: ['integration', 'part13'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.1,10,11'},
+)
 test('part13-sandboxed-app', part4_fixture, args: ['sandboxed-app'],
   suite: ['integration', 'part13'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '4.4,11'},
@@ -1223,10 +1230,9 @@ executable('seaside-frame-pacing-client',
    display_protocols['presentation-time']],
   dependencies: wayland_client, install: false,
 )
-wayland_input_protocols = [xdg_shell_client_header, xdg_shell_private_code]
+wayland_input_protocols = [xdg_shell_client_header, xdg_shell_private_code, display_protocols['xdg-toplevel-icon-v1']]
 foreach protocol : [
   'unstable/text-input/text-input-unstable-v3',
-  'staging/xdg-toplevel-icon/xdg-toplevel-icon-v1',
   'tests/protocols/input-method-unstable-v2',
   'tests/protocols/virtual-keyboard-unstable-v1',
 ]
