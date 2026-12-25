@@ -1,6 +1,7 @@
 #include "alpha-modifier-v1-client-protocol.h"
 #include "automation.hpp"
 #include "desktop.hpp"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include "ext-workspace-v1-client-protocol.h"
@@ -14,6 +15,7 @@
 #include "satellite.hpp"
 #include "security-context-v1-client-protocol.h"
 #include "server.hpp"
+#include "session_control.hpp"
 #include "storage_fd.hpp"
 #include "test_directory.hpp"
 #include "tty_input.hpp"
@@ -30,6 +32,7 @@
 #include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include "xdg-toplevel-icon-v1-client-protocol.h"
 
 #include <algorithm>
 #include <array>
@@ -277,6 +280,8 @@ struct Client {
     std::map<std::string, std::uint32_t, std::less<>> versions;
     std::uint32_t window_list_global = 0;
     std::uint32_t workspace_list_global = 0;
+    std::uint32_t capture_list_global = 0;
+    std::uint32_t icon_global = 0;
     std::uint32_t sandbox_global = 0;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
@@ -486,6 +491,10 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
         client.window_list_global = name;
     } else if (std::strcmp(interface, ext_workspace_manager_v1_interface.name) == 0) {
         client.workspace_list_global = name;
+    } else if (std::strcmp(interface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
+        client.capture_list_global = name;
+    } else if (std::strcmp(interface, xdg_toplevel_icon_manager_v1_interface.name) == 0) {
+        client.icon_global = name;
     } else if (std::strcmp(interface, wp_security_context_manager_v1_interface.name) == 0) {
         client.sandbox_global = name;
     } else if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
@@ -7992,6 +8001,279 @@ bool run_window_list_opening(const Fixture &fixture) {
     return true;
 }
 
+// Follows one window in the list that thumbnails use.
+struct CaptureList {
+    ~CaptureList() {
+        if (handle) {
+            ext_foreign_toplevel_handle_v1_destroy(handle);
+        }
+        if (list) {
+            ext_foreign_toplevel_list_v1_destroy(list);
+        }
+    }
+    void bind(const Client &client) {
+        static const ext_foreign_toplevel_handle_v1_listener window_listener{
+            .closed = [](void *, ext_foreign_toplevel_handle_v1 *) {},
+            .done = [](void *, ext_foreign_toplevel_handle_v1 *) {},
+            .title =
+                [](void *data, ext_foreign_toplevel_handle_v1 *, const char *title) {
+                    auto &self = *static_cast<CaptureList *>(data);
+                    self.title = title;
+                    ++self.titles;
+                },
+            .app_id = [](void *data, ext_foreign_toplevel_handle_v1 *,
+                         const char *app_id) { static_cast<CaptureList *>(data)->app_id = app_id; },
+            .identifier = [](void *, ext_foreign_toplevel_handle_v1 *, const char *) {}};
+        static const ext_foreign_toplevel_list_v1_listener listener{
+            .toplevel =
+                [](void *data, ext_foreign_toplevel_list_v1 *,
+                   ext_foreign_toplevel_handle_v1 *handle) {
+                    static_cast<CaptureList *>(data)->handle = handle;
+                    ext_foreign_toplevel_handle_v1_add_listener(handle, &window_listener, data);
+                },
+            .finished = [](void *, ext_foreign_toplevel_list_v1 *) {}};
+        list = static_cast<ext_foreign_toplevel_list_v1 *>(
+            wl_registry_bind(client.registry, client.capture_list_global,
+                             &ext_foreign_toplevel_list_v1_interface, 1));
+        ext_foreign_toplevel_list_v1_add_listener(list, &listener, this);
+    }
+
+    ext_foreign_toplevel_list_v1 *list = nullptr;
+    ext_foreign_toplevel_handle_v1 *handle = nullptr;
+    std::string title, app_id;
+    unsigned titles = 0;
+};
+
+// A window that rewrites its title without pause must not flood its listeners.
+bool run_window_list_titles(const Fixture &fixture) {
+    WindowListTest test(fixture);
+    REQUIRE(test.start());
+    const auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                           capture->copy_manager()));
+    auto &connection = test.connection;
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, "first"));
+    Taskbar bar;
+    REQUIRE(test.start_bar(bar) && bar.client.capture_list_global);
+    CaptureList thumbnails;
+    thumbnails.bind(bar.client);
+    REQUIRE(connection.wait(bar.client, [&] { return thumbnails.title == "first"; }));
+    const auto &shown = *bar.windows.front();
+
+    // One change arrives without waiting for a timer.
+    xdg_toplevel_set_title(window.toplevel, "second");
+    REQUIRE(connection.roundtrip(window) && test.settle(bar));
+    REQUIRE(shown.title == "second" && thumbnails.title == "second");
+
+    using Clock = std::chrono::steady_clock;
+    const auto before = shown.titles;
+    const auto thumbnails_before = thumbnails.titles;
+    const auto start = Clock::now();
+    unsigned changes = 0;
+    while (Clock::now() - start < std::chrono::milliseconds(350)) {
+        for (unsigned i = 0; i < 50; ++i) {
+            xdg_toplevel_set_title(window.toplevel, std::to_string(++changes).c_str());
+        }
+        REQUIRE(connection.roundtrip(window) && connection.roundtrip(bar.client));
+    }
+    xdg_toplevel_set_title(window.toplevel, "last");
+    xdg_toplevel_set_app_id(window.toplevel, "org.example.Last");
+    REQUIRE(connection.roundtrip(window));
+    REQUIRE(connection.wait(bar.client, [&] {
+        return shown.title == "last" && shown.app_id == "org.example.Last" &&
+               thumbnails.title == "last" && thumbnails.app_id == "org.example.Last";
+    }));
+    const auto passed = Clock::now() - start;
+    const auto limit = static_cast<unsigned>(passed / seaside::UpdateLimiter::interval) + 1;
+    REQUIRE(changes > 100 && shown.titles - before <= limit && shown.titles - before >= 3);
+    REQUIRE(thumbnails.titles - thumbnails_before <= limit);
+
+    // A waiting change does not outlive its window.
+    xdg_toplevel_set_title(window.toplevel, "late");
+    window.destroy_window();
+    REQUIRE(connection.roundtrip(window));
+    REQUIRE(connection.wait(bar.client, [&] { return bar.open() == 0; }));
+    REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
+// The session's socket on a desktop whose monitors are not configured.
+struct SocketTest : WindowListTest {
+    struct NoOutputs final : seaside::DrmOutputControl {
+        seaside::DrmOutputDescription describe_output(wlr_output &) const override { return {}; }
+        bool output_status(wlr_output &, seaside::DrmOutputStatus &) override { return false; }
+        bool select_mode(wlr_output &, seaside::DrmOutputSettings &) const override {
+            return false;
+        }
+        bool check_settings(wlr_output &, const seaside::DrmOutputSettings &) const override {
+            return false;
+        }
+        bool apply_settings(wlr_output &, const seaside::DrmOutputSettings &) override {
+            return false;
+        }
+        void set_direct_scanout(wlr_output &, bool) override {}
+        void reject_unrestorable(wlr_output &) override {}
+        void reconcile_cursor() override {}
+    };
+
+    explicit SocketTest(const Fixture &fixture)
+        : WindowListTest(fixture), outputs(drm, desktop), control(fixture.scene, desktop, outputs) {
+    }
+    ~SocketTest() {
+        published.clear();
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+
+    bool start() {
+        REQUIRE(WindowListTest::start());
+        REQUIRE(setenv("XDG_RUNTIME_DIR", runtime.path().c_str(), 1) == 0);
+        auto created = seaside::IpcServer::create(
+            fixture.scene.event_loop(), "wayland-0",
+            [](std::string_view, const seaside::IpcJson &) -> seaside::IpcResult {
+                return std::unexpected(seaside::IpcError{"unknown_method", "Unexpected query"});
+            },
+            [] {});
+        REQUIRE(created);
+        ipc = std::move(*created);
+        desktop.on_projection([this] { control.publish(*ipc); });
+        desktop.on_metadata([this](WindowId id) { control.publish_metadata(*ipc, id); });
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        sockaddr_un address{.sun_family = AF_UNIX, .sun_path = {}};
+        REQUIRE(ipc->path().size() < sizeof(address.sun_path));
+        std::ranges::copy(ipc->path(), address.sun_path);
+        REQUIRE(connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0);
+        constexpr std::string_view subscribe =
+            "{\"v\":1,\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
+        REQUIRE(send(fd, subscribe.data(), subscribe.size(), MSG_NOSIGNAL) ==
+                static_cast<ssize_t>(subscribe.size()));
+        return wait([&] { return received.size() == 1 && received.front()["ok"] == true; });
+    }
+
+    // Runs the session until the condition holds. Events collect in received.
+    bool wait(const std::function<bool()> &condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!condition()) {
+            wl_display_flush_clients(fixture.display);
+            if (std::chrono::steady_clock::now() > deadline ||
+                wl_event_loop_dispatch(fixture.scene.event_loop(), 5) < 0) {
+                return false;
+            }
+            std::array<char, 4096> bytes;
+            for (ssize_t size; (size = recv(fd, bytes.data(), bytes.size(), 0)) > 0;) {
+                unread.append(bytes.data(), static_cast<std::size_t>(size));
+            }
+            for (std::size_t end; (end = unread.find('\n')) != std::string::npos;) {
+                received.push_back(seaside::IpcJson::parse(unread.substr(0, end)));
+                unread.erase(0, end + 1);
+            }
+        }
+        return true;
+    }
+    // The data of every event with this name since the last clear.
+    std::vector<seaside::IpcJson> events(std::string_view name) const {
+        std::vector<seaside::IpcJson> found;
+        for (const auto &record : received) {
+            if (record.value("event", "") == name) {
+                found.push_back(record.at("data"));
+            }
+        }
+        return found;
+    }
+    bool wait_event(std::string_view name) {
+        return wait([&] { return !events(name).empty(); });
+    }
+    seaside::IpcJson row(WindowId id) const {
+        for (auto &window : control.windows()) {
+            if (window.at("id") == id) {
+                return window;
+            }
+        }
+        return nullptr;
+    }
+
+    const seaside::test::Directory runtime;
+    NoOutputs drm;
+    seaside::OutputConfig outputs;
+    seaside::SessionControl control;
+    std::unique_ptr<seaside::IpcServer> ipc;
+    int fd = -1;
+    std::string unread;
+    std::vector<seaside::IpcJson> received;
+};
+
+bool run_socket_metadata(const Fixture &fixture) {
+    SocketTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, "first") && test.wait_event("window.mapped"));
+    REQUIRE(test.events("window.metadata_changed").empty() && window.icon_global);
+    const auto expect = [&](const seaside::IpcJson &expected) {
+        REQUIRE(test.wait_event("window.metadata_changed"));
+        const auto events = test.events("window.metadata_changed");
+        REQUIRE(events.size() == 1 && events.front() == expected);
+        auto row = test.row(id);
+        for (const auto &[key, value] : expected.items()) {
+            REQUIRE(row.at(key == "window_id" ? "id" : key) == value);
+        }
+        test.received.clear();
+        return true;
+    };
+    seaside::IpcJson expected{{"window_id", id},
+                              {"title", "second"},
+                              {"app_id", "org.example.Window"},
+                              {"icon_name", nullptr},
+                              {"has_icon_bitmap", false}};
+    test.received.clear();
+    xdg_toplevel_set_title(window.toplevel, "second");
+    REQUIRE(connection.roundtrip(window) && expect(expected));
+
+    // Changes close together arrive as one event.
+    xdg_toplevel_set_title(window.toplevel, "third");
+    xdg_toplevel_set_app_id(window.toplevel, "org.example.Other");
+    expected["title"] = "third";
+    expected["app_id"] = "org.example.Other";
+    REQUIRE(connection.roundtrip(window) && expect(expected));
+
+    // An icon counts from the next commit. Setting the same one again is no change.
+    auto *icons = static_cast<xdg_toplevel_icon_manager_v1 *>(wl_registry_bind(
+        window.registry, window.icon_global, &xdg_toplevel_icon_manager_v1_interface, 1));
+    const auto set_icon = [&](const char *name) {
+        auto *icon = xdg_toplevel_icon_manager_v1_create_icon(icons);
+        xdg_toplevel_icon_v1_set_name(icon, name);
+        xdg_toplevel_icon_manager_v1_set_icon(icons, window.toplevel, icon);
+        xdg_toplevel_icon_v1_destroy(icon);
+        wl_surface_commit(window.surface);
+        return connection.roundtrip(window);
+    };
+    expected["icon_name"] = "folder";
+    REQUIRE(set_icon("folder") && expect(expected));
+    REQUIRE(set_icon("folder"));
+    xdg_toplevel_set_title(window.toplevel, "third");
+    REQUIRE(connection.roundtrip(window));
+    const auto quiet = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    REQUIRE(test.wait([&] { return std::chrono::steady_clock::now() > quiet; }));
+    REQUIRE(test.events("window.metadata_changed").empty());
+    xdg_toplevel_icon_manager_v1_destroy(icons);
+
+    // Nothing follows the window's own end.
+    xdg_toplevel_set_title(window.toplevel, "fourth");
+    REQUIRE(connection.roundtrip(window) && test.wait_event("window.metadata_changed"));
+    xdg_toplevel_set_title(window.toplevel, "late");
+    window.destroy_window();
+    REQUIRE(connection.roundtrip(window) && test.wait_event("window.destroyed"));
+    REQUIRE(test.wait(
+        [&] { return std::chrono::steady_clock::now() > quiet + std::chrono::milliseconds(300); }));
+    REQUIRE(test.received.back().at("event") != "window.metadata_changed");
+    REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
 bool run_window_list_after_display(const seaside::Config &config) {
     auto server = seaside::Server::create();
     REQUIRE(server && start_fixture_server(**server, false, nullptr));
@@ -8622,6 +8904,7 @@ int main(int argc, char **argv) {
                        run_fixture(config, run_window_list_requests) &&
                        run_fixture(config, run_window_list_clients) &&
                        run_fixture(tiled, run_window_list_opening) &&
+                       run_fixture(config, run_window_list_titles) &&
                        run_window_list_after_display(config)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
@@ -8634,6 +8917,10 @@ int main(int argc, char **argv) {
                        run_fixture(config, run_workspace_list_clients)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "socket-windows") {
+        config.window.tiling = false;
+        return run_fixture(config, run_socket_metadata) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "binding-reload") {
         config.window.gaps_outer = 4;

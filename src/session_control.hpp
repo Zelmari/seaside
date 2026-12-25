@@ -30,7 +30,11 @@ class SessionControl {
     IpcResult query(std::string_view method, const LiveConfig &config, Trace &trace,
                     std::string_view path, std::string_view phase, const IpcJson &last_error);
     IpcResult window_icon(WindowId id) const;
+    // Window rows, as query.windows returns them.
+    IpcJson windows() const;
     void publish(IpcServer &ipc);
+    // Sends a new title, app ID or icon of a window that publish() announced.
+    void publish_metadata(IpcServer &ipc, WindowId id);
     void set_renderer(const char *renderer) noexcept { renderer_ = renderer; }
 
   private:
@@ -60,6 +64,17 @@ class SessionControl {
         IpcJson json() const;
     };
 
+    struct WindowMetadata {
+        std::string title;
+        std::string app_id;
+        std::optional<std::string> icon_name;
+        bool has_icon_bitmap;
+        std::uint64_t icon_revision;
+
+        bool operator==(const WindowMetadata &) const = default;
+        IpcJson json() const;
+    };
+
     struct OutputState {
         WindowRect geometry;
         int refresh_millihz;
@@ -82,7 +97,7 @@ class SessionControl {
     IpcJson focus() const;
     IpcJson workspaces() const;
     IpcJson scratchpad() const;
-    IpcJson windows() const;
+    IpcJson window_row(WindowId id, const WindowState &window) const;
     IpcJson output_rows() const;
     IpcJson night_light(const ConfigTransaction &config) const;
     IpcJson adaptive_sync(const ConfigTransaction &config) const;
@@ -90,12 +105,15 @@ class SessionControl {
     IpcJson diagnostics(Trace &trace) const;
     FocusState focus_state() const;
     WorkspaceState workspace_state(WorkspaceId id) const;
+    WindowMetadata window_metadata(WindowId id) const;
 
     Scene &scene_;
     Desktop &desktop_;
     OutputConfig &outputs_;
     const char *renderer_ = nullptr;
     std::map<WindowId, PublishedWindow> published_windows_;
+    // Mapped windows only.
+    std::map<WindowId, WindowMetadata> published_metadata_;
     std::map<WorkspaceId, WorkspaceState> published_workspaces_;
     std::map<OutputId, PublishedOutput> published_outputs_;
     FocusState published_focus_;
