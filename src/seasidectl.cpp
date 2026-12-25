@@ -26,7 +26,7 @@ using Command = std::pair<std::string_view, IpcJson>;
 
 constexpr auto connection_timeout = std::chrono::seconds(5);
 constexpr std::string_view usage =
-    "Usage: seasidectl status|bindings|outputs|workspaces|windows|exit\n"
+    "Usage: seasidectl status|version|bindings|outputs|workspaces|windows|exit\n"
     "       seasidectl events [NAME ...]\n"
     "       seasidectl outputs --focused-connector\n"
     "       seasidectl focus [left|right|up|down]\n"
@@ -164,10 +164,15 @@ std::optional<Command> command(Args args) {
         return {};
     }
     constexpr std::pair<std::string_view, std::string_view> simple[]{
-        {"status", "query.status"},     {"bindings", "query.bindings"},
-        {"outputs", "query.outputs"},   {"workspaces", "query.workspaces"},
-        {"windows", "query.windows"},   {"focus", "query.focus"},
-        {"events", "events.subscribe"}, {"exit", "action.exit"},
+        {"status", "query.status"},
+        {"version", "query.version"},
+        {"bindings", "query.bindings"},
+        {"outputs", "query.outputs"},
+        {"workspaces", "query.workspaces"},
+        {"windows", "query.windows"},
+        {"focus", "query.focus"},
+        {"events", "events.subscribe"},
+        {"exit", "action.exit"},
         {"settings", "query.settings"},
     };
     const std::string_view group = args[0];

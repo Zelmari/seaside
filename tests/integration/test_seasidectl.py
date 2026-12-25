@@ -115,6 +115,7 @@ def main():
     binary = sys.argv[1]
     commands = [
         (["status"], "query.status", {}),
+        (["version"], "query.version", {}),
         (["bindings"], "query.bindings", {}),
         (["outputs"], "query.outputs", {}),
         (["workspaces"], "query.workspaces", {}),
