@@ -931,6 +931,11 @@ static void cancel_seat_drag(struct wlr_seat *seat) {
         wlr_data_source_destroy(drag->source);
     } else {
         wlr_seat_pointer_end_grab(seat);
+        // A menu that opened during the drag has taken its grab, so ending the
+        // grab leaves the drag behind. It would swallow every later click.
+        if (seat->drag == drag) {
+            drag->pointer_grab.interface->cancel(&drag->pointer_grab);
+        }
     }
 }
 
@@ -1358,6 +1363,9 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) noex
     if (button < KEY_CNT && device->suppressed_buttons[button]) {
         device->suppressed_buttons[button] = pressed;
         return;
+    }
+    if (seat->drag && seat->pointer_state.grab != &seat->drag->pointer_grab) {
+        cancel_seat_drag(seat);
     }
     if (seat->drag && (pressed || device != input->pointer_grab_device)) {
         if (pressed && button < KEY_CNT) {
