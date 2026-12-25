@@ -8,6 +8,7 @@
 #include "popup_grab.hpp"
 #include "popup_scene.hpp"
 #include "scene_blur.hpp"
+#include "scene_blur_gles.hpp"
 #include "window_capture.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
@@ -3059,6 +3060,11 @@ static bool commit_frame(struct scene_output *view) {
         if (implicit_output && built) {
             built = fence_implicit_output(&state);
         }
+    }
+    if (built && locked && state.buffer && !state.wait_timeline) {
+        // Until its drawing is done, the buffer can still hold an old picture
+        // of the desktop, and not every driver waits for that by itself.
+        built = seaside_blur_finish_gles(output->renderer);
     }
     // An undamaged frame shows nothing new, so tearing it gains nothing.
     const bool damaged =

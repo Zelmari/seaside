@@ -12,9 +12,9 @@ struct wlr_texture;
 bool seaside_blur_filter_gles(wlr_texture *texture, int radius, int passes, uint32_t *pixels);
 // True if this renderer can wait for a client's explicit sync point.
 bool seaside_blur_waits_gles(wlr_renderer *renderer);
-// Waits until nothing drawn so far still reads a client's buffer. Does nothing
-// with another renderer.
-void seaside_blur_finish_gles(wlr_renderer *renderer);
+// Waits until everything drawn so far is done. False if it can't tell. Does
+// nothing with another renderer.
+bool seaside_blur_finish_gles(wlr_renderer *renderer);
 #else
 inline bool seaside_blur_filter_gles(wlr_texture *, int, int, uint32_t *) {
     return false;
@@ -22,5 +22,7 @@ inline bool seaside_blur_filter_gles(wlr_texture *, int, int, uint32_t *) {
 inline bool seaside_blur_waits_gles(wlr_renderer *) {
     return false;
 }
-inline void seaside_blur_finish_gles(wlr_renderer *) {}
+inline bool seaside_blur_finish_gles(wlr_renderer *) {
+    return true;
+}
 #endif

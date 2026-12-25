@@ -1336,7 +1336,8 @@ session_lock_test = executable(
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
   link_args: ['-Wl,--wrap=wl_event_source_timer_update',
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
-              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip', '-Wl,--wrap=wlr_scene_rect_create'],
+              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip', '-Wl,--wrap=wlr_scene_rect_create',
+              '-Wl,--wrap=_Z24seaside_blur_finish_glesP12wlr_renderer'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )

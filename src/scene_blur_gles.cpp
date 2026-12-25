@@ -238,11 +238,13 @@ bool seaside_blur_waits_gles(wlr_renderer *renderer) {
     return wlr_renderer_is_gles2(renderer) && renderer->features.timeline;
 }
 
-void seaside_blur_finish_gles(wlr_renderer *renderer) {
-    if (wlr_renderer_is_gles2(renderer)) {
-        const CurrentContext context(renderer);
-        if (context.current) {
-            glFinish();
-        }
+bool seaside_blur_finish_gles(wlr_renderer *renderer) {
+    if (!wlr_renderer_is_gles2(renderer)) {
+        return true;
     }
+    const CurrentContext context(renderer);
+    if (context.current) {
+        glFinish();
+    }
+    return context.current;
 }

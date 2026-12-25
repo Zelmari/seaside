@@ -22,6 +22,9 @@ extern "C" {
 #include <wlr/types/wlr_buffer.h>
 }
 
+bool finish_drawing(wlr_renderer *renderer) asm(
+    "__wrap__Z24seaside_blur_finish_glesP12wlr_renderer");
+
 namespace {
 
 constexpr std::uint32_t lock_color = 0x224466;
@@ -39,6 +42,19 @@ bool abandoned_color(std::uint32_t rgb) {
     };
     return near(rgb >> 16, 64) && near(rgb >> 8, 13) && near(rgb, 13);
 }
+
+// Set when the compositor waits for its drawing, and cleared by the next frame.
+bool drawing_done = false;
+
+} // namespace
+
+bool finish_drawing(wlr_renderer *) {
+    // These tests draw without OpenGL, which is done at once.
+    drawing_done = true;
+    return true;
+}
+
+namespace {
 
 // Looks at every pixel that is sent to one monitor.
 struct Watch {
@@ -93,6 +109,9 @@ struct Watch {
         if (!client) {
             wlr_texture_destroy(texture);
         }
+        if (std::exchange(drawing_done, false)) {
+            finished = buffer;
+        }
         last.clear();
         for (const auto pixel : pixels) {
             last.insert(pixel & 0xffffff);
@@ -111,6 +130,14 @@ struct Watch {
             ++leaks;
             print("Frame shown while locked");
         }
+#if WLR_HAS_GLES2_RENDERER
+        // A finished picture may be shown again. wlroots clears the buffers of
+        // a monitor that is being switched on by itself.
+        if (buffer != finished && !(event.state->committed & WLR_OUTPUT_STATE_ENABLED)) {
+            ++leaks;
+            print("Frame shown before it was drawn");
+        }
+#endif
     }
     void print(const char *text) const {
         std::fprintf(stderr, "%s: %s:", text, output ? output->name : "gone");
@@ -124,6 +151,7 @@ struct Watch {
 
     wlr_output *output;
     std::set<std::uint32_t> last;
+    const wlr_buffer *finished = nullptr;
     std::uint32_t first = 0;
     unsigned frames = 0, shown = 0, leaks = 0;
     bool armed = false;
