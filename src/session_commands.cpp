@@ -239,36 +239,39 @@ void Autostart::cancel() noexcept {
 
 BackgroundCommand::BackgroundCommand(wl_event_loop *loop, SessionCommands &commands,
                                      std::string command, std::chrono::milliseconds retry_delay)
-    : commands_(commands), command_(std::move(command)), first_retry_delay_(retry_delay),
-      retry_(loop, [this] { start(); }) {}
+    : commands_(commands), command_(std::move(command)),
+      retry_(loop, [this] { start(); },
+             {.after_fault = retry_delay, .first = retry_delay, .longest = longest_retry_delay}) {}
 
 void BackgroundCommand::set_wanted(bool wanted) {
     if (wanted == wanted_) {
         return;
     }
     wanted_ = wanted;
-    retry_delay_ = first_retry_delay_;
+    retry_.succeeded();
     if (wanted) {
         // A child that is still ending starts again from ended().
         if (!child_) {
             start();
         }
-        return;
-    }
-    retry_.clear();
-    if (child_ && !stopping_) {
+    } else if (child_ && !stopping_) {
         commands_.terminate(*child_);
         stopping_ = true;
     }
 }
 
 void BackgroundCommand::start() {
-    started_ = Clock::now();
-    // Stays set if the launch fails in any way.
-    retry_.set(retry_delay_);
-    if (const auto child = commands_.launch(command_, ColorScheme::dark, [this] { ended(); })) {
+    started_ = std::chrono::steady_clock::now();
+    std::expected<pid_t, int> child = std::unexpected(ENOMEM);
+    try {
+        child = commands_.launch(command_, ColorScheme::dark, [this] { ended(); });
+    } catch (...) {
+        // Out of memory. Try again later, like after any failed launch.
+    }
+    if (child) {
         child_ = *child;
-        retry_.clear();
+    } else {
+        retry_.failed();
     }
 }
 
@@ -282,11 +285,10 @@ void BackgroundCommand::ended() {
         start();
         return;
     }
-    if (Clock::now() - started_ > longest_retry_delay) {
-        retry_delay_ = first_retry_delay_;
+    if (std::chrono::steady_clock::now() - started_ > longest_retry_delay) {
+        retry_.succeeded(); // It worked, so do not hold earlier failures against it.
     }
-    retry_.set(retry_delay_);
-    retry_delay_ = std::min(retry_delay_ * 2, longest_retry_delay);
+    retry_.failed();
 }
 
 } // namespace seaside
