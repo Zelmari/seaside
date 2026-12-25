@@ -117,6 +117,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     ~Session() noexcept {
         desktop_.on_failure({});
+        scene_.set_failure_handler(nullptr, nullptr);
         scene_.set_frame_observer(nullptr, nullptr);
         drm_.set_observer(nullptr);
     }
@@ -363,6 +364,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             publish();
         });
         desktop_.on_failure([this] { update_.set_soon(); });
+        scene_.set_failure_handler(
+            [](void *self) { static_cast<Session *>(self)->update_.set_soon(); }, this);
         desktop_.on_attention([this](seaside::WindowId window, seaside::WorkspaceId workspace) {
             attention(window, workspace);
         });

@@ -83,6 +83,10 @@ extern "C" {
 extern "C" int __real_wl_event_source_remove(wl_event_source *source);
 extern "C" int __real_wl_event_source_timer_update(wl_event_source *source, int delay);
 struct wlr_scene_node;
+struct wlr_scene_rect;
+struct wlr_scene_tree;
+extern "C" wlr_scene_rect *__real_wlr_scene_rect_create(wlr_scene_tree *parent, int width,
+                                                        int height, const float color[4]);
 extern "C" void __real_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node, const wlr_box *box);
 
 namespace {
@@ -101,6 +105,8 @@ constexpr unsigned all_tiled_edges = 0xf;
 constexpr std::uint32_t red = 0xa03030;
 constexpr std::uint32_t green = 0x30a030;
 constexpr std::uint32_t blue = 0x3030a0;
+
+bool reject_next_rect = false;
 
 struct ClipTrace {
     ClipTrace() { active = this; }
@@ -1387,6 +1393,19 @@ bool run_failure_report(const Fixture &fixture) {
     desktop.on_projection({});
     REQUIRE(desktop.failed() && reports == 1);
     desktop.on_failure({});
+
+    auto &scene = fixture.scene;
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client) &&
+            connection.attach(client, ordinary_width, ordinary_height));
+    REQUIRE(!scene.snapshot().failed);
+    reports = 0;
+    scene.set_failure_handler([](void *count) { ++*static_cast<unsigned *>(count); }, &reports);
+    reject_next_rect = true;
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_fullscreen)) && !reject_next_rect);
+    REQUIRE(scene.snapshot().failed && reports == 1);
+    scene.set_failure_handler(nullptr, nullptr);
     return true;
 }
 
@@ -8837,6 +8856,13 @@ extern "C" void __wrap_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node,
         ClipTrace::active->nodes.push_back(node);
     }
     __real_wlr_scene_subsurface_tree_set_clip(node, box);
+}
+
+extern "C" wlr_scene_rect *__wrap_wlr_scene_rect_create(wlr_scene_tree *parent, int width,
+                                                        int height, const float color[4]) {
+    return std::exchange(reject_next_rect, false)
+               ? nullptr
+               : __real_wlr_scene_rect_create(parent, width, height, color);
 }
 
 extern "C" int __wrap_wl_event_source_remove(wl_event_source *source) {

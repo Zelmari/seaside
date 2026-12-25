@@ -173,6 +173,11 @@ void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool di
                                      int temperature_kelvin);
 void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, double strength,
                             int passes);
+typedef void (*seaside_scene_failure_fn)(void *data);
+/* The snapshot now reports a failure. Called in the middle of the failed
+ * operation, so the callback must not use the scene. */
+void seaside_scene_set_failure_handler(struct seaside_scene_bridge *scene,
+                                       seaside_scene_failure_fn callback, void *data);
 void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
                                       seaside_scene_frame_fn callback, void *data);
 void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
