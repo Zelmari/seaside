@@ -587,6 +587,17 @@ TEST_F(IdleTrial, AppsCannotWakeProgramsAfterDisplaysSleep) {
     EXPECT_EQ(program.events, "idle resumed ");
 }
 
+TEST_F(IdleTrial, ReturningFromAnotherTerminalCountsAsActivity) {
+    ASSERT_NO_FATAL_FAILURE(connect_client());
+    Watcher program(*this);
+    idle_->set_active(false);
+    ASSERT_NO_FATAL_FAILURE(run(Watcher::timeout * 2));
+    EXPECT_EQ(program.events, "idle ");
+    idle_->set_active(true);
+    ASSERT_NO_FATAL_FAILURE(roundtrip());
+    EXPECT_EQ(program.events, "idle resumed ");
+}
+
 TEST_F(IdleTrial, ProgramsCanLockASessionLeftForAnotherTerminal) {
     ASSERT_NO_FATAL_FAILURE(connect_client());
     fullscreen_ = &left_;
