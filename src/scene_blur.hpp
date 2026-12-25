@@ -1,6 +1,8 @@
 #ifndef SEASIDE_SCENE_BLUR_H
 #define SEASIDE_SCENE_BLUR_H
 
+#include <pixman.h>
+
 struct wlr_box;
 struct wlr_output;
 struct wlr_scene_buffer;
@@ -11,12 +13,14 @@ struct seaside_scene_blur;
 // Call after assigning a compositor-owned immutable image to a scene node,
 // or pass false when replacing one with an untracked buffer.
 void seaside_scene_blur_mark_image(struct wlr_scene_buffer *node, bool immutable);
-// A visible patch refused for synchronization reports its blocking surface
-// separately from the return value, which means a patch is actually applied.
+// Blurs what is behind the content, but only inside the area. The area and the
+// viewport are in layout coordinates. A visible patch refused for synchronization
+// reports its blocking surface separately from the return value, which means a
+// patch is actually applied.
 bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scene_tree *stack,
                                struct wlr_scene_tree *window, struct wlr_scene_tree *content,
-                               struct wlr_output *output, const struct wlr_box *viewport,
-                               double strength, int passes,
+                               const pixman_region32_t *area, struct wlr_output *output,
+                               const struct wlr_box *viewport, double strength, int passes,
                                struct wlr_surface **blocked_source = nullptr);
 void seaside_scene_blur_remove_output(struct seaside_scene_blur *blur, struct wlr_output *output);
 void seaside_scene_blur_destroy(struct seaside_scene_blur **blur);

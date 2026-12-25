@@ -2472,6 +2472,18 @@ static void adaptive_sync_done(struct scene_output *view, bool applied) {
     }
 }
 
+// The window inside its border, in layout coordinates.
+static struct wlr_box window_box(const struct scene_view *view) {
+    struct wlr_box box = {view->tree->node.x, view->tree->node.y,
+                          view->toplevel->base->geometry.width,
+                          view->toplevel->base->geometry.height};
+    if (has_viewport(view->placement.geometry)) {
+        box.width = view->placement.geometry.width;
+        box.height = view->placement.geometry.height;
+    }
+    return box;
+}
+
 static bool prepare_blur(struct scene_output *output) {
     struct seaside_scene_bridge *scene = output->owner;
     output->blocked.clear();
@@ -2492,10 +2504,16 @@ static bool prepare_blur(struct scene_output *output) {
             seaside_scene_blur_remove_output(view->blur, output->viewport->output);
             continue;
         }
+        // Clients draw shadows and invisible resize edges outside their window.
+        pixman_region32_t area;
+        const struct wlr_box window = window_box(view);
+        pixman_region32_init_rect(&area, window.x, window.y, window.width, window.height);
         wlr_surface *blocked = nullptr;
-        applied |= seaside_scene_blur_update(&view->blur, &scene->scene->tree, view->tree,
-                                             view->xdg_tree, output->viewport->output, &viewport,
-                                             scene->blur_strength, scene->blur_passes, &blocked);
+        applied |=
+            seaside_scene_blur_update(&view->blur, &scene->scene->tree, view->tree, view->xdg_tree,
+                                      &area, output->viewport->output, &viewport,
+                                      scene->blur_strength, scene->blur_passes, &blocked);
+        pixman_region32_fini(&area);
         if (blocked) {
             output->blocked.add(blocked);
         }

@@ -734,8 +734,9 @@ static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window
 
 bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scene_tree *stack,
                                struct wlr_scene_tree *window, struct wlr_scene_tree *content,
-                               struct wlr_output *output, const struct wlr_box *viewport,
-                               double strength, int passes, wlr_surface **blocked_source) {
+                               const pixman_region32_t *area, struct wlr_output *output,
+                               const struct wlr_box *viewport, double strength, int passes,
+                               wlr_surface **blocked_source) {
     if (blocked_source) {
         *blocked_source = nullptr;
     }
@@ -748,6 +749,7 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
     pixman_region32_init(&coverage);
     pixman_region32_init(&opaque);
     collect_coverage(&content->node, viewport, &coverage, &opaque);
+    pixman_region32_intersect(&coverage, &coverage, area);
     if (pixman_region32_not_empty(&coverage)) {
         // Remove coverage already hidden by a higher opaque node (including
         // the fullscreen backing rectangle). Invisible effects need no pass.
