@@ -244,6 +244,8 @@ struct seaside_scene_rect seaside_scene_layer_work_area(struct seaside_scene_bri
                                                         struct wlr_output *output,
                                                         struct seaside_scene_rect bounds,
                                                         bool fullscreen);
+/* Whether the overlay layer stays visible above a fullscreen window. */
+void seaside_scene_set_overlays_over_fullscreen(struct seaside_scene_bridge *scene, bool shown);
 void seaside_scene_dismiss_unfocused_grabs(struct seaside_scene_bridge *scene,
                                            struct wlr_surface *target);
 void seaside_scene_select_layer(struct seaside_scene_bridge *scene, struct wlr_surface *surface);
