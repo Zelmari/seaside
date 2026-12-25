@@ -214,6 +214,29 @@ std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *cons
     return child.pid;
 }
 
+Autostart::Autostart(wl_event_loop *loop, std::vector<std::string> commands, Launch launch,
+                     std::chrono::milliseconds delay)
+    : commands_(std::move(commands)), launch_(std::move(launch)), delay_(delay),
+      deadline_(loop, [this] { run(); }) {}
+
+void Autostart::ready() noexcept {
+    if (!commands_.empty()) {
+        deadline_.set(delay_);
+    }
+}
+
+void Autostart::run() {
+    deadline_.clear();
+    for (const auto &command : std::exchange(commands_, {})) {
+        launch_(command);
+    }
+}
+
+void Autostart::cancel() noexcept {
+    deadline_.clear();
+    commands_.clear();
+}
+
 BackgroundCommand::BackgroundCommand(wl_event_loop *loop, SessionCommands &commands,
                                      std::string command, std::chrono::milliseconds retry_delay)
     : commands_(commands), command_(std::move(command)), first_retry_delay_(retry_delay),

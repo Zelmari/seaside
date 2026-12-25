@@ -209,7 +209,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 }
             }
         }
-        autostart_ = seaside::Autostart(config.config.autostart.commands);
+        autostart_.emplace(loop_, config.config.autostart.commands,
+                           [this](const std::string &command) {
+                               if (!ending()) {
+                                   launch(command);
+                               }
+                           });
         remember_adaptive_sync(config.config.render.adaptive_sync);
         desktop_.apply_config(config.config);
         use_cursor(config.config.cursor); // Recovery may have replaced the config.
@@ -404,6 +409,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         stopping_ = true;
         automation_.reset();
         timer_.reset();
+        autostart_->cancel();
         update_clipboard_history(false);
         browser_queue_.reset();
         scene_.set_frame_observer(nullptr, nullptr);
@@ -624,6 +630,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
   private:
+    bool ending() const noexcept { return stopping_ || ipc_exiting_; }
+
     std::expected<bool, DesktopActionError>
     act(const Action &action, std::uint8_t modifiers = 0,
         std::optional<seaside::WindowId> window = {}) noexcept {
@@ -1089,7 +1097,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             use_cursor(transaction.active().cursor);
             apply_service_preferences();
             update_applications(transaction.active().applications);
-            if (ready_ && !stopping_ && !ipc_exiting_) {
+            if (ready_ && !ending()) {
                 update_clipboard_history(transaction.active().clipboard.history);
             }
             if (std::exchange(config_error_visible_, false)) {
@@ -1243,7 +1251,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
         config_->session_ready();
         update_clipboard_history(config_->transaction().active().clipboard.history);
-        autostart_.ready(Clock::now());
+        autostart_->ready();
     }
 
     void update_clipboard_history(bool wanted) noexcept {
@@ -1252,10 +1260,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         } catch (...) {
             std::fputs("seaside: couldn't start the clipboard history\n", stderr);
         }
-    }
-
-    void run_autostart() noexcept {
-        autostart_.run([this](const std::string &command) { launch(command); });
     }
 
     void report_external_fault(StartupService service, ServiceReport detail) noexcept {
@@ -1327,7 +1331,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (detail.failure != ServiceFailure::none) {
             mark_integration_failed(service, detail);
             portal_retry_.failed();
-            run_autostart();
+            autostart_->run();
         } else if (service == StartupService::capture_backend) {
             // PortalProbe reports its final success after verifying both pinned
             // owners, backend bindings, and an operational ScreenCast route.
@@ -1370,7 +1374,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             if (detail.failure == ServiceFailure::none) {
                 // An autostarted app may request a portal immediately. Publish
                 // the session environment and establish our owners first.
-                run_autostart();
+                autostart_->run();
                 start_portal_probe();
             } else {
                 finish_portal_recovery(service, detail);
@@ -1473,9 +1477,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             report_external_fault(StartupService::systemd_user, disconnected);
         }
         const auto now = Clock::now();
-        if (autostart_.due(now)) {
-            run_autostart();
-        }
         if (portal_retry_.begin(now)) {
             retry_portal();
         }
@@ -1630,7 +1631,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::string wayland_socket_path_;
     wl_event_loop *loop_;
     const seaside::ConfigPaths &paths_;
-    seaside::Autostart autostart_;
+    std::optional<seaside::Autostart> autostart_;
     std::unique_ptr<seaside::Satellite> satellite_;
     std::optional<seaside::SessionCommands> commands_;
     std::optional<seaside::BackgroundCommand> clipboard_history_;

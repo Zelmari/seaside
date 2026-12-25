@@ -259,61 +259,75 @@ TEST_F(BackgroundCommandTest, StaysOffWhenTurnedOffWhileWaitingToStartAgain) {
     EXPECT_EQ(lines(log), 1);
 }
 
-TEST(Autostart, RunsEachCommandOnceAtTheFirstTrigger) {
-    Autostart autostart({"first", "second"});
+class AutostartTest : public testing::Test {
+  protected:
+    using Clock = std::chrono::steady_clock;
+
+    Autostart autostart(std::vector<std::string> commands, std::chrono::milliseconds delay) {
+        return {loop, std::move(commands),
+                [this](const std::string &command) {
+                    launched.push_back(command);
+                    last = Clock::now();
+                },
+                delay};
+    }
+
+    seaside::test::Loop loop;
     std::vector<std::string> launched;
-    const auto launch = [&](const std::string &command) { launched.push_back(command); };
-    const auto start = Autostart::Clock::now();
-    EXPECT_FALSE(autostart.due(start + 1h));
-    autostart.ready(start);
-    EXPECT_FALSE(autostart.due(start + 9s));
+    Clock::time_point last;
+};
+
+TEST_F(AutostartTest, RunsEachCommandOnceAtTheFirstTrigger) {
+    auto commands = autostart({"first", "second"}, 50ms);
+    commands.ready();
+    EXPECT_TRUE(launched.empty());
     // The portal names were claimed before the fallback deadline.
-    autostart.run(launch);
+    commands.run();
     EXPECT_EQ(launched, (std::vector<std::string>{"first", "second"}));
     // A later activation failure, the old deadline or a second ready start nothing.
-    EXPECT_FALSE(autostart.due(start + Autostart::delay));
-    autostart.run(launch);
-    autostart.ready(start + 20s);
-    EXPECT_FALSE(autostart.due(start + 1h));
+    commands.run();
+    commands.ready();
+    EXPECT_EQ(loop.wakeups(150ms), 0);
     EXPECT_EQ(launched.size(), 2U);
 }
 
-TEST(Autostart, FallsBackTenSecondsAfterTheSessionIsReady) {
-    Autostart autostart({"late"});
-    const auto start = Autostart::Clock::now();
-    autostart.ready(start);
-    EXPECT_FALSE(autostart.due(start + 10s - 1ms));
-    EXPECT_TRUE(autostart.due(start + 10s));
-    unsigned runs = 0;
-    autostart.run([&](const std::string &) { ++runs; });
-    EXPECT_EQ(runs, 1U);
-    EXPECT_FALSE(autostart.due(start + 11s));
+TEST_F(AutostartTest, FallsBackToADelayAfterTheSessionIsReady) {
+    EXPECT_EQ(Autostart::default_delay, 10s);
+    auto commands = autostart({"late"}, 100ms);
+    EXPECT_EQ(loop.wakeups(150ms), 0);
+    const auto start = Clock::now();
+    commands.ready();
+    ASSERT_TRUE(loop.run_until([&] { return !launched.empty(); }));
+    EXPECT_GE(last - start, 99ms);
+    EXPECT_EQ(loop.wakeups(150ms), 0);
+    EXPECT_EQ(launched.size(), 1U);
 }
 
-TEST(Autostart, AnEmptyListNeverArms) {
-    Autostart autostart;
-    const auto start = Autostart::Clock::now();
-    autostart.ready(start);
-    EXPECT_FALSE(autostart.due(start + 1h));
+TEST_F(AutostartTest, StartsNothingWhenEmptyOrCancelled) {
+    auto empty = autostart({}, 1ms);
+    empty.ready();
+    auto cancelled = autostart({"never"}, 1ms);
+    cancelled.ready();
+    cancelled.cancel();
+    EXPECT_EQ(loop.wakeups(100ms), 0);
+    cancelled.run();
+    EXPECT_TRUE(launched.empty());
 }
 
 TEST_F(SessionCommandsTest, AutostartLaunchesRealCommandsOnce) {
     const auto log = directory.path() / "runs";
-    Autostart autostart({"echo \"$SEASIDE_SOCKET $WAYLAND_DISPLAY\" >> '" + log.string() + "'"});
     SessionCommands commands(loop, "wayland-3", "/run/user/1000/seaside-3.sock");
     std::vector<pid_t> children;
-    const auto launch = [&](const std::string &command) {
-        const auto pid = commands.launch(command, ColorScheme::dark);
-        ASSERT_TRUE(pid);
-        children.push_back(*pid);
-    };
-    const auto start = Autostart::Clock::now();
-    autostart.ready(start);
-    autostart.run(launch);
-    autostart.run(launch);
-    if (autostart.due(start + 10s)) {
-        autostart.run(launch);
-    }
+    Autostart autostart(loop,
+                        {"echo \"$SEASIDE_SOCKET $WAYLAND_DISPLAY\" >> '" + log.string() + "'"},
+                        [&](const std::string &command) {
+                            const auto pid = commands.launch(command, ColorScheme::dark);
+                            ASSERT_TRUE(pid);
+                            children.push_back(*pid);
+                        });
+    autostart.ready();
+    autostart.run();
+    autostart.run();
     ASSERT_EQ(children.size(), 1U);
     ASSERT_TRUE(loop.run_until([&] { return !commands.running(children.front()); }));
     std::ifstream input(log);

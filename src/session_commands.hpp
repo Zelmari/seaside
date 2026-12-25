@@ -80,28 +80,22 @@ class SessionCommands {
 // Later triggers, including a live config reload, start nothing.
 class Autostart {
   public:
-    using Clock = std::chrono::steady_clock;
-    static constexpr std::chrono::seconds delay{10};
+    using Launch = std::function<void(const std::string &)>;
+    static constexpr std::chrono::milliseconds default_delay{10'000};
 
-    explicit Autostart(std::vector<std::string> commands = {}) : commands_(std::move(commands)) {}
+    Autostart(wl_event_loop *loop, std::vector<std::string> commands, Launch launch,
+              std::chrono::milliseconds delay = default_delay);
 
-    void ready(Clock::time_point now) noexcept {
-        if (!commands_.empty()) {
-            deadline_ = now + delay;
-        }
-    }
-    bool due(Clock::time_point now) const noexcept { return deadline_ && now >= *deadline_; }
-
-    template <class Launch> void run(Launch &&launch) {
-        deadline_.reset();
-        for (const auto &command : std::exchange(commands_, {})) {
-            launch(command);
-        }
-    }
+    void ready() noexcept;
+    void run();
+    // Starts nothing from now on.
+    void cancel() noexcept;
 
   private:
     std::vector<std::string> commands_;
-    std::optional<Clock::time_point> deadline_;
+    Launch launch_;
+    std::chrono::milliseconds delay_;
+    Deadline deadline_;
 };
 
 // Keeps one command running while it is wanted. If it ends by itself, it
