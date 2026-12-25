@@ -5566,6 +5566,20 @@ bool run_workspace_globals(const Fixture &fixture) {
     return true;
 }
 
+// Leaves every monitor unconfigured, for tests of what the socket says about windows.
+struct NoOutputs final : seaside::DrmOutputControl {
+    seaside::DrmOutputDescription describe_output(wlr_output &) const override { return {}; }
+    bool output_status(wlr_output &, seaside::DrmOutputStatus &) override { return false; }
+    bool select_mode(wlr_output &, seaside::DrmOutputSettings &) const override { return false; }
+    bool check_settings(wlr_output &, const seaside::DrmOutputSettings &) const override {
+        return false;
+    }
+    bool apply_settings(wlr_output &, const seaside::DrmOutputSettings &) override { return false; }
+    void set_direct_scanout(wlr_output &, bool) override {}
+    void reject_unrestorable(wlr_output &) override {}
+    void reconcile_cursor() override {}
+};
+
 // A sandbox hands its app a socket of its own, as Flatpak does.
 bool run_sandboxed_app(const Fixture &fixture) {
     auto output = fixture.output();
@@ -5633,10 +5647,23 @@ bool run_sandboxed_app(const Fixture &fixture) {
     Client app;
     REQUIRE(connection.connect_socket(app, path) && restricted(app));
 
-    // It still works as an ordinary app.
+    // It still works as an ordinary app, and the socket names its sandbox.
+    NoOutputs drm;
+    seaside::OutputConfig outputs(drm, fixture.desktop);
+    seaside::SessionControl control(fixture.scene, fixture.desktop, outputs);
+    control.set_sandboxes(capture->sandboxes());
     REQUIRE(connection.open(app));
+    xdg_toplevel_set_app_id(app.toplevel, "org.example.Disguise");
+    REQUIRE(control.windows().front()["sandbox"].is_null());
     REQUIRE(connection.attach(app, ordinary_width, ordinary_height, true, green));
     REQUIRE(fixture.desktop.keyboard_window());
+    REQUIRE(connection.open(sandbox));
+    REQUIRE(connection.attach(sandbox, ordinary_width, ordinary_height, true, red));
+    const auto rows = control.windows();
+    REQUIRE(rows.size() == 2 && rows[0]["app_id"] == "org.example.Disguise");
+    REQUIRE(rows[0]["sandbox"] ==
+            (seaside::IpcJson{{"engine", "org.flatpak"}, {"app_id", "org.example.App"}}));
+    REQUIRE(rows[1]["sandbox"].is_null());
 
     // Knowing the number of a hidden global does not help.
     for (const auto name : {sandbox.window_list_global, sandbox.sandbox_global}) {
@@ -8104,23 +8131,6 @@ bool run_window_list_titles(const Fixture &fixture) {
 
 // The session's socket on a desktop whose monitors are not configured.
 struct SocketTest : WindowListTest {
-    struct NoOutputs final : seaside::DrmOutputControl {
-        seaside::DrmOutputDescription describe_output(wlr_output &) const override { return {}; }
-        bool output_status(wlr_output &, seaside::DrmOutputStatus &) override { return false; }
-        bool select_mode(wlr_output &, seaside::DrmOutputSettings &) const override {
-            return false;
-        }
-        bool check_settings(wlr_output &, const seaside::DrmOutputSettings &) const override {
-            return false;
-        }
-        bool apply_settings(wlr_output &, const seaside::DrmOutputSettings &) override {
-            return false;
-        }
-        void set_direct_scanout(wlr_output &, bool) override {}
-        void reject_unrestorable(wlr_output &) override {}
-        void reconcile_cursor() override {}
-    };
-
     explicit SocketTest(const Fixture &fixture)
         : WindowListTest(fixture), outputs(drm, desktop), control(fixture.scene, desktop, outputs) {
     }
