@@ -1341,3 +1341,345 @@ All windows close. The reply is still sent, then the connection closes.
 ```json
 {"v":1,"id":40,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
 ```
+
+## Automation
+
+These methods type and click in a hidden window without touching your own
+keyboard, pointer, focus or clipboard. The window can be a native Wayland or an
+X11 one. How apps behave, and what does not work, is described under
+[Background input](user-guide.md#background-input) in the user guide.
+
+The steps are:
+
+1. Call `automation.open` with the window. From then on, the app has a second,
+   private keyboard and pointer.
+2. Repeat `automation.status` until `state` is `ready`. This takes up to 2
+   seconds.
+3. Call [`query.window_capture`](#querywindow_capture) for the `frame_id`, and
+   take a picture of the window if you need to see it.
+4. Send input with that `frame_id`. If the window has changed its size since,
+   you get `stale_frame`. Then repeat step 3.
+5. Call `automation.cancel`, or close the connection.
+
+Keep the connection open between the steps. The private keyboard and pointer
+belong to the connection and are gone when it closes. A connection can automate
+one window and its dialogs at a time.
+
+`x` and `y` are logical pixels on the window's main surface, the same units as
+`surface_x` and `surface_y` in `query.window_capture`.
+
+The `state` in `automation.status` is one of these. All but `ready` are also the
+error codes you get if you send input in that state.
+
+| State | Meaning |
+|---|---|
+| `ready` | You can send input |
+| `awaiting_devices` | The app has not picked up the private keyboard and pointer yet |
+| `paused` | The window is visible, or your own keyboard or pointer is in the same app. Held keys and buttons are released. It continues by itself when that ends. |
+| `target_lost` | The window has closed. Cancel, and open another. |
+| `unsupported_client` | The app did not pick up the private keyboard and pointer within 2 seconds, or gave them up. It cannot be automated. |
+
+Every method except `automation.open` fails with `not_found` if this connection
+has nothing open. The input methods can also fail with:
+
+| Code | Meaning |
+|---|---|
+| `invalid_target` | The `window_id` is not the opened window or one of its dialogs, or it is not mapped |
+| `stale_frame` | The `frame_id` is not the current one of that window |
+| `outside_target` | There is nothing at that point that takes input |
+| `input_held` | A key or button is held down in another window or another part of the window. Release it first. |
+| `invalid_state` | A key or button is pressed twice, or released without being pressed |
+| `busy` | The app does not keep up. Seaside has waited 2 seconds and sent nothing. |
+
+### `automation.open`
+
+Gives an app a private keyboard and pointer for one of its windows.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `window_id` | yes | window ID |
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | string | Always `awaiting_devices` |
+| `window_id` | integer | The window ID |
+
+| Code | Meaning |
+|---|---|
+| `not_found` | No mapped window has that ID |
+| `paused` | The window is visible, or your own keyboard or pointer is in the same app |
+| `already_open` | This connection has a window open already, or another connection automates the same app. All X11 windows count as one app. |
+| `unsupported_client` | The window is not an ordinary app window |
+| `busy` | The app does not keep up |
+
+```json
+{"v":1,"id":41,"method":"automation.open","params":{"window_id":12}}
+```
+
+```json
+{"v":1,"id":41,"seq":57,"ok":true,"result":{"state":"awaiting_devices","window_id":12}}
+```
+
+### `automation.status`
+
+Tells whether the opened window can take input now.
+
+No parameters.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | string | See the table above |
+| `window_id` | integer | The opened window |
+
+```json
+{"v":1,"id":42,"method":"automation.status","params":{}}
+```
+
+```json
+{"v":1,"id":42,"seq":57,"ok":true,"result":{"state":"ready","window_id":12}}
+```
+
+### `automation.move`
+
+Moves the private pointer.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `frame_id` | yes | integer from 1 to 9007199254740991, from `query.window_capture` for the same window |
+| `x` | yes | number: logical pixels from the left |
+| `y` | yes | number: logical pixels from the top |
+| `relative` | no | boolean. If true, `x` and `y` are how far to move, each at most 100000 in either direction. Without it, false. |
+| `window_id` | no | window ID of a dialog of the opened window. Without it, the opened window. |
+
+| Field | Type | Meaning |
+|---|---|---|
+| `sent` | boolean | Always true |
+
+Use `relative` for games that capture the pointer to turn a camera. The app gets
+the full distance, while the pointer itself stops at the edge of the window. If
+the pointer is not in the window yet, it starts from the centre.
+
+```json
+{"v":1,"id":43,"method":"automation.move","params":{"frame_id":27,"x":120,"y":-15,"relative":true}}
+```
+
+```json
+{"v":1,"id":43,"seq":57,"ok":true,"result":{"sent":true}}
+```
+
+### `automation.click`
+
+Moves the private pointer to a point, then presses and releases a button there.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `frame_id` | yes | integer from 1 to 9007199254740991, from `query.window_capture` for the same window |
+| `x` | yes | number: logical pixels from the left |
+| `y` | yes | number: logical pixels from the top |
+| `button` | yes | integer from 272 to 279: 272 left, 273 right, 274 middle, 275 side, 276 extra, 277 forward, 278 back, 279 task |
+| `window_id` | no | window ID of a dialog of the opened window. Without it, the opened window. |
+
+| Field | Type | Meaning |
+|---|---|---|
+| `sent` | boolean | Always true |
+
+A click also gives the window the private keyboard. Fails with `invalid_state`
+while a button is held.
+
+```json
+{"v":1,"id":44,"method":"automation.click","params":{"frame_id":27,"x":18.5,"y":42.5,"button":272}}
+```
+
+```json
+{"v":1,"id":44,"seq":57,"ok":true,"result":{"sent":true}}
+```
+
+### `automation.button`
+
+Moves the private pointer to a point, then presses or releases a button there.
+Use it to drag.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `frame_id` | yes | integer from 1 to 9007199254740991, from `query.window_capture` for the same window |
+| `x` | yes | number: logical pixels from the left |
+| `y` | yes | number: logical pixels from the top |
+| `button` | yes | integer from 272 to 279: 272 left, 273 right, 274 middle, 275 side, 276 extra, 277 forward, 278 back, 279 task |
+| `pressed` | yes | boolean: true to press, false to release |
+| `window_id` | no | window ID of a dialog of the opened window. Without it, the opened window. |
+
+| Field | Type | Meaning |
+|---|---|---|
+| `sent` | boolean | Always true |
+
+This also gives the window the private keyboard.
+
+```json
+{"v":1,"id":45,"method":"automation.button","params":{"frame_id":27,"x":18.5,"y":42.5,"button":272,"pressed":true}}
+```
+
+```json
+{"v":1,"id":45,"seq":57,"ok":true,"result":{"sent":true}}
+```
+
+### `automation.scroll`
+
+Moves the private pointer to a point, then turns the wheel there.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `frame_id` | yes | integer from 1 to 9007199254740991, from `query.window_capture` for the same window |
+| `x` | yes | number: logical pixels from the left |
+| `y` | yes | number: logical pixels from the top |
+| `axis` | yes | `vertical` or `horizontal` |
+| `steps` | yes | integer from 1 to 30 to scroll down or right, or from -30 to -1 to scroll up or left. One step is one click of the wheel. |
+| `window_id` | no | window ID of a dialog of the opened window. Without it, the opened window. |
+
+| Field | Type | Meaning |
+|---|---|---|
+| `sent` | boolean | Always true |
+
+```json
+{"v":1,"id":46,"method":"automation.scroll","params":{"frame_id":27,"x":200,"y":300,"axis":"vertical","steps":3}}
+```
+
+```json
+{"v":1,"id":46,"seq":57,"ok":true,"result":{"sent":true}}
+```
+
+### `automation.key`
+
+Presses or releases a key on the private keyboard.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `frame_id` | yes | integer from 1 to 9007199254740991, from `query.window_capture` for the same window |
+| `keycode` | yes | integer from 1 to 767: the Linux key code, such as 30 for A or 28 for Enter. See `linux/input-event-codes.h`. |
+| `pressed` | yes | boolean: true to press, false to release |
+| `window_id` | no | window ID of a dialog of the opened window. Without it, the opened window. |
+
+| Field | Type | Meaning |
+|---|---|---|
+| `sent` | boolean | Always true |
+
+The code names a place on the keyboard, not a letter. A native Wayland app uses
+the default layout of the system for it, and an X11 app uses yours. Send each
+key twice, once to press and once to release. Held keys do not repeat. For
+Shift+A, press 42, press 30, release 30 and release 42. Fails with
+`invalid_args` if the keyboard has no such key.
+
+```json
+{"v":1,"id":47,"method":"automation.key","params":{"frame_id":27,"keycode":30,"pressed":true}}
+```
+
+```json
+{"v":1,"id":47,"seq":57,"ok":true,"result":{"sent":true}}
+```
+
+### `automation.cancel`
+
+Releases all keys and buttons and takes the private keyboard and pointer away
+again.
+
+No parameters.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `cancelled` | boolean | Always true |
+
+```json
+{"v":1,"id":48,"method":"automation.cancel","params":{}}
+```
+
+```json
+{"v":1,"id":48,"seq":57,"ok":true,"result":{"cancelled":true}}
+```
+
+## Tracing
+
+A trace records when each frame was sent to the display and when it appeared.
+Use it to find stutter. It stops by itself after 60 seconds, 20,000 entries or
+16 MiB.
+
+### `trace.start`
+
+Starts a new trace and forgets the last one.
+
+No parameters. Command: `seasidectl trace start`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `trace.state` | string | `running`, `stopped`, or `empty` if there is no trace |
+| `trace.entries` | integer | Entries recorded so far |
+| `trace.bytes` | integer | Their size, which is the size of the exported file |
+| `trace.dropped_samples` | integer | Entries that could not be recorded |
+| `trace.stop_reason` | string or null | Why it stopped: `requested`, `time`, `entries` or `bytes`. Null if it has not. |
+
+Fails with `trace_already_running` if a trace is running. To see the state
+later, use [`query.diagnostics`](#querydiagnostics).
+
+```json
+{"v":1,"id":49,"method":"trace.start","params":{}}
+```
+
+```json
+{"v":1,"id":49,"seq":57,"ok":true,"result":{"trace":{
+  "state":"running","entries":0,"bytes":0,"dropped_samples":0,"stop_reason":null}}}
+```
+
+### `trace.stop`
+
+Stops the trace and keeps it for `trace.export`.
+
+No parameters. Command: `seasidectl trace stop`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `trace` | object | The same as in `trace.start` |
+
+Fails with `trace_not_running` if no trace is running.
+
+```json
+{"v":1,"id":50,"method":"trace.stop","params":{}}
+```
+
+```json
+{"v":1,"id":50,"seq":57,"ok":true,"result":{"trace":{
+  "state":"stopped","entries":812,"bytes":214033,"dropped_samples":0,"stop_reason":"requested"}}}
+```
+
+### `trace.export`
+
+Saves the stopped trace to a new file that only you can read.
+
+No parameters. Command: `seasidectl trace export`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `path` | string | The new file, in `$XDG_STATE_HOME/seaside/traces` or `~/.local/state/seaside/traces` |
+
+Fails with `invalid_state` while the trace is running, and with
+`trace_not_running` if there is none.
+
+The file has one JSON object on each line:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `event` | string | `commit` (a frame was sent to the display hardware) or `present` (the hardware reported on it) |
+| `output_id` | string | The monitor |
+| `commit_seq` | integer or null | Number of the frame. A `commit` and its `present` have the same one. |
+| `succeeded` | boolean | Whether the frame was accepted, or shown |
+| `presentation_mode` | string or null | `composed` or `scanout`, as in `query.diagnostics` |
+| `tearing` | boolean | Whether it was sent without waiting for the refresh |
+| `reused` | boolean | Whether the previous picture was sent again unchanged |
+| `presentation_ns` | string or null | When the frame appeared, in nanoseconds on the monotonic clock |
+| `observed_ns` | string | When Seaside recorded the entry, on the same clock |
+
+```json
+{"v":1,"id":51,"method":"trace.export","params":{}}
+```
+
+```json
+{"v":1,"id":51,"seq":57,"ok":true,"result":{
+  "path":"/home/sam/.local/state/seaside/traces/trace-912-5123456789012-1.jsonl"}}
+```
