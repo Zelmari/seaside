@@ -684,6 +684,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     IpcResult request(std::string_view method, const IpcJson &params) {
         const bool ending = ipc_exiting_ || stopping_;
+        if (method == "query.version") {
+            return seaside::ipc::version_info(SEASIDE_BUILD_VERSION, SEASIDE_BUILD_REVISION);
+        }
         if (method == "query.window_icon") {
             return control_.window_icon(params.at("window_id").get<seaside::WindowId>());
         }

@@ -531,6 +531,7 @@ prints a JSON response. An error response includes a code and message.
 | Command | What it does |
 |---|---|
 | `seasidectl status` | Check readiness, active layout and tiling, and the last error |
+| `seasidectl version` | Show the running Seaside's version and the IPC methods and events it supports |
 | `seasidectl bindings` | List active shortcuts and actions from the current configuration |
 | `seasidectl outputs` | List displays, selectors, modes, power state, and capabilities |
 | `seasidectl outputs --focused-connector` | Print only the active monitor's connector name, such as `DP-1`, for scripts |
