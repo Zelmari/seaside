@@ -7,6 +7,7 @@
 #include "bindings.hpp"
 #include "ext-session-lock-v1-client-protocol.h"
 #include "input-method-unstable-v2-client-protocol.h"
+#include "part8_frame_fault.hpp"
 #include "session_lock.hpp"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
@@ -14,6 +15,7 @@
 
 #include <drm_fourcc.h>
 #include <list>
+#include <sys/resource.h>
 
 extern "C" {
 #include <wlr/render/wlr_texture.h>
@@ -329,13 +331,14 @@ struct LockTest {
         capture.emplace(std::move(*created));
         REQUIRE(fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
                                                     capture->copy_manager()));
-        lock =
-            seaside::SessionLock::create(fixture.display, fixture.scene, *seat.input, desktop,
-                                         {.available = [this] { return available; },
-                                          .others_dark = [this] { return others_dark; },
-                                          .pointer = [this] { return std::pair{seat.x, seat.y}; },
-                                          .changed = [this](bool value) { changed(value); },
-                                          .status_changed = [this] { status_changed(); }});
+        lock = seaside::SessionLock::create(
+            fixture.display, fixture.scene, *seat.input, desktop,
+            {.available = [this] { return available; },
+             .others_dark = [this] { return others_dark; },
+             .blank = [this](wlr_output *output) { return blank(output); },
+             .pointer = [this] { return std::pair{seat.x, seat.y}; },
+             .changed = [this](bool value) { changed(value); },
+             .status_changed = [this] { status_changed(); }});
         REQUIRE(lock);
         REQUIRE(add(left.get(), "left", 0) && add(right.get(), "right", 160));
         return true;
@@ -358,6 +361,23 @@ struct LockTest {
                 watch->stop();
             }
         }
+    }
+
+    bool blank(const wlr_output *handle) {
+        ++blank_attempts;
+        auto *output = handle == part3_output_handle(left.get()) ? left.get() : right.get();
+        if (!can_blank || !part3_output_set_enabled(output, false)) {
+            return false;
+        }
+        for (const auto &watch : watches) {
+            if (watch->output == handle) {
+                // Off means that the old picture is gone.
+                watch->shown = 1;
+                watch->last.clear();
+            }
+        }
+        (void)part3_output_set_enabled(output, true);
+        return true;
     }
 
     void changed(bool value) {
@@ -462,7 +482,8 @@ struct LockTest {
     std::vector<seaside::SessionLock::Status> statuses;
     unsigned early = 0;
     bool confirmed = false;
-    bool available = true, others_dark = true;
+    bool available = true, others_dark = true, can_blank = true;
+    unsigned blank_attempts = 0;
 };
 
 wl_output *other_output(const LockScreen &screen) {
@@ -570,6 +591,33 @@ bool run_lock_confirmation(const Fixture &fixture) {
         LockScreen screen;
         REQUIRE(test.lock_with(screen));
         REQUIRE(test.clean());
+        screen.unlock();
+        REQUIRE(connection.wait(window, [&] { return !test.lock->active(); }));
+        REQUIRE(test.shows(window, 0, red));
+    }
+    // A monitor accepts frames but never shows them, and nothing else asks for one.
+    {
+        struct Unseen {
+            wl_listener listener{};
+            int left = 3;
+        } unseen;
+        static_assert(std::is_standard_layout_v<Unseen>);
+        unseen.listener.notify = [](wl_listener *listener, void *data) {
+            auto &self = *reinterpret_cast<Unseen *>(listener);
+            if (self.left > 0) {
+                --self.left;
+                static_cast<wlr_output_event_present *>(data)->presented = false;
+            }
+        };
+        LockScreen screen;
+        REQUIRE(screen.connect(connection));
+        // First in the list, so that the lock hears about it afterwards.
+        wl_list_insert(&part3_output_handle(test.right.get())->events.present.listener_list,
+                       &unseen.listener.link);
+        screen.request();
+        const bool locked = connection.wait(screen.client, [&] { return screen.locked == 1; });
+        wl_list_remove(&unseen.listener.link);
+        REQUIRE(locked && unseen.left == 0 && test.clean());
         screen.unlock();
         REQUIRE(connection.wait(window, [&] { return !test.lock->active(); }));
         REQUIRE(test.shows(window, 0, red));
@@ -1264,14 +1312,21 @@ bool run_lock_input_method(const Fixture &fixture) {
     // The field asks for the input method again, and so does the lock screen's.
     InputMethod::enable(method.field);
     REQUIRE(connection.roundtrip(window) && connection.roundtrip(method.client));
-    auto *password = zwp_text_input_manager_v3_get_text_input(method.fields, window.seat);
+    REQUIRE(screen.has_keyboard());
+    auto *fields = static_cast<zwp_text_input_manager_v3 *>(wl_registry_bind(
+        screen.client.registry, method.field_global, &zwp_text_input_manager_v3_interface, 1));
+    auto *password = zwp_text_input_manager_v3_get_text_input(fields, screen.client.seat);
+    REQUIRE(connection.roundtrip(screen.client));
     InputMethod::enable(password);
-    REQUIRE(connection.roundtrip(window) && connection.roundtrip(method.client));
+    REQUIRE(connection.roundtrip(screen.client) && connection.roundtrip(method.client));
+    test.seat.key(KEY_F);
+    REQUIRE(connection.roundtrip(screen.client) && connection.roundtrip(method.client));
     zwp_text_input_v3_destroy(password);
+    zwp_text_input_manager_v3_destroy(fields);
     REQUIRE(!method.active && method.grabbed == 2 && method.written == "before");
     REQUIRE(window.keys == 1 && !window.close_requested && test.seat.desktop_shortcuts == 0);
-    REQUIRE(connection.wait(screen.client, [&] { return !screen.released.empty(); }));
-    REQUIRE(screen.pressed == std::vector<std::uint32_t>{KEY_D} &&
+    REQUIRE(connection.wait(screen.client, [&] { return screen.released.size() == 2; }));
+    REQUIRE((screen.pressed == std::vector<std::uint32_t>{KEY_D, KEY_F}) &&
             screen.pressed == screen.released);
 
     screen.unlock();
@@ -1672,6 +1727,531 @@ bool run_lock_scanout(const Fixture &fixture) {
     return test.clean();
 }
 
+// A monitor shows the desktop when the lock begins, and then takes no new frame.
+bool run_lock_stuck_monitor(const Fixture &fixture) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, 40, red, "window") && test.shows(window, 0, red));
+    part8_async = {};
+    part8_async.output = part3_output_handle(test.left.get());
+    part8_async.reject_sync_next = UINT32_MAX;
+    LockScreen screen;
+    // At first the monitor can't be switched off either.
+    test.can_blank = false;
+    REQUIRE(screen.connect(connection));
+    screen.request();
+    REQUIRE(connection.wait(screen.client, [&] { return test.blank_attempts >= 2; }));
+    REQUIRE(!screen.locked && !test.lock->status().locked);
+    test.can_blank = true;
+    REQUIRE(connection.wait(screen.client, [&] { return screen.locked == 1; }));
+    REQUIRE(test.blank_attempts == 3 && test.clean());
+    // It is on again and joins in as soon as it takes frames.
+    REQUIRE(part8_async.output->enabled && !test.watches[0]->last.contains(red));
+    part8_async = {};
+    REQUIRE(screen.cover(connection));
+    REQUIRE(connection.wait(screen.client, [&] {
+        return test.watches[0]->only(lock_color) && test.watches[1]->only(lock_color);
+    }));
+    screen.unlock();
+    REQUIRE(connection.wait(window, [&] { return !test.lock->active(); }));
+    REQUIRE(test.shows(window, 0, red));
+    return test.clean();
+}
+
+// A monitor that arrives while locked never shows a frame. It never showed the
+// desktop either, so the next lock screen can still take over.
+bool run_lock_takeover(const Fixture &fixture) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, 40, red, "window") && test.shows(window, 0, red));
+    LockScreen first;
+    REQUIRE(test.lock_with(first));
+    test.remove(test.right.get());
+    auto dead = fixture.output();
+    REQUIRE(dead);
+    part8_async = {};
+    part8_async.output = part3_output_handle(dead.get());
+    part8_async.reject_sync_next = UINT32_MAX;
+    REQUIRE(test.add(dead.get(), "dead", 160));
+    REQUIRE(connection.wait(first.client, [&] { return part8_async.attempts > 0; }));
+    REQUIRE(test.lock->status().locked && test.watches.back()->frames == 0);
+    first.kill();
+    REQUIRE(connection.wait(window, [&] { return !test.lock->status().lock_screen; }));
+    LockScreen second;
+    REQUIRE(second.connect(connection));
+    second.request();
+    REQUIRE(connection.wait(second.client, [&] { return second.locked == 1; }));
+    second.unlock();
+    REQUIRE(connection.wait(window, [&] { return !test.lock->active(); }));
+    part8_async = {};
+    test.remove(dead.get());
+    return test.clean();
+}
+
+// Devices come and go with keys and buttons held down.
+bool run_lock_devices(const Fixture &fixture) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    auto &seat = test.seat;
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, 40, red, "window") && test.shows(window, 0, red));
+    // The new device comes first, so the seat never loses its pointer capability,
+    // which would make this client's wl_pointer inert.
+    const auto replug = [&] {
+        auto *fresh = part3_input_create(fixture.backend);
+        seat.devices.reset(fresh);
+        return !seat.input->snapshot().failed;
+    };
+    seat.key_state(KEY_LEFTSHIFT, true);
+    seat.key_state(KEY_A, true);
+    part3_input_button(seat.devices.get(), BTN_LEFT, true);
+    REQUIRE(connection.roundtrip(window));
+    LockScreen screen;
+    REQUIRE(test.lock_with(screen));
+    REQUIRE(replug());
+    REQUIRE(connection.roundtrip(screen.client));
+    const auto keys = window.keys;
+    seat.key(KEY_A);
+    seat.click(60, 45);
+    REQUIRE(connection.roundtrip(screen.client));
+    REQUIRE(screen.pressed.size() == 1 && screen.client.depressed_modifiers == 0);
+    REQUIRE(screen.client.button_releases == 1);
+    // Unplug with keys down on the lock screen, then unlock.
+    seat.key_state(KEY_LEFTSHIFT, true);
+    seat.key_state(KEY_B, true);
+    part3_input_button(seat.devices.get(), BTN_LEFT, true);
+    REQUIRE(connection.roundtrip(screen.client));
+    REQUIRE(replug());
+    screen.unlock();
+    REQUIRE(connection.wait(window, [&] { return window.keyboard_surface == window.surface; }));
+    REQUIRE(connection.roundtrip(window) && window.keys == keys);
+    REQUIRE(window.depressed_modifiers == 0);
+    seat.key(KEY_B);
+    REQUIRE(connection.wait(window, [&] { return window.keys == keys + 1; }));
+    // Unplug while locked, then unlock with no keyboard at all, and plug one in.
+    LockScreen again;
+    REQUIRE(test.lock_with(again));
+    seat.key_state(KEY_C, true);
+    seat.devices.reset();
+    again.unlock();
+    REQUIRE(connection.wait(window, [&] { return !test.lock->active(); }));
+    seat.devices.reset(part3_input_create(fixture.backend));
+    REQUIRE(connection.wait(window, [&] { return window.keyboard_surface == window.surface; }));
+    seat.key(KEY_C);
+    REQUIRE(connection.wait(window, [&] { return window.keys == keys + 2; }));
+    // Lock with no keyboard, then plug one in and type the password.
+    seat.devices.reset();
+    LockScreen blind;
+    REQUIRE(blind.connect(connection));
+    test.confirmed = false;
+    blind.request();
+    REQUIRE(connection.wait(blind.client, [&] { return blind.locked == 1; }));
+    REQUIRE(blind.cover(connection));
+    seat.devices.reset(part3_input_create(fixture.backend));
+    REQUIRE(connection.roundtrip(blind.client));
+    seat.key(KEY_D);
+    REQUIRE(connection.wait(blind.client, [&] { return blind.pressed.size() == 1; }));
+    REQUIRE(connection.roundtrip(window) && window.keys == keys + 2);
+
+    // An app can use up all files, and then a keyboard can't be set up. That must
+    // not end the session, because the console behind it may be open.
+    rlimit limit{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    const auto usual = std::exchange(limit.rlim_cur, 3);
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    const std::unique_ptr<part3_input, decltype(&part3_input_destroy)> unusable(
+        part3_input_create(fixture.backend), part3_input_destroy);
+    limit.rlim_cur = usual;
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    REQUIRE(unusable && !seat.input->snapshot().failed);
+    seat.key(KEY_E);
+    REQUIRE(connection.wait(blind.client, [&] { return blind.pressed.size() == 2; }));
+    return test.clean();
+}
+
+// A long random walk over lock screens, apps, monitors and devices.
+bool run_lock_random(const Fixture &fixture, unsigned seed, int steps) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    auto &seat = test.seat;
+    std::uint32_t random = seed * 2654435761U + 1;
+    const auto roll = [&](std::uint32_t sides) {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        return random % sides;
+    };
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, 40, red, "window") && test.shows(window, 0, red));
+    std::list<LockScreen> lockers;
+    bool present[2] = {true, true};
+    bool active = false;
+    auto keys = window.keys;
+    std::string trail;
+    unsigned lock_count = 0, recorded = 0;
+    std::unique_ptr<Client> viewer;
+    std::unique_ptr<Recorder> recorder;
+    unsigned recorder_frames = 0;
+    const auto check = [&](const char *what, bool may_unlock) {
+        trail += what;
+        trail += ' ';
+        const bool now = test.lock->active();
+        if (active && !now && !may_unlock) {
+            std::fprintf(stderr, "Unlocked by %s\n", what);
+            return false;
+        }
+        REQUIRE(test.clean());
+        if (active && now) {
+            REQUIRE(connection.roundtrip(window));
+            REQUIRE(window.keys == keys && !window.keyboard_surface && !window.pointer_surface);
+        }
+        if (recorder) {
+            REQUIRE(connection.roundtrip(*viewer));
+            if (active && now && recorder->frames != recorder_frames) {
+                ++recorded;
+                REQUIRE(recorder->locked_picture());
+            }
+            recorder_frames = recorder->frames;
+        }
+        lock_count += !active && now;
+        active = now;
+        keys = window.keys;
+        return true;
+    };
+    const auto drop = [&](std::list<LockScreen>::iterator gone) {
+        gone->kill();
+        lockers.erase(gone);
+    };
+    for (int step = 0; step < steps; ++step) {
+        auto chosen = lockers.begin();
+        if (!lockers.empty()) {
+            std::advance(chosen, roll(static_cast<std::uint32_t>(lockers.size())));
+        }
+        const bool has = chosen != lockers.end();
+        const char *what = "nothing";
+        bool may_unlock = false, alive = true;
+        switch (roll(23)) {
+        case 20: {
+            what = "config";
+            auto config = seaside::default_config();
+            config.window.tiling = roll(2);
+            config.window.border_width = static_cast<int>(roll(4));
+            test.desktop.apply_config(config);
+            fixture.scene.set_config_error(
+                roll(2) ? std::optional{seaside::Diagnostic{"config.toml", 3, 1, "render", "bad"}}
+                        : std::nullopt);
+            fixture.scene.set_render_policy(roll(2), SEASIDE_TEARING_ALWAYS, roll(2), 4500);
+            fixture.scene.set_blur(roll(2), 0.5, 2);
+            break;
+        }
+        case 21: {
+            what = "record";
+            recorder.reset();
+            viewer = std::make_unique<Client>();
+            REQUIRE(connection.connect(*viewer));
+            // A sleeping monitor offers no format to record in.
+            const auto awake = [&](bool there, const Output &output) {
+                return !there || part3_output_handle(output.get())->enabled;
+            };
+            if (viewer->outputs[0] && awake(present[0], test.left) &&
+                awake(present[1], test.right)) {
+                recorder = std::make_unique<Recorder>();
+                REQUIRE(recorder->open(connection, *viewer,
+                                       ext_output_image_capture_source_manager_v1_create_source(
+                                           viewer->capture_sources, viewer->outputs[0])));
+                if (recorder->stopped) {
+                    recorder.reset();
+                } else {
+                    recorder->streaming = true;
+                    recorder->request();
+                }
+            }
+            recorder_frames = 0;
+            break;
+        }
+        case 22:
+            // One client that leaves and comes back in the same breath.
+            if (has && chosen->lock && chosen->locked && !chosen->finished) {
+                what = "relock";
+                may_unlock = true;
+                chosen->unlock();
+                chosen->locked = 0;
+                test.confirmed = false;
+                chosen->screens.clear();
+                chosen->request();
+                if (roll(2)) {
+                    // And asks twice.
+                    ext_session_lock_v1_destroy(ext_session_lock_manager_v1_lock(chosen->manager));
+                }
+                alive = connection.roundtrip(chosen->client);
+            }
+            break;
+        case 0:
+        case 1:
+            if (lockers.size() < 3) {
+                what = "lock";
+                auto &fresh = lockers.emplace_back();
+                REQUIRE(fresh.connect(connection));
+                test.confirmed = test.lock->active() && test.confirmed;
+                fresh.request();
+                wl_display_flush(fresh.client.display);
+                if (roll(2)) {
+                    (void)connection.pump(window);
+                }
+            }
+            break;
+        case 2:
+            if (has) {
+                what = "kill";
+                drop(chosen);
+            }
+            break;
+        case 3:
+        case 4:
+        case 5:
+            if (has && chosen->lock && !chosen->outputs.empty()) {
+                what = "surface";
+                const auto n = roll(static_cast<std::uint32_t>(chosen->outputs.size()));
+                alive = chosen->add_surface(connection, chosen->outputs[n].second);
+            }
+            break;
+        case 6:
+        case 7:
+        case 8:
+            if (has && !chosen->screens.empty()) {
+                auto &screen = *std::next(chosen->screens.begin(),
+                                          roll(static_cast<std::uint32_t>(chosen->screens.size())));
+                if (screen.serial && screen.role) {
+                    what = "paint";
+                    alive = chosen->paint(connection, screen);
+                }
+            }
+            break;
+        case 9:
+            if (has && !chosen->screens.empty()) {
+                auto &screen = chosen->screens.back();
+                what = "bad-paint";
+                switch (roll(3)) {
+                case 0:
+                    alive =
+                        connection.attach_subsurface(chosen->client, screen.view, 7, 9, lock_color);
+                    break;
+                case 1:
+                    wl_surface_attach(screen.view.surface, nullptr, 0, 0);
+                    wl_surface_commit(screen.view.surface);
+                    alive = connection.roundtrip(chosen->client);
+                    break;
+                default:
+                    if (screen.role) {
+                        ext_session_lock_surface_v1_ack_configure(screen.role, 12345678);
+                    }
+                    alive = connection.roundtrip(chosen->client);
+                }
+            }
+            break;
+        case 10:
+            if (has && chosen->lock) {
+                what = chosen->locked ? "unlock" : "early-unlock";
+                may_unlock = chosen->locked && !chosen->finished;
+                chosen->unlock();
+                alive = connection.roundtrip(chosen->client);
+            }
+            break;
+        case 11:
+            if (has && !chosen->screens.empty()) {
+                what = "drop-surface";
+                auto &screen = chosen->screens.front();
+                if (screen.role) {
+                    ext_session_lock_surface_v1_destroy(std::exchange(screen.role, nullptr));
+                }
+                if (roll(2)) {
+                    chosen->screens.pop_front();
+                }
+                wl_display_flush(chosen->client.display);
+            }
+            break;
+        case 12: {
+            const auto n = roll(2);
+            auto *output = n ? test.right.get() : test.left.get();
+            if (present[n]) {
+                what = "power";
+                (void)part3_output_set_enabled(output, !part3_output_handle(output)->enabled);
+                fixture.scene.schedule_frame(part3_output_handle(output));
+            }
+            break;
+        }
+        case 13: {
+            const auto n = roll(2);
+            auto &output = n ? test.right : test.left;
+            what = present[n] ? "unplug" : "plug";
+            if (present[n]) {
+                test.remove(output.get());
+                if (roll(2)) {
+                    output.reset();
+                }
+            } else {
+                if (!output) {
+                    output = fixture.output();
+                    REQUIRE(output);
+                }
+                (void)part3_output_set_enabled(output.get(), true);
+                REQUIRE(test.add(output.get(), n ? "right" : "left", n ? 160 : 0));
+            }
+            present[n] = !present[n];
+            break;
+        }
+        case 14: {
+            const auto n = roll(2);
+            if (present[n]) {
+                what = "reject";
+                part8_reject_next_frame(
+                    part3_output_handle(n ? test.right.get() : test.left.get()));
+            }
+            break;
+        }
+        case 15:
+            what = "input";
+            if (test.lock->active()) {
+                part3_input_relative(seat.devices.get(), 3, 1, 3, 1);
+                seat.key(KEY_A + static_cast<int>(roll(5)));
+                seat.key_state(KEY_LEFTMETA, true);
+                seat.key(KEY_Q);
+                seat.key_state(KEY_LEFTMETA, false);
+                seat.click(60 + 160 * roll(2), 45);
+            }
+            break;
+        case 16:
+            what = "replug";
+            seat.devices.reset();
+            seat.devices.reset(part3_input_create(fixture.backend));
+            break;
+        case 17:
+            what = "app";
+            REQUIRE(connection.repaint_surface(window, 100, 60, roll(2) ? red : green));
+            if (roll(2)) {
+                Popup popup;
+                (void)connection.open_popup(window, popup, nullptr, roll(2) ? 1 : 0, 0, nullptr,
+                                            blue);
+            }
+            if (roll(3) == 0) {
+                xdg_toplevel_set_fullscreen(window.toplevel, nullptr);
+            } else {
+                xdg_toplevel_unset_fullscreen(window.toplevel);
+            }
+            REQUIRE(connection.roundtrip(window));
+            break;
+        case 18:
+            what = "dark";
+            test.others_dark = !test.others_dark;
+            break;
+        default:
+            what = "wait";
+            REQUIRE(test.run(window, static_cast<int>(roll(130))));
+        }
+        if (!alive) {
+            drop(chosen);
+        }
+        for (auto next = lockers.begin(); next != lockers.end();) {
+            const auto locker = next++;
+            if (!connection.roundtrip(locker->client)) {
+                drop(locker);
+            }
+        }
+        if (!check(what, may_unlock)) {
+            std::fprintf(stderr, "seed %u step %d: %s\n", seed, step, trail.c_str());
+            return false;
+        }
+    }
+    // Whatever happened, a new lock screen must be able to end it.
+    test.others_dark = true;
+    while (!lockers.empty()) {
+        drop(lockers.begin());
+    }
+    REQUIRE(test.run(window, 30));
+    for (const bool right : {false, true}) {
+        if (!present[right]) {
+            auto &output = right ? test.right : test.left;
+            if (!output) {
+                output = fixture.output();
+            }
+            (void)part3_output_set_enabled(output.get(), true);
+            REQUIRE(test.add(output.get(), right ? "right" : "left", right ? 160 : 0));
+        }
+        (void)part3_output_set_enabled(right ? test.right.get() : test.left.get(), true);
+        fixture.scene.schedule_frame(
+            part3_output_handle(right ? test.right.get() : test.left.get()));
+    }
+    LockScreen rescue;
+    REQUIRE(rescue.connect(connection));
+    rescue.request();
+    if (!connection.wait(rescue.client, [&] { return rescue.locked == 1; })) {
+        std::fprintf(stderr, "seed %u: locked out: %s\n", seed, trail.c_str());
+        return false;
+    }
+    // It gets the keyboard, and the desktop gets it back afterwards.
+    REQUIRE(rescue.cover(connection));
+    REQUIRE(connection.wait(rescue.client, [&] { return rescue.has_keyboard(); }));
+    for (const auto key : {KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_ENTER}) {
+        seat.key(key);
+    }
+    REQUIRE(connection.wait(rescue.client, [&] { return rescue.released.size() == 6; }));
+    REQUIRE(rescue.pressed.size() == 6);
+    seat.click(60, 45);
+    REQUIRE(connection.wait(rescue.client, [&] { return rescue.client.button_releases == 1; }));
+    rescue.unlock();
+    REQUIRE(connection.wait(
+        window, [&] { return !test.lock->active() && window.keyboard_surface == window.surface; }));
+    keys = window.keys;
+    seat.key(KEY_A);
+    REQUIRE(connection.wait(window, [&] { return window.keys == keys + 1; }));
+    // Enough happened for this to mean something.
+    REQUIRE(lock_count && recorded);
+    return test.clean();
+}
+
+// The session ends while it is locked.
+bool run_lock_teardown(const Fixture &fixture, int state) {
+    LockTest test(fixture);
+    REQUIRE(test.start());
+    auto &connection = test.connection;
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, 40, red, "window") && test.shows(window, 0, red));
+    LockScreen screen;
+    REQUIRE(screen.connect(connection));
+    if (state == 0) {
+        test.others_dark = false;
+        screen.request();
+        REQUIRE(test.run(screen.client, 40));
+    } else {
+        REQUIRE(test.lock_with(screen));
+        if (state == 2) {
+            screen.kill();
+            REQUIRE(connection.wait(window, [&] { return !test.lock->status().lock_screen; }));
+        }
+    }
+    // As shut_down does: the lock's owner goes first and never unlocks.
+    test.lock.reset();
+    REQUIRE(connection.repaint_surface(window, 100, 60, green));
+    REQUIRE(test.run(window, 150));
+    seaside_scene_target hit{};
+    REQUIRE(!fixture.scene.window_at(40, 45, hit) || hit.surface != nullptr);
+    for (const auto &watch : test.watches) {
+        REQUIRE(watch->leaks == 0);
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1693,6 +2273,25 @@ int main(int argc, char **argv) {
         {"requests", [&] { return run_fixture(config, run_lock_requests); }},
         {"capture", [&] { return run_fixture(config, run_lock_capture); }},
         {"scanout", [&] { return run_fixture(plain, run_lock_scanout); }},
+        {"stuck-monitor", [&] { return run_fixture(config, run_lock_stuck_monitor); }},
+        {"takeover", [&] { return run_fixture(config, run_lock_takeover); }},
+        {"devices", [&] { return run_fixture(config, run_lock_devices); }},
+        {"teardown",
+         [&] {
+             return std::ranges::all_of(std::array{0, 1, 2}, [&](int state) {
+                 return run_fixture(config, [state](const Fixture &fixture) {
+                     return run_lock_teardown(fixture, state);
+                 });
+             });
+         }},
+        {"random",
+         [&] {
+             return std::ranges::all_of(std::array{1U, 2U, 3U, 4U, 5U, 6U}, [&](unsigned seed) {
+                 return run_fixture(seed % 2 ? tiled : config, [seed](const Fixture &fixture) {
+                     return run_lock_random(fixture, seed, 250);
+                 });
+             });
+         }},
     };
     const auto scenario = argc == 2 ? scenarios.find(argv[1]) : scenarios.end();
     if (scenario == scenarios.end()) {
