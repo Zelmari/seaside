@@ -913,6 +913,9 @@ static uint64_t window_event(void *data, const struct seaside_scene_window_event
     if (event->kind == SEASIDE_WINDOW_MAPPED) {
         place_window(placement->scene, event->id, 2, 3, true);
     }
+    if (event->kind == SEASIDE_WINDOW_METADATA_CHANGED) {
+        seaside_scene_publish_window_text(placement->scene, event->id);
+    }
     return 0;
 }
 

@@ -2,6 +2,7 @@
 #define SEASIDE_DESKTOP_HPP
 
 #include "scene.hpp"
+#include "update_limiter.hpp"
 #include "window_manager.hpp"
 
 #include <functional>
@@ -36,7 +37,7 @@ class Desktop final {
     void on_attention(std::function<void(WindowId, WorkspaceId)> notify) {
         attention_ = std::move(notify);
     }
-    // A mapped window changed its title, app ID or icon.
+    // A mapped window changed its title, app ID or icon. Fast changes are grouped.
     void on_metadata(std::function<void(WindowId)> notify) { metadata_ = std::move(notify); }
     wlr_output *focused_output_handle() const noexcept;
     // The monitor that owns the window's workspace, also while it is hidden.
@@ -116,6 +117,7 @@ class Desktop final {
     static std::uint64_t on_window(void *self, const seaside_scene_window_event *event) noexcept;
     static void on_layer_changed(void *self, bool work_area_changed) noexcept;
     static int on_opening_deadline(void *self) noexcept;
+    void publish_metadata(WindowId id);
     static void before_output_frame(void *self, wlr_output *output) noexcept;
     std::uint64_t window_event(const seaside_scene_window_event &event);
     void project_all();
@@ -143,6 +145,7 @@ class Desktop final {
     std::function<void()> projected_;
     std::function<void(WindowId, WorkspaceId)> attention_;
     std::function<void(WindowId)> metadata_;
+    UpdateLimiter metadata_limiter_{[this](WindowId id) { publish_metadata(id); }};
     FullscreenAspect fullscreen_aspect_ = FullscreenAspect::preserve;
     std::map<wlr_output *, Output> outputs_;
     std::map<WindowId, PresentedWindow> presented_;

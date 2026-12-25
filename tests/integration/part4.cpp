@@ -1,6 +1,7 @@
 #include "alpha-modifier-v1-client-protocol.h"
 #include "automation.hpp"
 #include "desktop.hpp"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include "ext-workspace-v1-client-protocol.h"
@@ -277,6 +278,7 @@ struct Client {
     std::map<std::string, std::uint32_t, std::less<>> versions;
     std::uint32_t window_list_global = 0;
     std::uint32_t workspace_list_global = 0;
+    std::uint32_t capture_list_global = 0;
     std::uint32_t sandbox_global = 0;
     unsigned pointer_motions = 0;
     std::uint32_t button_serial = 0;
@@ -486,6 +488,8 @@ void global(void *data, wl_registry *registry, std::uint32_t name, const char *i
         client.window_list_global = name;
     } else if (std::strcmp(interface, ext_workspace_manager_v1_interface.name) == 0) {
         client.workspace_list_global = name;
+    } else if (std::strcmp(interface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
+        client.capture_list_global = name;
     } else if (std::strcmp(interface, wp_security_context_manager_v1_interface.name) == 0) {
         client.sandbox_global = name;
     } else if (std::strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0) {
@@ -7992,6 +7996,104 @@ bool run_window_list_opening(const Fixture &fixture) {
     return true;
 }
 
+// Follows one window in the list that thumbnails use.
+struct CaptureList {
+    ~CaptureList() {
+        if (handle) {
+            ext_foreign_toplevel_handle_v1_destroy(handle);
+        }
+        if (list) {
+            ext_foreign_toplevel_list_v1_destroy(list);
+        }
+    }
+    void bind(const Client &client) {
+        static const ext_foreign_toplevel_handle_v1_listener window_listener{
+            .closed = [](void *, ext_foreign_toplevel_handle_v1 *) {},
+            .done = [](void *, ext_foreign_toplevel_handle_v1 *) {},
+            .title =
+                [](void *data, ext_foreign_toplevel_handle_v1 *, const char *title) {
+                    auto &self = *static_cast<CaptureList *>(data);
+                    self.title = title;
+                    ++self.titles;
+                },
+            .app_id = [](void *data, ext_foreign_toplevel_handle_v1 *,
+                         const char *app_id) { static_cast<CaptureList *>(data)->app_id = app_id; },
+            .identifier = [](void *, ext_foreign_toplevel_handle_v1 *, const char *) {}};
+        static const ext_foreign_toplevel_list_v1_listener listener{
+            .toplevel =
+                [](void *data, ext_foreign_toplevel_list_v1 *,
+                   ext_foreign_toplevel_handle_v1 *handle) {
+                    static_cast<CaptureList *>(data)->handle = handle;
+                    ext_foreign_toplevel_handle_v1_add_listener(handle, &window_listener, data);
+                },
+            .finished = [](void *, ext_foreign_toplevel_list_v1 *) {}};
+        list = static_cast<ext_foreign_toplevel_list_v1 *>(
+            wl_registry_bind(client.registry, client.capture_list_global,
+                             &ext_foreign_toplevel_list_v1_interface, 1));
+        ext_foreign_toplevel_list_v1_add_listener(list, &listener, this);
+    }
+
+    ext_foreign_toplevel_list_v1 *list = nullptr;
+    ext_foreign_toplevel_handle_v1 *handle = nullptr;
+    std::string title, app_id;
+    unsigned titles = 0;
+};
+
+// A window that rewrites its title without pause must not flood its listeners.
+bool run_window_list_titles(const Fixture &fixture) {
+    WindowListTest test(fixture);
+    REQUIRE(test.start());
+    const auto capture = seaside::OutputCapture::create(fixture.display);
+    REQUIRE(capture && fixture.scene.enable_window_capture(fixture.allocator, fixture.renderer,
+                                                           capture->copy_manager()));
+    auto &connection = test.connection;
+    Client window;
+    WindowId id{};
+    REQUIRE(test.map(window, id, "first"));
+    Taskbar bar;
+    REQUIRE(test.start_bar(bar) && bar.client.capture_list_global);
+    CaptureList thumbnails;
+    thumbnails.bind(bar.client);
+    REQUIRE(connection.wait(bar.client, [&] { return thumbnails.title == "first"; }));
+    const auto &shown = *bar.windows.front();
+
+    // One change arrives without waiting for a timer.
+    xdg_toplevel_set_title(window.toplevel, "second");
+    REQUIRE(connection.roundtrip(window) && test.settle(bar));
+    REQUIRE(shown.title == "second" && thumbnails.title == "second");
+
+    using Clock = std::chrono::steady_clock;
+    const auto before = shown.titles;
+    const auto thumbnails_before = thumbnails.titles;
+    const auto start = Clock::now();
+    unsigned changes = 0;
+    while (Clock::now() - start < std::chrono::milliseconds(350)) {
+        for (unsigned i = 0; i < 50; ++i) {
+            xdg_toplevel_set_title(window.toplevel, std::to_string(++changes).c_str());
+        }
+        REQUIRE(connection.roundtrip(window) && connection.roundtrip(bar.client));
+    }
+    xdg_toplevel_set_title(window.toplevel, "last");
+    xdg_toplevel_set_app_id(window.toplevel, "org.example.Last");
+    REQUIRE(connection.roundtrip(window));
+    REQUIRE(connection.wait(bar.client, [&] {
+        return shown.title == "last" && shown.app_id == "org.example.Last" &&
+               thumbnails.title == "last" && thumbnails.app_id == "org.example.Last";
+    }));
+    const auto passed = Clock::now() - start;
+    const auto limit = static_cast<unsigned>(passed / seaside::UpdateLimiter::interval) + 1;
+    REQUIRE(changes > 100 && shown.titles - before <= limit && shown.titles - before >= 3);
+    REQUIRE(thumbnails.titles - thumbnails_before <= limit);
+
+    // A waiting change does not outlive its window.
+    xdg_toplevel_set_title(window.toplevel, "late");
+    window.destroy_window();
+    REQUIRE(connection.roundtrip(window));
+    REQUIRE(connection.wait(bar.client, [&] { return bar.open() == 0; }));
+    REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
 bool run_window_list_after_display(const seaside::Config &config) {
     auto server = seaside::Server::create();
     REQUIRE(server && start_fixture_server(**server, false, nullptr));
@@ -8622,6 +8724,7 @@ int main(int argc, char **argv) {
                        run_fixture(config, run_window_list_requests) &&
                        run_fixture(config, run_window_list_clients) &&
                        run_fixture(tiled, run_window_list_opening) &&
+                       run_fixture(config, run_window_list_titles) &&
                        run_window_list_after_display(config)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;

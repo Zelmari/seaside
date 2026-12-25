@@ -68,7 +68,6 @@ struct seaside_window_source {
     struct wl_event_source *timer;
     struct wl_list observers;
     struct wl_list painted_link, painted_sessions;
-    struct wl_listener title, app_id;
     seaside_window_cursor_fn cursor;
     void *cursor_data;
     size_t active;
@@ -870,23 +869,13 @@ foreign_state(const struct wlr_xdg_toplevel *toplevel, struct foreign_metadata *
     };
 }
 
-static void update_metadata(struct seaside_window_source *target) {
-    struct foreign_metadata metadata;
-    struct wlr_ext_foreign_toplevel_handle_v1_state state =
-        foreign_state(target->toplevel, &metadata);
-    wlr_ext_foreign_toplevel_handle_v1_update_state(target->handle, &state);
-}
-
-static void title_changed(struct wl_listener *listener, void *data) noexcept {
-    (void)data;
-    struct seaside_window_source *target = wl_container_of(listener, target, title);
-    update_metadata(target);
-}
-
-static void app_id_changed(struct wl_listener *listener, void *data) noexcept {
-    (void)data;
-    struct seaside_window_source *target = wl_container_of(listener, target, app_id);
-    update_metadata(target);
+void seaside_window_capture_update_text(struct seaside_window_source *target) {
+    if (target) {
+        struct foreign_metadata metadata;
+        struct wlr_ext_foreign_toplevel_handle_v1_state state =
+            foreign_state(target->toplevel, &metadata);
+        wlr_ext_foreign_toplevel_handle_v1_update_state(target->handle, &state);
+    }
 }
 
 struct seaside_window_source *seaside_window_capture_map(struct seaside_window_capture *capture,
@@ -921,10 +910,6 @@ struct seaside_window_source *seaside_window_capture_map(struct seaside_window_c
     wl_list_init(&target->observers);
     wl_list_init(&target->painted_sessions);
     wlr_ext_image_capture_source_v1_init(&target->source, &window_source_impl);
-    target->title.notify = title_changed;
-    target->app_id.notify = app_id_changed;
-    wl_signal_add(&toplevel->events.set_title, &target->title);
-    wl_signal_add(&toplevel->events.set_app_id, &target->app_id);
     seaside_window_capture_commit(target);
     return target;
 }
@@ -934,8 +919,6 @@ void seaside_window_capture_unmap(struct seaside_window_source *target) {
         wlr_ext_image_capture_source_v1_finish(&target->source);
         wlr_swapchain_destroy(target->swapchain);
         wlr_ext_foreign_toplevel_handle_v1_destroy(target->handle);
-        wl_list_remove(&target->title.link);
-        wl_list_remove(&target->app_id.link);
         wl_event_source_remove(target->timer);
         free(target);
     }

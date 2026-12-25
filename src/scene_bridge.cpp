@@ -4116,6 +4116,12 @@ seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t i
     };
 }
 
+void seaside_scene_publish_window_text(struct seaside_scene_bridge *scene, uint64_t id) {
+    if (struct scene_view *view = find_view(scene, id)) {
+        seaside_window_capture_update_text(view->capture);
+    }
+}
+
 static struct scene_view *node_view(struct seaside_scene_bridge *scene,
                                     struct wlr_scene_node *node) {
     while (node->parent && node->parent != scene->windows) {
