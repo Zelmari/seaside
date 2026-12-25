@@ -523,6 +523,31 @@ change is saved to the configuration and applies from the next frame. In `seasid
 entry's `source` shows whether applied tearing was asked for (`client`) or
 `forced`.
 
+### Popups over fullscreen apps
+
+A fullscreen app hides the bars and popups on its display. To see volume and
+notification popups in games and films, run this, or set
+`overlays_over_fullscreen = true` in `[render]`:
+
+```sh
+seasidectl settings set render.overlays_over_fullscreen true
+```
+
+The change applies at once, even to a popup that is already open.
+
+- **Which popups show.** Only those on the layer called `overlay`. Bars
+  normally use `top`, so they stay hidden. If your notifications do not show,
+  look for a layer setting in the program that draws them. For Mako it is
+  `layer=overlay`.
+- **What it costs.** Nothing while no popup is open. While one is open, tearing
+  and direct scanout pause on that display, so a game can respond a little
+  slower. Both return when the popup closes. A program that keeps an empty,
+  transparent overlay open pauses them the whole time.
+- **Keyboard and mouse.** The app keeps the keyboard. You can click a popup, but
+  while a game holds the mouse pointer, clicks still go to the game.
+
+A launcher or menu that asks for the keyboard shows with either setting.
+
 ## Control the session
 
 Run `seasidectl` in `foot` or another terminal launched inside the running
@@ -558,6 +583,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl settings set power.profile balanced` | Save and apply a power profile. Use `system` to follow system policy. |
 | `seasidectl settings set cursor.theme Adwaita` | Save and apply a pointer theme. Use `cursor.size` for the size and `auto` to follow the environment. |
 | `seasidectl settings set clipboard.history true` | Turn the clipboard history on or off and save it |
+| `seasidectl settings set render.overlays_over_fullscreen true` | Show or hide [popups over fullscreen apps](#popups-over-fullscreen-apps) and save it |
 | `seasidectl settings set idle.display_off_after_minutes 15` | Set the shared display idle timeout |
 | `seasidectl keybind set Super+N 'night_light toggle'` | Save and apply a shortcut. Use `keybind unset CHORD` to remove it or `keybind reset` for defaults. |
 | `seasidectl debug render` | Show rendering, presentation, and trace status |
@@ -757,7 +783,8 @@ asked for exclusive keyboard use.
   copy the screenshot bindings from the [example config](config.example.toml).
 - **Panels.** External panels that use Wayland layer-shell can
   run alongside Seaside. Ordinary layers hide while an app is fullscreen on
-  that display and return afterward. A panel can also
+  that display and return afterward. You can
+  [keep popups visible](#popups-over-fullscreen-apps). A panel can also
   [list and control windows](#taskbars-and-docks) and
   [show the workspaces](#workspace-buttons).
 

@@ -27,6 +27,8 @@ struct TtyPointerTarget {
     double sx, sy;
     std::uint64_t window_id;
     double lx = 0, ly = 0;
+    // Set by the caller to ignore the layers above the windows.
+    bool below_layers = false;
 };
 
 struct TtyInputSnapshot {

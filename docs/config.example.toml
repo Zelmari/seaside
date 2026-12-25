@@ -170,6 +170,10 @@ adaptive_sync = "off"
 tearing = "client"
 # "preserve" (default) for aspect ratio / bars, or "stretch" to fill.
 fullscreen_aspect = "preserve"
+# true = show the "overlay" layer above fullscreen windows; false (default) hides it.
+# Volume and notification popups often use this layer. Bars do not, and stay hidden.
+# Tearing and direct scanout pause while something is shown above the window.
+overlays_over_fullscreen = false
 
 [render.blur]
 # Blur the backdrop behind translucent windows. Off by default.

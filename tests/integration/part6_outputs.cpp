@@ -752,7 +752,8 @@ TEST_F(OutputTrial, ReportsTheTearingModeAndSwitchesItWithoutAnOutputApply) {
     EXPECT_EQ(settings_render["tearing"], "client");
     // render.adaptive_sync shares the object; tearing must not replace it.
     EXPECT_TRUE(settings_render.contains("adaptive_sync"));
-    EXPECT_EQ(settings_render.size(), 2U);
+    EXPECT_EQ(settings_render["overlays_over_fullscreen"], false);
+    EXPECT_EQ(settings_render.size(), 3U);
     EXPECT_EQ(query("query.outputs")["outputs"].at(0)["tearing"], unsupported);
 
     // A settings update of the tearing mode commits without an output apply.
@@ -769,6 +770,16 @@ TEST_F(OutputTrial, ReportsTheTearingModeAndSwitchesItWithoutAnOutputApply) {
     EXPECT_EQ(drm.commits.size(), commits);
     EXPECT_EQ(query("query.tearing")["mode"], "always");
     EXPECT_EQ(query("query.settings")["render"]["tearing"], "always");
+    // Neither does a change of the overlays above fullscreen windows.
+    edited.reset();
+    live->edit({Setting::overlays_over_fullscreen, true},
+               [&](LiveConfig::EditResult result) { edited = std::move(result); });
+    ASSERT_TRUE(wait(
+        [&] { return edited && live->transaction().active().render.overlays_over_fullscreen; }));
+    ASSERT_TRUE(*edited);
+    EXPECT_EQ(output_applies, applies);
+    EXPECT_EQ(drm.commits.size(), commits);
+    EXPECT_EQ(query("query.settings")["render"]["overlays_over_fullscreen"], true);
     // Another render change still goes through the outputs.
     ASSERT_NO_FATAL_FAILURE(replace("[render]\ntearing='always'\ndirect_scanout=false\n"));
     ASSERT_TRUE(wait([this] { return !live->transaction().active().render.direct_scanout; }));

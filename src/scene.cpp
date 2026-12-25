@@ -236,6 +236,10 @@ seaside_scene_rect Scene::layer_work_area(wlr_output *output, seaside_scene_rect
     return seaside_scene_layer_work_area(bridge_.get(), output, bounds, fullscreen);
 }
 
+void Scene::set_overlays_over_fullscreen(bool shown) noexcept {
+    seaside_scene_set_overlays_over_fullscreen(bridge_.get(), shown);
+}
+
 void Scene::dismiss_unfocused_grabs(wlr_surface *target) noexcept {
     seaside_scene_dismiss_unfocused_grabs(bridge_.get(), target);
 }

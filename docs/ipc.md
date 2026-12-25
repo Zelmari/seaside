@@ -445,7 +445,7 @@ No parameters. Command: `seasidectl settings`
 | `idle` | object | `display_off_after_minutes`, from 0 (never) to 1440 |
 | `window` | object | `allow_edge_drag`, a boolean |
 | `clipboard` | object | `history`, a boolean |
-| `render` | object | `tearing` is the mode, as in [`query.tearing`](#querytearing). `adaptive_sync` is the whole result of [`query.adaptive_sync`](#queryadaptive_sync). |
+| `render` | object | `tearing` is the mode, as in [`query.tearing`](#querytearing). `overlays_over_fullscreen` is a boolean. `adaptive_sync` is the whole result of [`query.adaptive_sync`](#queryadaptive_sync). |
 | `power` | object | The power profile, see below |
 | `cursor` | object | The cursor theme and size, see below |
 | `applications` | object | The default apps, see below |
@@ -488,7 +488,7 @@ for each configured file type, with the type as the key. Each has these fields:
   "idle":{"display_off_after_minutes":15},
   "window":{"allow_edge_drag":true},
   "clipboard":{"history":false},
-  "render":{"tearing":"client",
+  "render":{"tearing":"client","overlays_over_fullscreen":false,
     "adaptive_sync":{"mode":"fullscreen","outputs":[{"output_id":"out-1","supported":true,
       "applied":false,"reason":null,"requested":false,"pending":false}]}},
   "power":{"requested":"balanced","effective":"balanced",
@@ -1359,6 +1359,7 @@ Command: `seasidectl settings set SETTING VALUE`, and for shortcuts
 | `clipboard.history` | boolean |
 | `render.adaptive_sync` | `off`, `fullscreen`, `always` or `toggle` |
 | `render.tearing` | `off`, `client`, `always` or `toggle` |
+| `render.overlays_over_fullscreen` | boolean: whether the `overlay` layer stays visible above fullscreen windows |
 | `cursor.theme` | the name of a cursor theme, or `auto` |
 | `cursor.size` | integer from 8 to 128, or `auto` |
 

@@ -31,6 +31,7 @@ struct seaside_layer_scene {
     void *data;
     struct layer_surface *selected;
     uint64_t arranges;
+    bool overlays_over_fullscreen;
     // The next update reports a work-area change, or a shown layer that is gone.
     bool work_changed, shown_removed;
 };
@@ -114,9 +115,15 @@ static void hide_surface(struct layer_surface *surface) {
     dismiss_popups(surface);
 }
 
+static bool shown_over_fullscreen(const struct layer_surface *surface) {
+    return exclusive_keyboard(surface) ||
+           (surface->owner->overlays_over_fullscreen &&
+            surface->role->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+}
+
 static void set_visibility(struct layer_surface *surface) {
     const bool visible = surface->role->surface->mapped &&
-                         (!surface->output->fullscreen || exclusive_keyboard(surface));
+                         (!surface->output->fullscreen || shown_over_fullscreen(surface));
     wlr_scene_node_set_enabled(&surface->tree->node, visible);
     const bool was_visible = surface->visible;
     surface->visible = visible;
@@ -532,6 +539,21 @@ void seaside_layer_scene_set_handler(struct seaside_layer_scene *layers,
     layers->data = data;
 }
 
+void seaside_layer_scene_set_overlays_over_fullscreen(struct seaside_layer_scene *layers,
+                                                      bool shown) {
+    if (layers->overlays_over_fullscreen == shown) {
+        return;
+    }
+    layers->overlays_over_fullscreen = shown;
+    struct layer_output *output;
+    wl_list_for_each(output, &layers->outputs, link) {
+        if (output->fullscreen) {
+            output->dirty = true;
+            schedule_update(layers);
+        }
+    }
+}
+
 bool seaside_layer_scene_add_output(struct seaside_layer_scene *layers, struct wlr_output *output,
                                     struct seaside_scene_rect bounds) {
     struct layer_output *record = static_cast<layer_output *>(calloc(1, sizeof(*record)));
@@ -599,6 +621,12 @@ struct seaside_scene_rect seaside_layer_scene_work_area(struct seaside_layer_sce
     if (record->fullscreen != fullscreen) {
         record->fullscreen = fullscreen;
         arrange_output(layers, record);
+        // An overlay that a click gave the keyboard may stay visible, but the
+        // window that just went fullscreen gets the keyboard.
+        if (fullscreen && layers->selected && layers->selected->output == record &&
+            !exclusive_keyboard(layers->selected)) {
+            layers->selected = nullptr;
+        }
     }
     // The desktop projects with this area and the layers now shown here.
     record->published = record->work;

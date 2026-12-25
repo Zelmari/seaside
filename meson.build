@@ -882,7 +882,7 @@ test('part8-input-before-frame', input_before_frame, suite: ['integration', 'par
 tearing_fixture_sources = [
   'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
   xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
-  display_protocols['content-type-v1'],
+  display_protocols['content-type-v1'], layer_client, layer_client_code,
 ]
 tearing_fixture_link_args = [
   '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
@@ -1223,6 +1223,10 @@ test('part13-sandboxed-app', part4_fixture, args: ['sandboxed-app'],
 )
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},
+)
+test('part9-overlays-over-fullscreen', part4_fixture, args: ['overlays-over-fullscreen'],
+  suite: ['integration', 'part9'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1'},
 )
 test('part9-fullscreen-stability', part4_fixture, args: ['fullscreen-stability'],
   suite: ['integration', 'part9'], timeout: 30,
