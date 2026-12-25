@@ -13,6 +13,7 @@
 extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_idle_inhibit_v1.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
 }
 
 namespace seaside {
@@ -144,7 +145,8 @@ std::unique_ptr<IdlePower> IdlePower::create(wl_event_loop *loop, wl_display *di
         return nullptr;
     }
     idle->inhibitors_ = Inhibitors::create(*idle, display);
-    return idle->inhibitors_ ? std::move(idle) : nullptr;
+    idle->notifier_ = wlr_idle_notifier_v1_create(display);
+    return idle->inhibitors_ && idle->notifier_ ? std::move(idle) : nullptr;
 }
 
 IdlePower::~IdlePower() {
@@ -185,9 +187,15 @@ void IdlePower::set_active(bool active) noexcept {
     if (!active_) {
         check_queued_ = false;
         arm(0);
+        // Nothing is visible on another virtual terminal, so nothing keeps the
+        // session awake. Programs that lock an unattended session still can.
+        wlr_idle_notifier_v1_set_inhibited(notifier_, false);
         return;
     }
+    // Someone came back.
     last_activity_ = now_();
+    notify_activity();
+    wlr_idle_notifier_v1_set_inhibited(notifier_, inhibited_);
     for (auto &[output, state] : outputs_) {
         state.retry.reset();
     }
@@ -201,10 +209,17 @@ void IdlePower::visibility_changed() noexcept {
     }
 }
 
+void IdlePower::notify_activity() noexcept {
+    if (seat_) {
+        wlr_idle_notifier_v1_notify_activity(notifier_, seat_);
+    }
+}
+
 void IdlePower::activity() noexcept {
     if (!active_) {
         return;
     }
+    notify_activity();
     const auto now = last_activity_ = now_();
     if (!activity_needs_scan_) {
         return;
@@ -245,6 +260,7 @@ void IdlePower::update() {
             last_activity_ = now;
         if (inhibited_ != visible_inhibitor) {
             inhibited_ = visible_inhibitor;
+            wlr_idle_notifier_v1_set_inhibited(notifier_, inhibited_);
             for (auto &[output, state] : outputs_)
                 state.retry.reset();
         }

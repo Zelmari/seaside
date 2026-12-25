@@ -167,6 +167,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (!idle_) {
             return false;
         }
+        idle_->set_seat(input_->seat());
         auto capture = seaside::OutputCapture::create(server_.display());
         if (!capture) {
             return false;

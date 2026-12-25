@@ -117,6 +117,7 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/alpha-modifier/alpha-modifier-v1',
                     'staging/security-context/security-context-v1',
                     'staging/ext-workspace/ext-workspace-v1',
+                    'staging/ext-idle-notify/ext-idle-notify-v1',
                     'staging/xdg-toplevel-icon/xdg-toplevel-icon-v1']
   name = protocol.split('/')[-1]
   xml = wayland_protocol_dir / (protocol + '.xml')
@@ -705,7 +706,8 @@ idle_foundation = static_library(
 )
 idle_tests = executable(
   'seaside-part9-idle-tests',
-  ['tests/unit/idle_power_test.cpp', idle_inhibit_client, idle_inhibit_code],
+  ['tests/unit/idle_power_test.cpp', idle_inhibit_client, idle_inhibit_code,
+   display_protocols['ext-idle-notify-v1']],
   include_directories: include_directories('src', 'tests/unit'),
   dependencies: [gtest, wlroots, wayland_server, wayland_client],
   link_with: [idle_foundation, core], install: false,

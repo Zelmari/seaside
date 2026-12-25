@@ -1,3 +1,4 @@
+#include "ext-idle-notify-v1-client-protocol.h"
 #include "idle-inhibit-client-protocol.h"
 #include "idle_power.hpp"
 #include "wlroots_bridge.hpp"
@@ -7,6 +8,8 @@
 #include <cstring>
 #include <gtest/gtest.h>
 #include <poll.h>
+#include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,6 +21,7 @@
 extern "C" {
 wlr_renderer *wlr_pixman_renderer_create();
 bool wlr_renderer_init_wl_shm(wlr_renderer *renderer, wl_display *display);
+wlr_seat *wlr_seat_create(wl_display *display, const char *name);
 wlr_surface *wlr_surface_from_resource(wl_resource *resource);
 void wlr_surface_map(wlr_surface *surface);
 void wlr_surface_for_each_surface(wlr_surface *surface,
@@ -84,6 +88,9 @@ class IdleTrial : public testing::Test {
             },
             [this] { return now_; });
         ASSERT_NE(idle_, nullptr);
+        auto *seat = wlr_seat_create(server_, "seat0");
+        ASSERT_NE(seat, nullptr);
+        idle_->set_seat(seat);
         ASSERT_TRUE(idle_->add(&left_));
         ASSERT_TRUE(idle_->add(&right_));
         idle_->set_active(true);
@@ -93,6 +100,12 @@ class IdleTrial : public testing::Test {
     void TearDown() override {
         if (manager_) {
             zwp_idle_inhibit_manager_v1_destroy(manager_);
+        }
+        if (notifier_) {
+            ext_idle_notifier_v1_destroy(notifier_);
+        }
+        if (seat_) {
+            wl_seat_destroy(seat_);
         }
         if (compositor_) {
             wl_compositor_destroy(compositor_);
@@ -144,6 +157,12 @@ class IdleTrial : public testing::Test {
         } else if (std::strcmp(interface, zwp_idle_inhibit_manager_v1_interface.name) == 0) {
             self.manager_ = static_cast<zwp_idle_inhibit_manager_v1 *>(
                 wl_registry_bind(registry, name, &zwp_idle_inhibit_manager_v1_interface, 1));
+        } else if (std::strcmp(interface, ext_idle_notifier_v1_interface.name) == 0) {
+            self.notifier_ = static_cast<ext_idle_notifier_v1 *>(
+                wl_registry_bind(registry, name, &ext_idle_notifier_v1_interface, 2));
+        } else if (std::strcmp(interface, wl_seat_interface.name) == 0) {
+            self.seat_ =
+                static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, 1));
         } else if (std::strcmp(interface, wl_subcompositor_interface.name) == 0) {
             self.subcompositor_ = static_cast<wl_subcompositor *>(
                 wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
@@ -198,6 +217,73 @@ class IdleTrial : public testing::Test {
         ASSERT_TRUE(done);
     }
 
+    // A program that waits for the session to be idle, such as swayidle.
+    struct Watcher {
+        Watcher(IdleTrial &fixture, bool input_only = false)
+            : trial(fixture),
+              notification(input_only ? ext_idle_notifier_v1_get_input_idle_notification(
+                                            trial.notifier_, timeout.count(), trial.seat_)
+                                      : ext_idle_notifier_v1_get_idle_notification(
+                                            trial.notifier_, timeout.count(), trial.seat_)) {
+            static const ext_idle_notification_v1_listener listener{
+                .idled =
+                    [](void *data, ext_idle_notification_v1 *) {
+                        auto &watcher = *static_cast<Watcher *>(data);
+                        watcher.add("idle ");
+                        EXPECT_GE(watcher.last_event - watcher.trial.last_input_, timeout);
+                    },
+                .resumed =
+                    [](void *data, ext_idle_notification_v1 *) {
+                        static_cast<Watcher *>(data)->add("resumed ");
+                    }};
+            ext_idle_notification_v1_add_listener(notification, &listener, this);
+        }
+        ~Watcher() { ext_idle_notification_v1_destroy(notification); }
+        Watcher(const Watcher &) = delete;
+        Watcher &operator=(const Watcher &) = delete;
+
+        void add(const char *event) {
+            events += event;
+            last_event = IdlePower::Clock::now();
+        }
+
+        // These follow the real clock, unlike display sleep in this fixture. A
+        // busy machine only makes events late, so tests never expect one by a
+        // certain time.
+        static constexpr std::chrono::milliseconds timeout{80};
+        IdleTrial &trial;
+        ext_idle_notification_v1 *notification;
+        std::string events;
+        IdlePower::Clock::time_point last_event{};
+    };
+
+    void input() {
+        last_input_ = IdlePower::Clock::now();
+        idle_->activity();
+    }
+
+    // Runs both sides until the program's events end like this.
+    void wait_for(const Watcher &program, std::string_view events) {
+        const auto deadline = IdlePower::Clock::now() + 10s;
+        while (!program.events.ends_with(events)) {
+            ASSERT_LT(IdlePower::Clock::now(), deadline) << program.events;
+            ASSERT_NO_FATAL_FAILURE(run(5ms));
+        }
+    }
+
+    // Runs both sides for a while. Input arrives every few milliseconds if asked.
+    void run(std::chrono::milliseconds time, bool with_input = false) {
+        const auto end = IdlePower::Clock::now() + time;
+        while (IdlePower::Clock::now() < end) {
+            if (with_input) {
+                input();
+            }
+            ASSERT_NO_FATAL_FAILURE(roundtrip());
+            ASSERT_GE(wl_event_loop_dispatch(loop_, 5), 0);
+        }
+        ASSERT_NO_FATAL_FAILURE(roundtrip());
+    }
+
     void wait_for_subsurface_check(unsigned previous) {
         const auto deadline = IdlePower::Clock::now() + 1s;
         while (subsurface_checks_ == previous && IdlePower::Clock::now() < deadline) {
@@ -215,6 +301,8 @@ class IdleTrial : public testing::Test {
     wl_subcompositor *subcompositor_ = nullptr;
     wl_shm *shm_ = nullptr;
     zwp_idle_inhibit_manager_v1 *manager_ = nullptr;
+    ext_idle_notifier_v1 *notifier_ = nullptr;
+    wl_seat *seat_ = nullptr;
     std::unique_ptr<wlr_renderer, decltype(&seaside_wlr_renderer_destroy)> renderer_{
         nullptr, seaside_wlr_renderer_destroy};
     std::unique_ptr<IdlePower> idle_;
@@ -228,6 +316,7 @@ class IdleTrial : public testing::Test {
     unsigned remaining_rejections_ = 0;
     unsigned checks_ = 0;
     IdlePower::Clock::time_point now_{};
+    IdlePower::Clock::time_point last_input_{};
     std::vector<PowerChange> changes_;
 };
 
@@ -472,6 +561,84 @@ TEST_F(IdleTrial, PausedSeatDoesNotCommitPowerAndResumesIdleDeadline) {
     EXPECT_EQ(changes_.back(), (PowerChange{&left_, true}));
     ASSERT_NO_FATAL_FAILURE(advance(15min));
     EXPECT_EQ(changes_.back(), (PowerChange{&left_, false}));
+}
+
+TEST_F(IdleTrial, ProgramsLearnWhenInputStopsAndReturns) {
+    ASSERT_NO_FATAL_FAILURE(connect_client());
+    Watcher program(*this);
+    // Every idle event checks that no input came shortly before it.
+    ASSERT_NO_FATAL_FAILURE(run(Watcher::timeout * 3, true));
+    ASSERT_NO_FATAL_FAILURE(wait_for(program, "idle "));
+    program.events.clear();
+    input();
+    ASSERT_NO_FATAL_FAILURE(roundtrip());
+    EXPECT_TRUE(program.events.starts_with("resumed "));
+    ASSERT_NO_FATAL_FAILURE(wait_for(program, "resumed idle "));
+    // It has nothing to do with the time after which displays sleep.
+    EXPECT_TRUE(changes_.empty());
+}
+
+TEST_F(IdleTrial, WhatKeepsDisplaysOnAlsoHoldsBackPrograms) {
+    ASSERT_NO_FATAL_FAILURE(connect_client());
+    Watcher program(*this);
+    Watcher input_only(*this, true);
+    ASSERT_NO_FATAL_FAILURE(wait_for(program, "idle "));
+    ASSERT_NO_FATAL_FAILURE(wait_for(input_only, "idle "));
+    fullscreen_ = &left_;
+    ASSERT_NO_FATAL_FAILURE(check());
+    ASSERT_NO_FATAL_FAILURE(run(Watcher::timeout * 2));
+    EXPECT_EQ(program.events, "idle resumed ");
+    // This kind asks about input alone.
+    EXPECT_EQ(input_only.events, "idle ");
+    // The time starts again when nothing holds it back.
+    fullscreen_ = nullptr;
+    const auto released = IdlePower::Clock::now();
+    ASSERT_NO_FATAL_FAILURE(check());
+    ASSERT_NO_FATAL_FAILURE(wait_for(program, "idle resumed idle "));
+    EXPECT_GE(program.last_event - released, Watcher::timeout);
+}
+
+TEST_F(IdleTrial, AppsCannotWakeProgramsAfterDisplaysSleep) {
+    ASSERT_NO_FATAL_FAILURE(connect_client());
+    Watcher program(*this);
+    ASSERT_NO_FATAL_FAILURE(wait_for(program, "idle "));
+    ASSERT_NO_FATAL_FAILURE(advance(15min));
+    ASSERT_EQ(changes_.size(), 2u);
+    fullscreen_ = &left_;
+    ASSERT_NO_FATAL_FAILURE(check());
+    ASSERT_NO_FATAL_FAILURE(roundtrip());
+    EXPECT_EQ(program.events, "idle ");
+    // From the next input on, it counts.
+    input();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    ASSERT_NO_FATAL_FAILURE(roundtrip());
+    program.events.clear();
+    ASSERT_NO_FATAL_FAILURE(run(Watcher::timeout * 2));
+    EXPECT_EQ(program.events, "");
+}
+
+TEST_F(IdleTrial, ReturningFromAnotherTerminalCountsAsActivity) {
+    ASSERT_NO_FATAL_FAILURE(connect_client());
+    Watcher program(*this);
+    idle_->set_active(false);
+    ASSERT_NO_FATAL_FAILURE(wait_for(program, "idle "));
+    idle_->set_active(true);
+    ASSERT_NO_FATAL_FAILURE(roundtrip());
+    EXPECT_TRUE(program.events.starts_with("idle resumed "));
+}
+
+TEST_F(IdleTrial, ProgramsCanLockASessionLeftForAnotherTerminal) {
+    ASSERT_NO_FATAL_FAILURE(connect_client());
+    fullscreen_ = &left_;
+    ASSERT_NO_FATAL_FAILURE(check());
+    Watcher program(*this);
+    ASSERT_NO_FATAL_FAILURE(run(Watcher::timeout * 2));
+    EXPECT_EQ(program.events, "");
+    idle_->set_active(false);
+    ASSERT_NO_FATAL_FAILURE(wait_for(program, "idle "));
+    idle_->set_active(true);
+    ASSERT_NO_FATAL_FAILURE(run(Watcher::timeout * 2));
+    EXPECT_EQ(program.events, "idle resumed ");
 }
 
 TEST_F(IdleTrial, RejectedPowerTransitionsRetryOnceAndRetainTheAppliedState) {

@@ -822,6 +822,27 @@ Seaside. For example, add Waybar's workspace buttons to
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks).
 
+### Dimming and other idle actions
+
+Programs that act when you are away, such as `swayidle`, work in Seaside through
+the standard idle protocol (`ext_idle_notify_v1`). For example, this dims a
+laptop screen after five minutes and restores it when you return:
+
+```sh
+swayidle -w timeout 300 'brightnessctl --save set 10%' resume 'brightnessctl --restore'
+```
+
+- **What counts as activity.** Keys, clicks, scrolling and pointer movement from
+  your own keyboard and mouse, and returning from another virtual terminal.
+- **What holds it back.** The same things that keep the displays on: a visible
+  fullscreen app, or a visible app that asks to stay awake, such as a video
+  player. The time starts again when they stop. Nothing holds it back while you
+  are on another virtual terminal.
+- **Display sleep is separate.** Seaside turns the displays off by itself after
+  `display_off_after_minutes` in `[idle]`, so `swayidle` does not need to.
+- **Who can use it.** The same programs as the
+  [window list](#taskbars-and-docks).
+
 ### Sandboxed apps
 
 Seaside recognises Flatpak apps, and any other sandbox that uses the Wayland
@@ -831,8 +852,8 @@ up.
 - **What they can do.** Show windows, take input, copy and paste, keep the
   screen awake and ask for focus, like any other app.
 - **What they cannot do.** Record the screen or other windows, list or control
-  windows, see or switch workspaces, read the clipboard in the background, add
-  panels or overlays, or type into other apps. Screen sharing goes through the
+  windows, see or switch workspaces, see when you are away, read the clipboard in
+  the background, add panels or overlays, or type into other apps. Screen sharing goes through the
   desktop portal instead, where you choose what to share.
 - **Limits.** Many Flatpak apps also have X11 access, which Seaside cannot
   restrict. Over X11 they can watch other X11 apps and use the clipboard in the
