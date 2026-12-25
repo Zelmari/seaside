@@ -49,7 +49,6 @@
 
 namespace {
 using namespace std::chrono_literals;
-using Clock = std::chrono::steady_clock;
 using seaside::Action;
 using seaside::ActionKind;
 using seaside::DesktopActionError;
@@ -389,6 +388,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         automation_.reset();
         timer_.reset();
         update_.clear();
+        appearance_deadline_.clear();
         autostart_->cancel();
         portal_retry_.stop();
         pipewire_retry_.stop();
@@ -1582,23 +1582,17 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             display = drm_.observation();
         }
         if (!display.active) {
-            appearance_deadline_.reset();
+            appearance_deadline_.clear();
         } else if (!ready_) {
             const bool has_output = std::ranges::any_of(
                 outputs_.outputs(), [](const auto &entry) { return entry.second.enabled; });
             // With no usable output there is no cursor to present. The seat
             // and Wayland server can still accept clients and probe services.
             if (display.cursor_presented || (!has_output && !display.output_pending)) {
-                appearance_deadline_.reset();
+                appearance_deadline_.clear();
                 mark_ready(display.cursor_plane_id);
-            } else if (has_output) {
-                const auto now = Clock::now();
-                if (!appearance_deadline_) {
-                    appearance_deadline_ = now + appearance_timeout;
-                } else if (now >= *appearance_deadline_) {
-                    drm_.reject_unpresented_cursors();
-                    appearance_deadline_.reset();
-                }
+            } else if (has_output && !appearance_deadline_.pending()) {
+                appearance_deadline_.set(appearance_timeout);
             }
         }
         if (ready_) {
@@ -1658,7 +1652,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::optional<StartupService> portal_blocker_;
     seaside::ServiceRetry portal_retry_{loop_, [this] { retry_portal(); }};
     seaside::ServiceRetry pipewire_retry_{loop_, [this] { start_pipewire(); }};
-    std::optional<Clock::time_point> appearance_deadline_;
+    seaside::Deadline appearance_deadline_{loop_, [this] {
+                                               drm_.reject_unpresented_cursors();
+                                               update_.set_soon();
+                                           }};
     seaside::Deadline update_{loop_, [this] { update(); }};
     Outcome outcome_;
     bool attaching_startup_ = true;
