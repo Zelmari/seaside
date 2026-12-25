@@ -568,8 +568,9 @@ prints a JSON response. An error response includes a code and message.
 Both `seaside --version` and `seasidectl --version` report the build version
 and source revision. These commands also work outside a Seaside session.
 
-The protocol implementation lists the methods and parameters accepted on the
-local IPC socket. [JSONL protocol](../src/ipc_protocol.cpp)
+Scripts, bars and AI agents can use the local socket behind `seasidectl`
+directly. The [socket reference](ipc.md) describes how to connect, every method
+and every event, with examples.
 
 Each `query.windows` row includes the app-supplied `icon_name` and a
 `has_icon_bitmap` flag. Send `query.window_icon` with the `window_id` to get
@@ -599,16 +600,9 @@ keyboard, pointer, focus and clipboard stay as they are. Select the window by ID
 and wait for its app to get both devices. A Wayland client may only have one
 automation seat at a time, and only one X11 window can be automated at a time.
 
-| IPC method | Parameters |
-|---|---|
-| `automation.open` | `window_id` |
-| `automation.status` | Empty object |
-| `automation.move` | `frame_id`, `x`, `y`, optional `relative` |
-| `automation.click` | `frame_id`, `x`, `y`, `button` |
-| `automation.button` | `frame_id`, `x`, `y`, `button`, `pressed` |
-| `automation.scroll` | `frame_id`, `x`, `y`, `axis`, `steps` |
-| `automation.key` | `frame_id`, `keycode`, `pressed` |
-| `automation.cancel` | Empty object |
+The [socket reference](ipc.md#automation) lists the methods with their parameters
+and errors. In short: call `automation.open`, wait until `automation.status`
+reports `ready`, then send `automation.click`, `automation.key` and the others.
 
 Pass the frame geometry ID and convert PNG pixels to root-surface logical
 coordinates using the screenshot metadata above. Every input method accepts an
@@ -683,21 +677,11 @@ menu and a dialog worked at scales 1, 1.5 and 2. SDL ignores a click within
 give every seat its own devices, otherwise X11 windows report
 `unsupported_client`.
 
-Shells such as Quickshell and Minnow can use `query.settings`,
-`action.settings_update`, and the `settings.changed` event over the same local
-socket. Send `setting` and `value` with each update, and include `revision`
-to reject an update based on an older settings query. For an individual
-keybind, use the `keybinds` setting and send its `chord`. A `null` value removes
-that chord, or restores built-in bindings if `chord` is omitted. Updates take
-effect live and are saved to the user configuration file.
-
-`settings.changed` reports the new configuration `revision`. Subscribe to
-`settings.effective_changed` for effective power profile, browser or file type
-changes. Its `setting` is `power.profile`, `applications.default_browser` or
-`applications.open_with`. Its
-`status` has the same fields as the corresponding object in `query.settings`.
-`config.recovered` marks
-the first accepted save after a `config.error`.
+Shells such as Quickshell and Minnow can read and change settings over the same
+local socket. Changes take effect live and are saved to the user configuration
+file. See [`query.settings`](ipc.md#querysettings),
+[`action.settings_update`](ipc.md#actionsettings_update) and the
+[`settings.changed`](ipc.md#settingschanged) event.
 
 `launch --workspace` executes a standalone Wayland command with a dedicated
 connection and a private runtime directory. Use a command that opens a new
@@ -718,14 +702,12 @@ requires two hidden workspaces and an unpinned family. New windows, dialogs,
 and remaps from a scoped launch require a hidden workspace at map time. You
 can show an existing mapped window yourself by selecting its workspace.
 
-`window.changed` reports a window’s new workspace and flags. Its data includes
-`window_id`, `workspace_id`, `mapped`, `floating`, `fullscreen`, `maximized`,
-`pinned`, `always_on_top`, and `attention`. Mapping, unmapping, and destruction
-have their own events.
+A script can follow windows as they open, change and close. The
+[events](ipc.md#events) in the socket reference report each change.
 
-`attention` becomes true when an app asks for attention while another window or a
-panel has the keyboard. It clears when the window gets keyboard focus or is
-unmapped. `window.attention` still reports each request.
+A window's `attention` becomes true when an app asks for attention while another
+window or a panel has the keyboard. It clears when the window gets keyboard focus
+or is unmapped.
 
 Shells can use the `action.window_focus` method with a `window_id` to focus any
 mapped window. It also takes the keyboard back from a panel, unless that panel
@@ -807,7 +789,7 @@ Waybar's taskbar to `~/.config/waybar/config.jsonc`:
   the window's workspace or the scratchpad first if hidden. Seaside has no
   minimized state and ignores minimize requests.
 - **Workspaces.** The protocol does not say which workspace a window is on. Use
-  `seasidectl windows` or the IPC for that.
+  `seasidectl windows` or [`query.windows`](ipc.md#querywindows) for that.
 - **Who can use it.** Any program running as your user, except
   [sandboxed apps](#sandboxed-apps) and apps started with
   `seasidectl launch --workspace`.

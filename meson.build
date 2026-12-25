@@ -674,6 +674,16 @@ ipc_tests = executable(
 test('part6-ipc', ipc_tests, suite: ['unit', 'part6', 'part9'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
 )
+ipc_docs_tests = executable(
+  'seaside-ipc-docs-tests', 'tests/unit/ipc_docs_test.cpp',
+  include_directories: include_directories('src'),
+  dependencies: [gtest, nlohmann_json, wayland_server],
+  cpp_args: '-DSEASIDE_SOURCE_ROOT="' + meson.project_source_root() + '"',
+  link_with: ipc_foundation, install: false,
+)
+test('part6-ipc-docs', ipc_docs_tests, suite: ['unit', 'part6'], timeout: 20,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
+)
 bench_loop_hold = executable(
   'seaside-bench-loop-hold',
   ['tests/bench/loop_hold.cpp', xdg_shell_client_header, xdg_shell_private_code],

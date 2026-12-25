@@ -438,6 +438,7 @@ Keep reusable anonymized inputs as intentional test fixtures.
 |---|---|
 | [README](../README.md) | Starting point, short first session and qualification status |
 | [User guide](user-guide.md) | Install, use, configure and troubleshoot the actual workflow |
+| [Socket reference](ipc.md) | Every method and event of the local socket, for scripts and AI agents |
 | [Verification and support](support.md) | Tested environments, feature boundaries and open native checks |
 | [Contributing](CONTRIBUTING.md) | Build and regression commands, package reproduction and publication policy |
 | [Example configuration](config.example.toml) | Complete example and defaults for the user configuration, installed as `config.example.toml` |
@@ -445,6 +446,10 @@ Keep reusable anonymized inputs as intentional test fixtures.
 Update examples and reader-facing instructions when a supported workflow
 changes. Close a release gate only after the required test passes in its
 intended environment, and update the support status to match.
+
+A new method, parameter or event of the socket needs an entry in the
+[socket reference](ipc.md), with an example. The `part6-ipc-docs` test fails
+without one. It does not check result fields, so describe a new one yourself.
 
 When you run a native hardware check, record the date, Seaside revision,
 kernel, Mesa and renderer, monitor modes, keyboard and audio devices, and app,

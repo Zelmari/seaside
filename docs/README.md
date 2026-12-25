@@ -8,6 +8,7 @@ session. Find detailed workflows and support status below.
 - [Install Seaside](user-guide.md#install) and [start or exit a session](user-guide.md#start-and-exit).
 - [Configure settings and shortcuts](user-guide.md#configure-seaside) or open the [example configuration](config.example.toml).
 - [Control the session with `seasidectl`](user-guide.md#control-the-session).
+- [Socket reference](ipc.md): read and control the session from a script, a bar or an AI agent.
 - [Use X11 apps, audio, and screen sharing](user-guide.md#use-applications-and-sharing).
 - [Troubleshoot startup, configuration, or capture](user-guide.md#troubleshoot).
 - [Verification and support](support.md) lists tested environments, feature boundaries, and open native checks.

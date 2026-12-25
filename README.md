@@ -139,6 +139,8 @@ enabled = true
 
 - [User guide](docs/user-guide.md): installing, configuring, `seasidectl`,
   applications and screen sharing, troubleshooting
+- [Socket reference](docs/ipc.md): every method and event for scripts, bars and
+  AI agents
 - [Verification and support](docs/support.md): what is tested, and where
 - [Contributing](docs/CONTRIBUTING.md): building, tests, benchmarks and releases
 - [Release notes](https://github.com/Zelmari/seaside/releases)
