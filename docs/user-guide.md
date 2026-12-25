@@ -126,6 +126,7 @@ before ending the desktop session. Seaside checks PipeWire, the user service
 manager and portals in the background. The `integrations` field in
 `seasidectl status` shows which are checking, available or unavailable.
 You can use windows and workspaces while Seaside retries an unavailable service.
+The first attempts are a second or two apart, later ones up to a minute.
 Configured autostart commands run once when Seaside has claimed its portal
 names, when the initial activation fails, or after ten seconds. This gives
 applications that request a portal immediately the session’s display and
