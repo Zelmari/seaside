@@ -41,7 +41,7 @@ class UpdateLimiter final {
     };
 
     static int on_timer(void *self) noexcept;
-    void report_due();
+    void report_due() noexcept;
     bool arm(Clock::time_point now) noexcept;
 
     std::function<void(WindowId)> report_;
