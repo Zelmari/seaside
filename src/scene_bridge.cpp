@@ -3,6 +3,7 @@
 #include "automation_seat_visibility.hpp"
 #include "cursor_generation.hpp"
 #include "layer_scene.hpp"
+#include "lock_scene.hpp"
 #include "popup_grab.hpp"
 #include "popup_scene.hpp"
 #include "scene_blur.hpp"
@@ -143,6 +144,10 @@ struct seaside_scene_bridge {
     struct wl_event_source *parting_frames;
     seaside_scene_is_xwayland_fn is_xwayland;
     void *is_xwayland_data;
+    // Set while the session is locked. The desktop's own tree is then off.
+    std::unique_ptr<seaside::LockScene> lock;
+    seaside_scene_lock_fn lock_changed;
+    void *lock_changed_data;
 };
 
 struct window_projection {
@@ -2174,6 +2179,34 @@ static void update_output_appearance(struct scene_output *view) {
         }
     }
     fit_banner(view, false);
+    if (view->owner->lock) {
+        view->owner->lock->update_output(output, view->viewport->x, view->viewport->y);
+    }
+}
+
+// What the output displays: the desktop or, while locked, only the lock scene.
+// Null means that nothing may be drawn.
+static struct wlr_scene_output *shown(const struct scene_output *view) {
+    const auto &lock = view->owner->lock;
+    return lock ? lock->viewport(view->viewport->output) : view->viewport;
+}
+
+static void notify_lock_changed(const struct seaside_scene_bridge *scene) {
+    if (scene->lock && scene->lock_changed) {
+        scene->lock_changed(scene->lock_changed_data);
+    }
+}
+
+static void damage_whole_output(struct wlr_output *output) {
+    int width = 0, height = 0;
+    wlr_output_transformed_resolution(output, &width, &height);
+    pixman_region32_t whole;
+    pixman_region32_init_rect(&whole, 0, 0, static_cast<unsigned>(width),
+                              static_cast<unsigned>(height));
+    wlr_output_event_damage event{output, &whole};
+    wl_signal_emit_mutable(&output->events.damage, &event);
+    pixman_region32_fini(&whole);
+    wlr_output_schedule_frame(output);
 }
 
 static void clear_output_blur(struct scene_output *output) {
@@ -2239,6 +2272,7 @@ static void output_commit(struct wl_listener *listener, void *data) noexcept {
             view->lut_request = LutRequest::pending;
             wlr_output_schedule_frame(view->viewport->output);
         }
+        notify_lock_changed(view->owner);
     }
 }
 
@@ -2246,6 +2280,10 @@ static void output_present(struct wl_listener *listener, void *data) noexcept {
     struct scene_output *view = wl_container_of(listener, view, present);
     const struct wlr_output_event_present *event =
         static_cast<const wlr_output_event_present *>(data);
+    if (view->owner->lock) {
+        view->owner->lock->frame_presented(view->viewport->output, *event);
+        notify_lock_changed(view->owner);
+    }
     if (!view->pending_mode || event->commit_seq != view->pending_commit) {
         return;
     }
@@ -2754,7 +2792,7 @@ static const char *composed_fallback(const struct scene_output *view, bool blur)
 // A tearing candidate's frame is reused too: a frame without damage shows
 // nothing new, so it is never an asynchronous flip, built or reused.
 static bool front_reusable(struct scene_output *view, bool blur, int render_locks) {
-    struct wlr_scene_output *scene_output = view->viewport;
+    struct wlr_scene_output *scene_output = shown(view);
     struct wlr_output *output = scene_output->output;
     auto &internal = scene_output->WLR_PRIVATE;
     return view->front && output->needs_frame && output->swapchain &&
@@ -2779,7 +2817,7 @@ static bool front_reusable(struct scene_output *view, bool blur, int render_lock
 }
 
 static bool commit_front(struct scene_output *view, bool blur) {
-    struct wlr_scene_output *scene_output = view->viewport;
+    struct wlr_scene_output *scene_output = shown(view);
     struct wlr_output *output = scene_output->output;
     auto &internal = scene_output->WLR_PRIVATE;
     struct wlr_output_state state;
@@ -2798,7 +2836,8 @@ static bool commit_front(struct scene_output *view, bool blur) {
     // synchronized. Follow the candidate as a build would, so reuse neither
     // resets nor counts against its asynchronous attempts.
     bool forced = false;
-    track_tearing_candidate(view, blur ? 0 : tearing_candidate(view, &forced), monotonic_ns());
+    track_tearing_candidate(view, blur || view->owner->lock ? 0 : tearing_candidate(view, &forced),
+                            monotonic_ns());
     const bool committed = wlr_output_commit_state(output, &state);
     observe_commit(view, &state, false, committed, false, true);
     wlr_output_state_finish(&state);
@@ -2863,7 +2902,11 @@ static void settle_feedback(struct scene_output *view, uint8_t before) {
 }
 
 static bool commit_frame(struct scene_output *view) {
-    struct wlr_scene_output *scene_output = view->viewport;
+    struct wlr_scene_output *scene_output = shown(view);
+    if (!scene_output) {
+        return false;
+    }
+    const bool locked = view->owner->lock != nullptr;
     struct wlr_output *output = scene_output->output;
     if (!wlr_scene_output_needs_frame(scene_output) && view->lut_request == LutRequest::clean &&
         view->sync_request == LutRequest::clean) {
@@ -2885,7 +2928,7 @@ static bool commit_frame(struct scene_output *view) {
     if (consumers.failed || (implicit_output && !view->composition_timeline)) {
         return false;
     }
-    const bool blur = view->blur_active = prepare_blur(view);
+    const bool blur = view->blur_active = !locked && prepare_blur(view);
     const bool render_locked = blur || implicit_output;
     // Count this frame's own lock too: it decides scanout eligibility as well.
     const int render_locks = output->attach_render_locks + (render_locked ? 1 : 0);
@@ -2914,7 +2957,7 @@ static bool commit_frame(struct scene_output *view) {
         wl_signal_add(&item.buffer->events.output_sample, &item.sample);
     }
     wlr_scene_output_state_options options{};
-    options.force_composition = view->retry_composed || retry_lut || retry_sync;
+    options.force_composition = locked || view->retry_composed || retry_lut || retry_sync;
     bool built = wlr_scene_output_build_state(scene_output, &state, &options);
 #if WLR_HAS_GLES2_RENDERER
     if (!built && std::ranges::any_of(samples, &frame_consumer::gles_read)) {
@@ -2934,7 +2977,7 @@ static bool commit_frame(struct scene_output *view) {
     const bool scanout =
         built && state.buffer &&
         (!output->swapchain || !wlr_swapchain_has_buffer(output->swapchain, state.buffer));
-    if (built) {
+    if (built && !locked) {
         settle_feedback(view, debounce);
     }
     if (built && debounce && !scene_output->WLR_PRIVATE.dmabuf_feedback_debounce &&
@@ -2973,7 +3016,7 @@ static bool commit_frame(struct scene_output *view) {
     const uint64_t now = monotonic_ns();
     bool async = false, forced = false;
     if (built && state.buffer) {
-        const uint64_t candidate = blur ? 0 : tearing_candidate(view, &forced);
+        const uint64_t candidate = blur || locked ? 0 : tearing_candidate(view, &forced);
         const bool backing_off = track_tearing_candidate(view, candidate, now);
         // A changed cursor plane cannot ride an asynchronous flip. Deferring
         // the cursor instead would stall it: tearing has no vsynced frames.
@@ -3027,6 +3070,9 @@ static bool commit_frame(struct scene_output *view) {
             view->sync_request = LutRequest::clean;
         }
         if (state.buffer) {
+            if (locked) {
+                view->owner->lock->frame_committed(output, output->commit_seq);
+            }
             view->pending_commit = output->commit_seq;
             view->pending_mode = scanout ? "scanout" : "composed";
             view->pending_tearing = async;
@@ -3093,7 +3139,7 @@ static void output_repaint(void *data) noexcept {
     output->owner->snapshot.frames++;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-        wlr_scene_output_send_frame_done(output->viewport, &now);
+        wlr_scene_output_send_frame_done(shown(output), &now);
     } else {
         output->owner->snapshot.failed = true;
     }
@@ -3122,6 +3168,10 @@ static void output_destroy(struct wl_listener *listener, void *data) noexcept {
     struct scene_output *output = wl_container_of(listener, output, destroy);
     struct seaside_scene_bridge *scene = output->owner;
     clear_output_blur(output);
+    if (scene->lock) {
+        scene->lock->remove_output(output->viewport->output);
+        notify_lock_changed(scene);
+    }
     if (scene->layers) {
         seaside_layer_scene_remove_output(scene->layers, output->viewport->output);
     }
@@ -3151,6 +3201,7 @@ static void detach(struct seaside_scene_bridge *scene) {
         return;
     }
     end_focus(scene, false);
+    scene->lock.reset();
     remove_blur_watches(scene);
     remove_icon_manager_watch(scene);
     scene->window = nullptr;
@@ -3224,8 +3275,8 @@ static void request_activation(struct wl_listener *listener, void *data) noexcep
     auto *scene = SceneListener::owner(listener);
     const struct wlr_xdg_activation_v1_request_activate_event *request =
         static_cast<const wlr_xdg_activation_v1_request_activate_event *>(data);
-    if (request->token->seat &&
-        seaside::AutomationSeatVisibility::private_global(request->token->seat->global)) {
+    if (scene->lock || (request->token->seat && seaside::AutomationSeatVisibility::private_global(
+                                                    request->token->seat->global))) {
         return;
     }
     struct wlr_surface *root = wlr_surface_get_root_surface(request->surface);
@@ -3515,13 +3566,14 @@ seaside_scene_get_render_status(const struct seaside_scene_bridge *scene,
         inactive.presentation_mode = "unknown";
         return inactive;
     }
+    const struct wlr_scene_output *current = shown(view);
     struct seaside_scene_render_status status = view->render_status;
     status.backend = wlr_output_is_drm(output)        ? "drm"
                      : wlr_output_is_headless(output) ? "headless"
                                                       : nullptr;
-    status.frame_state = output->frame_pending                          ? "waiting_for_present"
-                         : wlr_scene_output_needs_frame(view->viewport) ? "scheduled"
-                                                                        : "idle";
+    status.frame_state = output->frame_pending ? "waiting_for_present"
+                         : current && wlr_scene_output_needs_frame(shown(view)) ? "scheduled"
+                                                                                : "idle";
     const size_t gamma_size = wlr_output_get_gamma_size(output);
     status.night_light = gamma_size >= 2 && gamma_size <= UINT16_MAX + 1u
                              ? SEASIDE_OUTPUT_SUPPORTED
@@ -3580,6 +3632,7 @@ bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_out
     int width, height;
     wlr_output_effective_resolution(output, &width, &height);
     if (!view->wallpaper || !view->banner ||
+        (scene->lock && !scene->lock->add_output(output, 0, 0)) ||
         !seaside_layer_scene_add_output(scene->layers, output,
                                         seaside_scene_rect{0, 0, width, height})) {
         if (view->wallpaper) {
@@ -3587,6 +3640,9 @@ bool seaside_scene_add_output(struct seaside_scene_bridge *scene, struct wlr_out
         }
         if (view->banner) {
             wlr_scene_node_destroy(&view->banner->node);
+        }
+        if (scene->lock) {
+            scene->lock->remove_output(output);
         }
         wlr_scene_output_destroy(view->viewport);
         delete view;
@@ -3747,6 +3803,7 @@ bool seaside_scene_enable_window_capture(struct seaside_scene_bridge *scene,
         return false;
     }
     scene->capture = seaside_window_capture_create(scene->display, allocator, renderer, copy);
+    seaside_window_capture_pause(scene->capture, scene->lock != nullptr);
     return scene->capture != nullptr;
 }
 
@@ -4134,10 +4191,121 @@ static struct scene_view *node_view(struct seaside_scene_bridge *scene,
     return node->parent ? static_cast<scene_view *>(node->data) : nullptr;
 }
 
+// The next frame of every output shares nothing with the last one.
+static void replace_picture(struct seaside_scene_bridge *scene) {
+    struct scene_output *output;
+    wl_list_for_each(output, &scene->outputs, link) {
+        clear_output_blur(output);
+        drop_front(output);
+        output->retry_composed = output->retry_frame = false;
+        output->tearing_window = 0;
+        output->tearing = {};
+        damage_whole_output(output->viewport->output);
+    }
+}
+
+bool seaside_scene_lock(struct seaside_scene_bridge *scene, seaside_scene_lock_fn changed,
+                        void *data) {
+    if (!scene || !scene->attached || scene->lock || !changed) {
+        return false;
+    }
+    auto lock = seaside::LockScene::create();
+    if (!lock) {
+        return false;
+    }
+    struct scene_output *output;
+    wl_list_for_each(output, &scene->outputs, link) {
+        if (!lock->add_output(output->viewport->output, output->viewport->x, output->viewport->y)) {
+            return false;
+        }
+    }
+    scene->lock_changed = changed;
+    scene->lock_changed_data = data;
+    scene->lock = std::move(lock);
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        if (view->mapped && view->placement.visible) {
+            start_parting_frames(view);
+        }
+    }
+    seaside_window_capture_pause(scene->capture, true);
+    // Only the lock scene is drawn from here on. Switching the desktop off as
+    // well means that even a mistake there would draw nothing.
+    wlr_scene_node_set_enabled(&scene->scene->tree.node, false);
+    replace_picture(scene);
+    return true;
+}
+
+void seaside_scene_lock_unwatch(struct seaside_scene_bridge *scene) {
+    if (scene) {
+        scene->lock_changed = nullptr;
+        scene->lock_changed_data = nullptr;
+    }
+}
+
+void seaside_scene_unlock(struct seaside_scene_bridge *scene) {
+    if (!scene || !scene->attached || !scene->lock) {
+        return;
+    }
+    scene->lock.reset();
+    wlr_scene_node_set_enabled(&scene->scene->tree.node, true);
+    seaside_window_capture_pause(scene->capture, false);
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        seaside_window_capture_resume(view->capture);
+    }
+    replace_picture(scene);
+}
+
+bool seaside_scene_lock_covers(const struct seaside_scene_bridge *scene) {
+    return scene && scene->attached && scene->lock && scene->lock->covers_every_output();
+}
+
+void seaside_scene_lock_retry(struct seaside_scene_bridge *scene) {
+    if (scene && scene->attached && scene->lock) {
+        struct scene_output *output;
+        wl_list_for_each(output, &scene->outputs, link) {
+            if (output->viewport->output->enabled) {
+                damage_whole_output(output->viewport->output);
+            }
+        }
+    }
+}
+
+void seaside_scene_lock_abandoned(struct seaside_scene_bridge *scene, bool abandoned) {
+    if (scene && scene->attached && scene->lock) {
+        scene->lock->set_abandoned(abandoned);
+    }
+}
+
+bool seaside_scene_add_lock_surface(struct seaside_scene_bridge *scene,
+                                    struct wlr_session_lock_surface_v1 *surface) {
+    return scene && scene->attached && scene->lock && surface && scene->lock->add_surface(surface);
+}
+
+struct wlr_surface *seaside_scene_lock_keyboard(const struct seaside_scene_bridge *scene, double x,
+                                                double y) {
+    if (!scene || !scene->attached || !scene->lock) {
+        return nullptr;
+    }
+    const struct wlr_output *preferred = nullptr;
+    struct scene_output *output;
+    wl_list_for_each(output, &scene->outputs, link) {
+        const double local_x = x - output->viewport->x, local_y = y - output->viewport->y;
+        if (local_x >= 0 && local_y >= 0 && local_x < output->width && local_y < output->height) {
+            preferred = output->viewport->output;
+        }
+    }
+    return scene->lock->keyboard_surface(preferred);
+}
+
 struct wlr_output *seaside_scene_visible_output(const struct seaside_scene_bridge *scene,
                                                 struct wlr_surface *surface) {
     if (!scene || !scene->attached || !surface || !surface->mapped) {
         return nullptr;
+    }
+    if (scene->lock) {
+        return scene->lock->surface_output(surface);
     }
     struct wlr_output *layer_output = seaside_layer_scene_visible_output(scene->layers, surface);
     if (layer_output) {
@@ -4181,6 +4349,15 @@ bool seaside_scene_pointer_content(struct seaside_scene_bridge *scene, struct wl
         return false;
     }
     *content = {{}, 1, 1, false, false};
+    if (scene->lock) {
+        const struct scene_output *output =
+            find_output(scene, scene->lock->surface_output(surface));
+        if (!output) {
+            return false;
+        }
+        content->bounds = {output->viewport->x, output->viewport->y, output->width, output->height};
+        return true;
+    }
     if (seaside_layer_scene_visible_output(scene->layers, surface, &content->bounds)) {
         return true;
     }
@@ -4490,6 +4667,10 @@ bool seaside_scene_window_at(struct seaside_scene_bridge *scene, double x, doubl
                              struct seaside_scene_target *target) {
     if (!scene || !scene->attached) {
         return false;
+    }
+    if (scene->lock) {
+        target->id = 0;
+        return scene->lock->surface_at(x, y, target->surface, target->sx, target->sy);
     }
     if (input_popup_at(scene, x, y, target)) {
         return true;
