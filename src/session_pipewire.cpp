@@ -1,4 +1,5 @@
 #include "session_pipewire.hpp"
+#include "deadline.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +31,8 @@ constexpr std::array configured_keys{"default.configured.audio.sink",
                                      "default.configured.audio.source"};
 constexpr std::array effective_keys{"default.audio.sink", "default.audio.source"};
 constexpr char metadata_type[] = "Spa:String:JSON";
+// PipeWire reports a changed route back within this time, or not at all.
+constexpr std::chrono::seconds route_answer_timeout{2};
 
 std::optional<std::string> metadata_node(const std::optional<std::string> &value) {
     if (value) {
@@ -45,7 +48,6 @@ std::optional<std::string> metadata_node(const std::optional<std::string> &value
 
 struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
     using Source = std::unique_ptr<wl_event_source, decltype(&wl_event_source_remove)>;
-    using Clock = std::chrono::steady_clock;
     wl_event_loop *wayland_loop;
     const std::thread::id owner = std::this_thread::get_id();
     pw_loop *pipewire_loop = nullptr;
@@ -70,12 +72,12 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
         std::optional<std::string> requested;
         std::optional<std::string> effective;
         std::optional<std::string> configured;
-        Clock::time_point pending_until{};
         bool apply = true;
     };
     std::map<std::uint32_t, AudioNode> audio_nodes;
     std::array<AudioRoute, configured_keys.size()> audio;
     std::shared_ptr<AudioRouteOwnership> audio_ownership;
+    Deadline unanswered_routes;
     wl_event_source *io_source = nullptr;
     wl_event_source *deadline_source = nullptr;
     wl_event_source *completion_source = nullptr;
@@ -91,7 +93,8 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
     Impl(wl_event_loop *loop, Completion callback, RuntimeFault fault,
          std::shared_ptr<AudioRouteOwnership> ownership)
         : wayland_loop(loop), audio_ownership(std::move(ownership)),
-          completion(std::move(callback)), runtime_fault(std::move(fault)) {}
+          unanswered_routes(loop, [this] { give_up_on_routes(); }), completion(std::move(callback)),
+          runtime_fault(std::move(fault)) {}
     ~Impl() noexcept { shutdown(); }
 
     void unbind_metadata() noexcept {
@@ -108,7 +111,6 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
         for (auto &route : audio) {
             route.configured.reset();
             route.effective.reset();
-            route.pending_until = {};
             route.apply = true;
         }
     }
@@ -142,6 +144,7 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void detach_sources() noexcept {
+        unanswered_routes.clear();
         for (auto **source : {&io_source, &deadline_source, &completion_source}) {
             if (*source) {
                 wl_event_source_remove(*source);
@@ -308,8 +311,8 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
                });
     }
 
-    void observe_configured(std::size_t index, bool after_reconnect) noexcept {
-        auto &route = audio[index];
+    void observe_configured(std::size_t index, bool give_up) noexcept {
+        const auto &route = audio[index];
         auto &ownership = audio_ownership->routes_[index];
         if (ownership.pending) {
             if (route.configured == ownership.pending->value) {
@@ -319,10 +322,8 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
                     ownership.written = std::move(ownership.pending->value);
                     ownership.pending.reset();
                 }
-                route.pending_until = {};
-            } else if (after_reconnect || Clock::now() >= route.pending_until) {
+            } else if (give_up) {
                 ownership.pending.reset();
-                route.pending_until = {};
             }
         }
         if (!ownership.pending && ownership.written != route.configured) {
@@ -343,8 +344,8 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
                                      value ? value->c_str() : nullptr) >= 0) {
             ownership.previous = std::move(previous);
             ownership.pending = std::move(write);
-            route.pending_until = Clock::now() + std::chrono::seconds(2);
             route.apply = false;
+            unanswered_routes.set(route_answer_timeout);
         }
     }
 
@@ -467,13 +468,10 @@ struct PipeWireProbe::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    void refresh_audio() noexcept {
+    void give_up_on_routes() noexcept {
         if (metadata_ready) {
             for (std::size_t index = 0; index < audio.size(); ++index) {
-                if (audio_ownership->routes_[index].pending &&
-                    Clock::now() >= audio[index].pending_until) {
-                    observe_configured(index, false);
-                }
+                observe_configured(index, true);
             }
             apply_audio();
         }
@@ -632,10 +630,6 @@ void PipeWireProbe::set_audio_routes(const std::optional<std::string> &output,
 AudioRouteStatus PipeWireProbe::audio_route_status(bool playback) const {
     const std::size_t index = playback ? 0 : 1;
     return {impl_->audio[index].effective, impl_->available(index), impl_->metadata_ready};
-}
-
-void PipeWireProbe::refresh_audio_routes() noexcept {
-    impl_->refresh_audio();
 }
 
 } // namespace seaside

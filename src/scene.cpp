@@ -291,6 +291,10 @@ void Scene::set_blur(bool enabled, double strength, int passes) noexcept {
     seaside_scene_set_blur(bridge_.get(), enabled, strength, passes);
 }
 
+void Scene::set_failure_handler(seaside_scene_failure_fn callback, void *data) noexcept {
+    seaside_scene_set_failure_handler(bridge_.get(), callback, data);
+}
+
 void Scene::set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept {
     seaside_scene_set_frame_observer(bridge_.get(), callback, data);
 }

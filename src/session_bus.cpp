@@ -70,6 +70,7 @@ struct SessionBus::Impl : std::enable_shared_from_this<SessionBus::Impl> {
     std::map<CallId, std::unique_ptr<Pending>> calls;
     CallId next_id = 1;
     BusError error = BusError::none;
+    std::function<void()> lost;
     std::size_t callback_errors = 0;
     bool stopped = false;
     bool dispatching = false;
@@ -98,6 +99,7 @@ struct SessionBus::Impl : std::enable_shared_from_this<SessionBus::Impl> {
             return;
         }
         stopped = true;
+        lost = {};
         remove_sources();
         // Captured deleters may reenter the adapter. Publish the empty/stopped
         // state before retiring them, and never flush a bus during shutdown.
@@ -125,6 +127,15 @@ struct SessionBus::Impl : std::enable_shared_from_this<SessionBus::Impl> {
             }
         }
         sd_bus_close(bus);
+        report_lost();
+    }
+
+    // Failures can happen inside a call from the owner. Report them from the
+    // event loop, like replies.
+    void report_lost() noexcept {
+        if (lost && error != BusError::none && !wake()) {
+            wl_event_source_timer_update(timer_source, 1);
+        }
     }
 
     static int receive(sd_bus_message *message, void *data, sd_bus_error *) noexcept {
@@ -333,6 +344,15 @@ struct SessionBus::Impl : std::enable_shared_from_this<SessionBus::Impl> {
             }
         }
         dispatching = false;
+        if (error != BusError::none && calls.empty()) {
+            if (const auto notify = std::exchange(lost, {})) {
+                try {
+                    notify();
+                } catch (...) {
+                    ++callback_errors;
+                }
+            }
+        }
     }
 };
 
@@ -430,6 +450,13 @@ bool SessionBus::refresh_events() noexcept {
         impl->deliver_ready(impl->limits.max_pending_calls);
     }
     return false;
+}
+
+void SessionBus::on_lost(std::function<void()> lost) noexcept {
+    if (impl_->owns_thread() && !impl_->stopped) {
+        impl_->lost = std::move(lost);
+        impl_->report_lost();
+    }
 }
 
 std::expected<SessionBus::CallId, BusError> SessionBus::call(sd_bus_message *message,

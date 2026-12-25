@@ -61,6 +61,7 @@ class PortalProbeTest : public testing::Test {
     unsigned request_closes = 0;
     unsigned session_closes = 0;
     unsigned creates = 0;
+    std::function<bool()> respond;
 
     void SetUp() override {
         RecordProperty("part", "3");
@@ -266,6 +267,9 @@ class PortalProbeTest : public testing::Test {
                 return result;
             }
         }
+        respond = [this, destination = std::string(sender), request, result_session] {
+            return emit_response(destination.c_str(), request, result_session) >= 0;
+        };
         const int method_reply = sd_bus_reply_method_return(message, "o", request.c_str());
         if (method_reply < 0 || response_pending || early_response) {
             return method_reply;
@@ -370,6 +374,35 @@ TEST_F(PortalProbeTest, RejectsFrontendSessionRoutedToDifferentBackend) {
     EXPECT_EQ(reports,
               (std::vector{Report{StartupService::capture_backend, ServiceFailure::incompatible}}));
     ASSERT_TRUE(pump_until([&] { return session_closes == 1 && request_closes == 1; }));
+}
+
+TEST_F(PortalProbeTest, SleepsUntilTheResponseArrives) {
+    response_pending = true;
+    ASSERT_TRUE(setup_services());
+    start(60s);
+    ASSERT_TRUE(pump_until([&] { return creates == 1; }));
+    pump_until([] { return false; }, 100ms);
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_EQ(wl_event_loop_dispatch(loop.get(), 300), 0);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 299ms);
+    EXPECT_TRUE(reports.empty());
+
+    ASSERT_TRUE(respond());
+    ASSERT_TRUE(frontend->refresh_events());
+    ASSERT_TRUE(pump_until([&] { return reports.size() == 2; }, 20s));
+    EXPECT_EQ(reports.back(), (Report{StartupService::capture_backend, ServiceFailure::none}));
+}
+
+TEST_F(PortalProbeTest, ReportsALostBusWhileWaitingForTheResponse) {
+    response_pending = true;
+    ASSERT_TRUE(setup_services());
+    start(60s);
+    ASSERT_TRUE(pump_until([&] { return creates == 1; }));
+    pump_until([] { return false; }, 100ms);
+    daemon.stop();
+    ASSERT_TRUE(pump_until([&] { return !reports.empty(); }, 20s));
+    EXPECT_EQ(reports.back(),
+              (Report{StartupService::capture_backend, ServiceFailure::disconnected}));
 }
 
 TEST_F(PortalProbeTest, IgnoresResponseFromAnUnrelatedBusOwner) {
