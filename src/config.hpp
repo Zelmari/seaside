@@ -150,6 +150,7 @@ struct Config {
         // Also read from the older allow_tearing: true is client, false is off.
         TearingMode tearing = TearingMode::client;
         FullscreenAspect fullscreen_aspect = FullscreenAspect::preserve;
+        bool overlays_over_fullscreen = false;
         struct Blur {
             bool enabled = false;
             double strength = 0.5;
@@ -182,7 +183,8 @@ std::optional<TearingMode> parse_tearing_mode(std::string_view name) noexcept;
 // last_on, the last mode other than off in use.
 TearingMode toggle_tearing_mode(TearingMode current, TearingMode last_on) noexcept;
 // Whether a change between two render sections needs the output apply path.
-// The tearing mode alone does not: the scene applies it on the next frame.
+// The tearing mode and overlays over fullscreen do not: the scene applies
+// them on the next frame.
 bool render_needs_output_apply(const Config::Render &active,
                                const Config::Render &candidate) noexcept;
 // Whether a config change must go through the output apply path at all.

@@ -136,8 +136,9 @@ bool adaptive_sync_only_change(const Config &active, const Config &candidate) no
     }
     auto render = candidate.render;
     render.adaptive_sync = active.render.adaptive_sync;
-    // The render policy applies a tearing mode change on the next frame.
+    // The scene applies these on the next frame.
     render.tearing = active.render.tearing;
+    render.overlays_over_fullscreen = active.render.overlays_over_fullscreen;
     return render == active.render;
 }
 

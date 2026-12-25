@@ -63,6 +63,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.render.adaptive_sync, seaside::AdaptiveSync::off);
     EXPECT_EQ(value.render.tearing, seaside::TearingMode::client);
     EXPECT_EQ(value.render.fullscreen_aspect, seaside::FullscreenAspect::preserve);
+    EXPECT_FALSE(value.render.overlays_over_fullscreen);
     EXPECT_FALSE(value.night_light.enabled);
     EXPECT_EQ(value.night_light.temperature_kelvin, 4500);
     EXPECT_FALSE(value.clipboard.history);
@@ -234,11 +235,13 @@ TEST_F(ConfigTest, TearingToggleSwapsClientAndAlwaysAndLeavesOffForTheLastMode) 
     }
 }
 
-TEST_F(ConfigTest, OnlyTheTearingModeSkipsTheOutputApply) {
+TEST_F(ConfigTest, TearingAndOverlaysSkipTheOutputApply) {
     const auto active = seaside::default_config().render;
     auto candidate = active;
     EXPECT_FALSE(seaside::render_needs_output_apply(active, candidate));
     candidate.tearing = seaside::TearingMode::always;
+    EXPECT_FALSE(seaside::render_needs_output_apply(active, candidate));
+    candidate.overlays_over_fullscreen = true;
     EXPECT_FALSE(seaside::render_needs_output_apply(active, candidate));
     candidate.adaptive_sync = seaside::AdaptiveSync::always;
     EXPECT_TRUE(seaside::render_needs_output_apply(active, candidate));
@@ -393,6 +396,7 @@ direct_scanout=false
 adaptive_sync='always'
 allow_tearing=false
 fullscreen_aspect='stretch'
+overlays_over_fullscreen=true
 [render.blur]
 enabled=true
 strength=0.75
@@ -440,6 +444,7 @@ temperature_kelvin=6000
     EXPECT_EQ(c.render.adaptive_sync, seaside::AdaptiveSync::always);
     EXPECT_EQ(c.render.tearing, seaside::TearingMode::off);
     EXPECT_EQ(c.render.fullscreen_aspect, seaside::FullscreenAspect::stretch);
+    EXPECT_TRUE(c.render.overlays_over_fullscreen);
     EXPECT_TRUE(c.render.blur.enabled);
     EXPECT_EQ(c.render.blur.strength, 0.75);
     EXPECT_EQ(c.render.blur.passes, 4);
@@ -574,6 +579,7 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[render]\nadaptive_sync='auto'",
         "[render]\nallow_tearing=1",
         "[render]\nfullscreen_aspect='cover'",
+        "[render]\noverlays_over_fullscreen='true'",
         "[render]\nexplicit_sync=false",
         "[night_light]\nenabled=0",
         "[night_light]\ntemperature_kelvin=4500.0",
