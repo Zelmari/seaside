@@ -515,12 +515,16 @@ void SessionControl::publish(IpcServer &ipc) {
         const bool was_mapped = !inserted && previous->second.mapped;
         if (was_mapped != next.mapped) {
             if (next.mapped) {
+                // The whole row, so a listener needs no query for a new window.
+                auto data = window_row(id, window);
+                data["window_id"] = id;
+                ipc.event("window.mapped", std::move(data));
                 published_metadata_.insert_or_assign(id, window_metadata(id));
             } else {
+                ipc.event("window.unmapped",
+                          ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
                 published_metadata_.erase(id);
             }
-            ipc.event(window.mapped ? IpcEvent("window.mapped") : IpcEvent("window.unmapped"),
-                      ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
         } else if (!inserted && previous->second != next) {
             auto data = next.json();
             data["window_id"] = id;
