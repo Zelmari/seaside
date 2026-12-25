@@ -1816,6 +1816,9 @@ A window has disappeared. The app may show it again.
 | `window_id` | integer | The window ID |
 | `workspace_id` | integer or null | The window's workspace. For the scratchpad, see [Shared values](#shared-values). |
 
+Its other fields, such as `title` and `fullscreen`, no longer count from here
+on. If the window appears again, `window.mapped` brings all of them.
+
 If the window has closed, `window.destroyed` follows.
 
 ```json
