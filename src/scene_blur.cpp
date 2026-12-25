@@ -23,6 +23,7 @@ extern "C" {
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/util/region.h>
 #include <wlr/util/transform.h>
 
 // Exported, but missing from the public headers.
@@ -794,6 +795,43 @@ static struct wlr_box sample_box(const pixman_box32_t *extents, const struct wlr
                    (int)((max_y > end_y ? end_y : max_y) - y)};
 }
 
+// Makes the next frame draw all of a patch. wlroots rounds the changed part of a
+// new buffer down to whole pixels of it, and one of those covers several on the
+// screen, so narrow pieces would keep their old look.
+static void redraw_patch(const struct blur_patch *patch) {
+    struct wlr_scene_tree *root = patch->tree;
+    while (root->node.parent) {
+        root = root->node.parent;
+    }
+    struct wlr_scene *scene = wl_container_of(root, scene, tree);
+    struct wlr_output *output = patch->output;
+    struct wlr_scene_output *view, *found = nullptr;
+    wl_list_for_each(view, &scene->outputs, link) {
+        found = view->output == output ? view : found;
+    }
+    if (!found) {
+        return;
+    }
+    int width, height;
+    wlr_output_transformed_resolution(output, &width, &height);
+    pixman_region32_t damage;
+    pixman_region32_init(&damage);
+    pixman_region32_copy(&damage, &patch->region);
+    pixman_region32_translate(&damage, -found->x, -found->y);
+    wlr_region_scale(&damage, &damage, output->scale);
+    if (floorf(output->scale) != output->scale) {
+        wlr_region_expand(&damage, &damage, 1);
+    }
+    wlr_region_transform(&damage, &damage, wlr_output_transform_invert(output->transform), width,
+                         height);
+    pixman_region32_intersect_rect(&damage, &damage, 0, 0, output->width, output->height);
+    wlr_damage_ring_add(&found->damage_ring, &damage);
+    auto *pending = &found->WLR_PRIVATE.pending_commit_damage;
+    pixman_region32_union(pending, pending, &damage);
+    pixman_region32_fini(&damage);
+    wlr_output_schedule_frame(output);
+}
+
 static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window,
                          struct blur_image *image, float opacity) {
     int x, y;
@@ -811,6 +849,7 @@ static void update_patch(struct blur_patch *patch, struct wlr_scene_tree *window
         wlr_scene_buffer_set_opacity(buffer, opacity);
     }
     if (changed) {
+        redraw_patch(patch);
         wlr_buffer_unlock(shared);
         wlr_buffer_lock(&image->buffer);
         wlr_buffer_unlock(&patch->image->buffer);

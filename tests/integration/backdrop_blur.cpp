@@ -72,6 +72,7 @@ class Screen {
 
     wlr_output *output() const { return output_; }
     unsigned frames() const { return frames_; }
+    const std::vector<std::uint32_t> &pixels() const { return pixels_; }
     int width() const { return size().first; }
     int height() const { return size().second; }
 
@@ -563,6 +564,50 @@ bool run_regions(const Fixture &fixture) {
     return stage.expect_blur(screen, {});
 }
 
+// The image of the blur is smaller than the screen. Pieces that show only a
+// fraction of one of its pixels must still follow what changes next to them.
+bool run_thin_pieces(const Fixture &fixture, float scale, wl_output_transform transform) {
+    auto output = fixture.output();
+    REQUIRE(output && part3_output_set_scale(output.get(), scale) &&
+            part3_output_set_transform(output.get(), transform));
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get()}));
+    auto &screen = *stage.screens[0];
+    auto &client = stage.client;
+    constexpr int height = 24;
+    Layer bar, below;
+    REQUIRE(stage.show_bar(bar, height));
+    auto *blur = stage.blur(bar.surface, {{3, 0, 1, 24},
+                                          {9, 2, 5, 3},
+                                          {21, 5, 3, 17},
+                                          {30, 7, 40, 1},
+                                          {75, 1, 13, 5},
+                                          {99, 11, 7, 9},
+                                          {120, 0, 39, 23}});
+    below.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM,
+                 ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 160, 16, -1);
+    zwlr_layer_surface_v1_set_margin(below.role, height, 0, 0, 0);
+    REQUIRE(stage.show(below, solid(0xff000000 | red)));
+    for (const auto color : {green, blue, red}) {
+        REQUIRE(paint_argb(client, below.surface, 160, 16, solid(0xff000000 | color)));
+        REQUIRE(stage.connection.wait(client, [&] { return screen.at(40, 30) == color; }));
+        REQUIRE(stage.idle());
+        const auto shown = screen.pixels();
+        const unsigned drawn = screen.frames();
+        part3_output_damage_whole(output.get());
+        REQUIRE(stage.connection.wait(client, [&] { return screen.frames() > drawn; }));
+        const auto [old, fresh] = std::ranges::mismatch(shown, screen.pixels());
+        if (old != shown.end()) {
+            const auto at = static_cast<int>(old - shown.begin()), width = screen.output()->width;
+            std::fprintf(stderr, "Old blur at pixel %d,%d: %06x instead of %06x\n", at % width,
+                         at / width, *old, *fresh);
+            return false;
+        }
+    }
+    ext_background_effect_surface_v1_destroy(blur);
+    return true;
+}
+
 bool run_transforms(const Fixture &fixture, float scale, wl_output_transform transform) {
     auto output = fixture.output();
     REQUIRE(output && part3_output_set_scale(output.get(), scale) &&
@@ -966,15 +1011,19 @@ int main(int argc, char **argv) {
         {"transforms",
          [&] {
              constexpr std::pair<float, wl_output_transform> modes[]{
-                 {1, WL_OUTPUT_TRANSFORM_90},     {1, WL_OUTPUT_TRANSFORM_FLIPPED_270},
-                 {2, WL_OUTPUT_TRANSFORM_NORMAL}, {1.25, WL_OUTPUT_TRANSFORM_NORMAL},
-                 {1.25, WL_OUTPUT_TRANSFORM_270}, {1.5, WL_OUTPUT_TRANSFORM_FLIPPED},
+                 {1, WL_OUTPUT_TRANSFORM_NORMAL},      {1, WL_OUTPUT_TRANSFORM_90},
+                 {1, WL_OUTPUT_TRANSFORM_FLIPPED_270}, {2, WL_OUTPUT_TRANSFORM_NORMAL},
+                 {1.25, WL_OUTPUT_TRANSFORM_NORMAL},   {1.25, WL_OUTPUT_TRANSFORM_270},
+                 {1.5, WL_OUTPUT_TRANSFORM_FLIPPED},
              };
              return std::ranges::all_of(modes, [&](const auto &mode) {
                  std::fprintf(stderr, "Scale %.2f, transform %d\n", mode.first, mode.second);
                  return run([&](const Fixture &fixture) {
-                     return run_transforms(fixture, mode.first, mode.second);
-                 });
+                            return run_transforms(fixture, mode.first, mode.second);
+                        }) &&
+                        run([&](const Fixture &fixture) {
+                            return run_thin_pieces(fixture, mode.first, mode.second);
+                        });
              });
          }},
     };
