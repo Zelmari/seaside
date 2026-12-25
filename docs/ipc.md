@@ -272,6 +272,10 @@ result or event names a workspace, it has one of these two forms:
 If there is no workspace at all, `workspace_id` is null and `workspace_name` is
 missing.
 
+`workspace_name` is only there for the scratchpad. If you keep a window's row and
+update it from `window.changed`, remove the old `workspace_name` first.
+Otherwise it stays after the window has left the scratchpad.
+
 **Positions and sizes** are in logical pixels, which are the pixels of the
 screen divided by the monitor's scale. Fields that differ say so.
 
