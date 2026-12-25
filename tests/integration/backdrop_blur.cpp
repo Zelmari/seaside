@@ -706,6 +706,67 @@ bool run_idle(const Fixture &fixture) {
     return true;
 }
 
+// Needs a graphics card: apps that draw with it hand over a point in time at
+// which their drawing is done, and get one back when the buffer is free.
+bool run_explicit_sync(const Fixture &fixture) {
+    const int fd = wlr_renderer_get_drm_fd(fixture.renderer);
+    REQUIRE(fd >= 0 && fixture.renderer->features.timeline);
+    REQUIRE(wlr_linux_drm_syncobj_manager_v1_create(fixture.display, 1, fd));
+    auto output = fixture.output();
+    REQUIRE(output);
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get()}));
+    auto &screen = *stage.screens[0];
+    auto &client = stage.client;
+    auto &connection = stage.connection;
+    Layer bar;
+    REQUIRE(client.sync_manager && stage.show_bar(bar, 16));
+    auto *blur = stage.blur(bar.surface, {{0, 0, 160, 16}});
+    REQUIRE(connection.open(client) && connection.attach(client, 100, 60, true, red));
+    REQUIRE(place(stage, newest_window(fixture), {0, 0, 100, 60}));
+    REQUIRE(connection.wait(client, [&] { return screen.at(4, 4) == red; }));
+
+    const std::unique_ptr<wlr_drm_syncobj_timeline, decltype(&wlr_drm_syncobj_timeline_unref)>
+        timeline(wlr_drm_syncobj_timeline_create(fd), wlr_drm_syncobj_timeline_unref);
+    REQUIRE(timeline);
+    const seaside::StorageFd exported(wlr_drm_syncobj_timeline_export(timeline.get()));
+    REQUIRE(exported.get() >= 0);
+    auto *points =
+        wp_linux_drm_syncobj_manager_v1_import_timeline(client.sync_manager, exported.get());
+    auto *sync = wp_linux_drm_syncobj_manager_v1_get_surface(client.sync_manager, client.surface);
+    const auto released = [&](unsigned point) {
+        bool ready = false;
+        return wlr_drm_syncobj_timeline_check(timeline.get(), point,
+                                              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready) &&
+               ready;
+    };
+    unsigned point = 0;
+    for (const auto color : {green, blue, red, green}) {
+        const unsigned acquire = ++point, release = ++point;
+        wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync, points, 0, acquire);
+        wp_linux_drm_syncobj_surface_v1_set_release_point(sync, points, 0, release);
+        REQUIRE(connection.attach(client, 100, 60, false, color));
+        REQUIRE(wlr_drm_syncobj_timeline_signal(timeline.get(), acquire));
+        // Far enough from the edge of the window, its blur is as plain as it is.
+        REQUIRE(connection.wait(client, [&] {
+            return screen.at(4, 40) == color && screen.at(4, 4) == color &&
+                   screen.at(98, 4) != color && screen.at(98, 4) != 0 &&
+                   screen.at(98, 4) != 0xffffff;
+        }));
+        REQUIRE(!released(release) &&
+                (release < 4 || connection.wait(client, [&] { return released(release - 2); })));
+    }
+    // The buffer stays on screen after its sync object is gone.
+    wp_linux_drm_syncobj_surface_v1_destroy(sync);
+    set_blur_region(client, blur, {{0, 0, 160, 8}});
+    wl_surface_commit(bar.surface);
+    REQUIRE(connection.wait(
+        client, [&] { return screen.at(98, 12) == green && screen.at(98, 4) != green; }));
+    wp_linux_drm_syncobj_timeline_v1_destroy(points);
+    ext_background_effect_surface_v1_destroy(blur);
+    return true;
+}
+
 bool run_window_regions(const Fixture &fixture) {
     auto output = fixture.output();
     REQUIRE(output);
@@ -828,6 +889,7 @@ int main(int argc, char **argv) {
         {"content", [&] { return run(run_moving_content); }},
         {"window-regions", [&] { return run(run_window_regions); }},
         {"idle", [&] { return run(run_idle); }},
+        {"explicit-sync", [&] { return run(run_explicit_sync); }},
         {"cost", [&] { return run(run_cost); }},
         {"transforms",
          [&] {

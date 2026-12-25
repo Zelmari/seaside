@@ -19,6 +19,7 @@ extern "C" {
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/drm_format_set.h>
+#include <wlr/render/drm_syncobj.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
@@ -76,6 +77,9 @@ struct blur_item {
     blur_draw draw;
     wlr_scene_buffer *buffer;
     wlr_texture *texture;
+    // Set if the client's own drawing has to finish first.
+    wlr_drm_syncobj_timeline *wait_timeline;
+    uint64_t wait_point;
     std::unique_ptr<wlr_texture, decltype(&wlr_texture_destroy)> owned_texture{nullptr,
                                                                                wlr_texture_destroy};
 };
@@ -100,7 +104,7 @@ struct seaside_scene_blur {
 static_assert(std::is_standard_layout_v<seaside_scene_blur>);
 
 struct blur_pass {
-    const struct wlr_renderer *renderer;
+    struct wlr_renderer *renderer;
     const struct wlr_scene_node *stop;
     const struct wlr_box *sample;
     double scale_x, scale_y;
@@ -384,7 +388,9 @@ static struct wlr_box pass_destination(const struct blur_pass *pass, const struc
                    (int)lround((top + box->height) * pass->scale_y) - y};
 }
 
-static void record_draw(blur_pass *pass, const blur_draw &draw, wlr_scene_buffer *buffer) {
+static void record_draw(blur_pass *pass, const blur_draw &draw, wlr_scene_buffer *buffer,
+                        wlr_drm_syncobj_timeline *wait_timeline = nullptr,
+                        uint64_t wait_point = 0) {
     const size_t i = pass->count++;
     pass->unchanged = pass->unchanged && i < pass->items.size() && pass->items[i].draw == draw &&
                       (!buffer || draw.version != 0);
@@ -402,6 +408,8 @@ static void record_draw(blur_pass *pass, const blur_draw &draw, wlr_scene_buffer
     auto &item = pass->items[i];
     item.draw = draw;
     item.buffer = buffer;
+    item.wait_timeline = wait_timeline;
+    item.wait_point = wait_point;
 }
 
 static void collect_rect(struct blur_pass *pass, struct wlr_scene_rect *rect, int x, int y) {
@@ -434,6 +442,22 @@ static void crop_source(struct wlr_fbox *src, const struct wlr_scene_buffer *buf
     wlr_fbox_transform(src, src, wlr_output_transform_invert(buffer->transform), width, height);
 }
 
+// The point after which a buffer may be read. False if the renderer can't wait.
+static bool find_wait_point(wlr_renderer *renderer, const wlr_scene_buffer *buffer,
+                            wlr_surface *surface, wlr_drm_syncobj_timeline **timeline,
+                            uint64_t *point) {
+    const auto *sync = surface ? wlr_linux_drm_syncobj_v1_get_surface_state(surface) : nullptr;
+    if (!sync || !sync->acquire_timeline) {
+        sync = surface ? seaside_wlr_attachment_sync(surface) : nullptr;
+    }
+    *timeline = sync ? sync->acquire_timeline : buffer->WLR_PRIVATE.wait_timeline;
+    *point = sync ? sync->acquire_point : buffer->WLR_PRIVATE.wait_point;
+    // The client may reuse the buffer as soon as the regular scene pass is
+    // done with it. Only the OpenGL ES path has surely read it by then: it
+    // waits for the result.
+    return !*timeline || seaside_blur_waits_gles(renderer);
+}
+
 static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buffer, int x, int y) {
     if (!has_texture(buffer) || buffer->opacity <= 0) {
         return;
@@ -448,11 +472,9 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
         return;
     }
     auto *surface = seaside_scene_buffer_surface(buffer);
-    const auto *sync = surface ? wlr_linux_drm_syncobj_v1_get_surface_state(surface) : nullptr;
-    if (buffer->WLR_PRIVATE.wait_timeline || (sync && sync->acquire_timeline) ||
-        (surface && seaside_wlr_attachment_sync(surface))) {
-        // The regular scene pass owns these buffers' release fences.
-        // A failed readback could leave a second GPU read in flight.
+    wlr_drm_syncobj_timeline *wait_timeline;
+    uint64_t wait_point;
+    if (!find_wait_point(pass->renderer, buffer, surface, &wait_timeline, &wait_point)) {
         pass->failed = true;
         return;
     }
@@ -471,7 +493,7 @@ static void collect_buffer(struct blur_pass *pass, struct wlr_scene_buffer *buff
     draw.range = buffer->color_range;
     draw.opacity = buffer->opacity;
     draw.primaries = buffer->primaries;
-    record_draw(pass, draw, buffer);
+    record_draw(pass, draw, buffer, wait_timeline, wait_point);
 }
 
 static bool import_texture(blur_item &item, wlr_renderer *renderer) {
@@ -587,6 +609,8 @@ static bool render_backdrop(struct blur_pass &backdrop, struct wlr_output *outpu
                 texture.transfer_function = item.draw.transfer;
                 texture.color_encoding = item.draw.encoding;
                 texture.color_range = item.draw.range;
+                texture.wait_timeline = item.wait_timeline;
+                texture.wait_point = item.wait_point;
                 wlr_color_primaries primaries;
                 texture.alpha = &item.draw.opacity;
                 if (item.draw.primaries) {
@@ -613,10 +637,14 @@ static bool render_backdrop(struct blur_pass &backdrop, struct wlr_output *outpu
             wlr_texture_destroy(texture);
         }
     }
+    if (!rendered) {
+        seaside_blur_finish_gles(renderer);
+    }
     for (auto &item : backdrop.items) {
         item.owned_texture.reset();
         item.texture = nullptr;
         item.buffer = nullptr;
+        item.wait_timeline = nullptr;
     }
     wlr_buffer_drop(target);
     return rendered;
