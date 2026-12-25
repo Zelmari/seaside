@@ -131,6 +131,8 @@ struct seaside_scene_target {
     struct wlr_surface *surface;
     uint64_t id;
     double sx, sy;
+    /* Input: ignore the layers above the windows. */
+    bool below_layers = false;
 };
 
 struct seaside_scene_size_limits {
@@ -174,6 +176,11 @@ void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool di
                                      int temperature_kelvin);
 void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, double strength,
                             int passes);
+typedef void (*seaside_scene_failure_fn)(void *data);
+/* The snapshot now reports a failure. Called in the middle of the failed
+ * operation, so the callback must not use the scene. */
+void seaside_scene_set_failure_handler(struct seaside_scene_bridge *scene,
+                                       seaside_scene_failure_fn callback, void *data);
 void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
                                       seaside_scene_frame_fn callback, void *data);
 void seaside_scene_set_before_frame(struct seaside_scene_bridge *scene,
@@ -271,6 +278,8 @@ struct seaside_scene_rect seaside_scene_layer_work_area(struct seaside_scene_bri
                                                         struct wlr_output *output,
                                                         struct seaside_scene_rect bounds,
                                                         bool fullscreen);
+/* Whether the overlay layer stays visible above a fullscreen window. */
+void seaside_scene_set_overlays_over_fullscreen(struct seaside_scene_bridge *scene, bool shown);
 void seaside_scene_dismiss_unfocused_grabs(struct seaside_scene_bridge *scene,
                                            struct wlr_surface *target);
 void seaside_scene_select_layer(struct seaside_scene_bridge *scene, struct wlr_surface *surface);

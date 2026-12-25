@@ -26,6 +26,7 @@
 #include <time.h>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #include <wayland-server-core.h>
 
@@ -284,10 +285,17 @@ static void unlink_listener(struct wl_listener *listener) {
     wl_list_init(&listener->link);
 }
 
+static void report_change(const TtyDrmState *drm) {
+    if (drm->observer) {
+        drm->observer->state_changed();
+    }
+}
+
 static void fail(TtyDrmState *drm, const char *message) {
     if (!drm->evidence.failed) {
         fprintf(stderr, "TTY DRM: %s\n", message);
         drm->evidence.failed = true;
+        report_change(drm);
     }
 }
 
@@ -358,6 +366,7 @@ static void on_session_destroy(struct wl_listener *listener, void *data) noexcep
     drm->session = nullptr;
     drm->evidence.active = false;
     drm_seat_paused.store(false, std::memory_order_relaxed);
+    report_change(drm);
 }
 
 static void on_session_active(struct wl_listener *listener, void *data) noexcept {
@@ -379,6 +388,7 @@ static void on_session_active(struct wl_listener *listener, void *data) noexcept
     if (drm->backend) {
         fprintf(stderr, "TTY DRM: seat %s\n", drm->session->active ? "resumed" : "paused");
     }
+    report_change(drm);
 }
 
 static void on_backend_destroy(struct wl_listener *listener, void *data) noexcept {
@@ -398,6 +408,7 @@ static void observe_output(const struct tty_output *view, bool connected) {
         drm->observer->output_observed(view->output, view->output->name, identity, connected,
                                        view->disabled_reason);
         free(identity);
+        report_change(drm);
     }
 }
 
@@ -416,6 +427,7 @@ static void remove_usable_output(struct tty_output *view) {
     unlink_listener(&view->present);
     if (notify && drm->observer) {
         drm->observer->output_removed(view->output);
+        report_change(drm);
     }
 }
 
@@ -557,6 +569,7 @@ static void reject_output(struct tty_output *view, const char *reason) {
     view->rejected = true;
     view->cursor_presented = false;
     view->commit_pending = false;
+    report_change(view->owner);
 }
 
 static void on_output_commit(struct wl_listener *listener, void *data) noexcept {
@@ -620,8 +633,10 @@ static void on_output_present(struct wl_listener *listener, void *data) noexcept
                     view->output->name, plane_id);
         }
         view->cursor_plane_id = plane_id;
-        view->cursor_presented = true;
         view->movement_verified = position_changed;
+        if (!std::exchange(view->cursor_presented, true)) {
+            report_change(drm);
+        }
     }
     ++drm->evidence.presented_frames;
     view->presented_x = view->committed_x;

@@ -93,7 +93,6 @@ class PipeWireProbe final {
     PipeWireResult result() const noexcept;
     void set_audio_routes(const std::optional<std::string> &output,
                           const std::optional<std::string> &input) noexcept;
-    void refresh_audio_routes() noexcept;
     AudioRouteStatus audio_route_status(bool playback) const;
 
   private:

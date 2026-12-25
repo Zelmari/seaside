@@ -27,6 +27,8 @@ struct TtyPointerTarget {
     double sx, sy;
     std::uint64_t window_id;
     double lx = 0, ly = 0;
+    // Set by the caller to ignore the layers above the windows.
+    bool below_layers = false;
 };
 
 struct TtyInputSnapshot {
@@ -83,6 +85,8 @@ class TtyInputObserver {
     virtual void drag_icon(wlr_drag_icon *) noexcept {}
     virtual void input_popup(wlr_input_popup_surface_v2 *, wlr_surface *,
                              const wlr_box *) noexcept {}
+    // The snapshot now reports a failure.
+    virtual void input_failed() noexcept {}
     // Motion reports after routing so it can wake the destination output.
     virtual void input_activity(bool) noexcept {}
 };

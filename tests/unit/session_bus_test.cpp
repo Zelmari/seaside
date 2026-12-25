@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <gtest/gtest.h>
 #include <memory>
@@ -26,6 +27,7 @@
 #include <systemd/sd-bus.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #include <wayland-server-core.h>
 
@@ -510,124 +512,216 @@ TEST_F(SessionBusTest, SettingsPortalPublishesAndChangesAppearancePreference) {
     EXPECT_EQ(changed.count, 2U);
 }
 
-TEST_F(SessionBusTest, PowerProfilesRespectAvailabilityAndExplicitPolicy) {
-    ASSERT_TRUE(start_service());
-    struct Daemon {
-        std::string effective = "balanced";
-        unsigned writes = 0;
-        bool deny = false;
-    } power;
-    sd_bus_slot *filter = nullptr;
-    ASSERT_GE(
-        sd_bus_add_filter(
-            service->native_handle(), &filter,
-            [](sd_bus_message *message, void *data, sd_bus_error *) {
-                auto &daemon = *static_cast<Daemon *>(data);
-                constexpr auto properties = "org.freedesktop.DBus.Properties";
-                if (sd_bus_message_is_method_call(message, properties, "GetAll") > 0) {
-                    return sd_bus_reply_method_return(message, "a{sv}", 2, "ActiveProfile", "s",
-                                                      daemon.effective.c_str(), "Profiles",
-                                                      "aa{sv}", 2, 1, "Profile", "s", "power-saver",
-                                                      1, "Profile", "s", "balanced");
-                }
-                if (sd_bus_message_is_method_call(message, properties, "Set") > 0) {
-                    const char *interface = nullptr;
-                    const char *key = nullptr;
-                    const char *value = nullptr;
-                    if (sd_bus_message_read(message, "ssv", &interface, &key, "s", &value) <= 0) {
-                        return -EINVAL;
-                    }
-                    EXPECT_STREQ(interface, "org.freedesktop.UPower.PowerProfiles");
-                    EXPECT_STREQ(key, "ActiveProfile");
-                    EXPECT_EQ(sd_bus_message_get_allow_interactive_authorization(message), 0);
-                    if (daemon.deny) {
-                        return sd_bus_reply_method_errorf(message, SD_BUS_ERROR_ACCESS_DENIED,
-                                                          "Profile change denied");
-                    }
-                    daemon.effective = value;
-                    ++daemon.writes;
-                    return sd_bus_reply_method_return(message, "");
-                }
-                return 0;
-            },
-            &power),
-        0);
-    const std::unique_ptr<sd_bus_slot, decltype(&sd_bus_slot_unref)> keep_filter(filter,
-                                                                                 sd_bus_slot_unref);
-    bool owned = false;
-    ASSERT_GE(sd_bus_request_name_async(
-                  service->native_handle(), nullptr, "org.freedesktop.UPower.PowerProfiles", 0,
-                  [](sd_bus_message *message, void *data, sd_bus_error *) {
-                      unsigned result = 0;
-                      *static_cast<bool *>(data) =
-                          sd_bus_message_read(message, "u", &result) > 0 && result == 1;
-                      return 1;
-                  },
-                  &owned),
-              0);
-    ASSERT_TRUE(service->refresh_events());
-    ASSERT_TRUE(pump_until([&] { return owned; }));
+class PowerProfilesTest : public SessionBusTest {
+  protected:
+    static constexpr auto name = "org.freedesktop.UPower.PowerProfiles";
 
-    struct RestoreAddress {
-        const char *name = "DBUS_SYSTEM_BUS_ADDRESS";
-        std::optional<std::string> saved;
-        RestoreAddress() {
-            if (const auto *value = getenv(name)) {
-                saved = value;
-            }
-        }
-        ~RestoreAddress() { saved ? setenv(name, saved->c_str(), 1) : unsetenv(name); }
-    } restore;
-    ASSERT_EQ(setenv(restore.name, address.c_str(), 1), 0);
+    std::string effective = "balanced";
+    unsigned questions = 0;
+    unsigned writes = 0;
+    bool deny = false;
+    std::optional<std::string> saved_address;
     std::vector<seaside::PowerProfiles::Status> changes;
-    seaside::PowerProfiles profiles(loop, [&] { changes.push_back(profiles.status()); });
-    const auto reports = [&](const char *state, bool active = true) {
-        return pump_until([&] {
-            profiles.tick(active);
-            return profiles.status().state == state;
-        });
-    };
-    ASSERT_TRUE(reports("system"));
-    EXPECT_EQ(profiles.status().effective, "balanced");
-    EXPECT_EQ(power.writes, 0U);
+    std::unique_ptr<seaside::PowerProfiles> profiles;
+
+    void SetUp() override {
+        SessionBusTest::SetUp();
+        if (const auto *value = getenv("DBUS_SYSTEM_BUS_ADDRESS")) {
+            saved_address = value;
+        }
+        ASSERT_EQ(setenv("DBUS_SYSTEM_BUS_ADDRESS", address.c_str(), 1), 0);
+        profiles = std::make_unique<seaside::PowerProfiles>(
+            loop, [this] { changes.push_back(profiles->status()); }, 50ms);
+    }
+    void TearDown() override {
+        profiles.reset();
+        saved_address ? setenv("DBUS_SYSTEM_BUS_ADDRESS", saved_address->c_str(), 1)
+                      : unsetenv("DBUS_SYSTEM_BUS_ADDRESS");
+        SessionBusTest::TearDown();
+    }
+
+    // Starts a power profile service on the private bus.
+    void start_daemon() {
+        ASSERT_TRUE(start_service());
+        ASSERT_GE(sd_bus_add_filter(service->native_handle(), nullptr, answer, this), 0);
+        bool owned = false;
+        ASSERT_GE(sd_bus_request_name_async(
+                      service->native_handle(), nullptr, name, 0,
+                      [](sd_bus_message *message, void *data, sd_bus_error *) {
+                          unsigned result = 0;
+                          *static_cast<bool *>(data) =
+                              sd_bus_message_read(message, "u", &result) > 0 && result == 1;
+                          return 1;
+                      },
+                      &owned),
+                  0);
+        ASSERT_TRUE(service->refresh_events());
+        ASSERT_TRUE(pump_until([&] { return owned; }, 20s));
+    }
+    void stop_daemon() {
+        service_slot = sd_bus_slot_unref(service_slot);
+        service.reset();
+    }
+    static int answer(sd_bus_message *message, void *data, sd_bus_error *) {
+        auto &test = *static_cast<PowerProfilesTest *>(data);
+        constexpr auto properties = "org.freedesktop.DBus.Properties";
+        if (sd_bus_message_is_method_call(message, properties, "GetAll") > 0) {
+            ++test.questions;
+            return sd_bus_reply_method_return(
+                message, "a{sv}", 2, "ActiveProfile", "s", test.effective.c_str(), "Profiles",
+                "aa{sv}", 2, 1, "Profile", "s", "power-saver", 1, "Profile", "s", "balanced");
+        }
+        if (sd_bus_message_is_method_call(message, properties, "Set") > 0) {
+            const char *interface = nullptr;
+            const char *key = nullptr;
+            const char *value = nullptr;
+            if (sd_bus_message_read(message, "ssv", &interface, &key, "s", &value) <= 0) {
+                return -EINVAL;
+            }
+            EXPECT_STREQ(interface, name);
+            EXPECT_STREQ(key, "ActiveProfile");
+            EXPECT_EQ(sd_bus_message_get_allow_interactive_authorization(message), 0);
+            if (test.deny) {
+                return sd_bus_reply_method_errorf(message, SD_BUS_ERROR_ACCESS_DENIED,
+                                                  "Profile change denied");
+            }
+            test.effective = value;
+            ++test.writes;
+            return sd_bus_reply_method_return(message, "");
+        }
+        return 0;
+    }
+    // Another program selects a profile, and the service announces it.
+    void select_elsewhere(const char *profile) {
+        effective = profile;
+        ASSERT_GE(sd_bus_emit_signal(service->native_handle(),
+                                     "/org/freedesktop/UPower/PowerProfiles",
+                                     "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                     "sa{sv}as", name, 1, "ActiveProfile", "s", profile, 0),
+                  0);
+        ASSERT_TRUE(service->refresh_events());
+    }
+    bool reports(std::string_view state, std::optional<std::string> profile) {
+        return pump_until(
+            [&] {
+                return profiles->status().state == state && profiles->status().effective == profile;
+            },
+            20s);
+    }
+    bool stays_quiet(std::chrono::milliseconds time) {
+        const auto before = std::pair(questions, changes.size());
+        return !pump_until([&] { return std::pair(questions, changes.size()) != before; }, time);
+    }
+};
+
+TEST_F(PowerProfilesTest, RespectsAvailabilityAndExplicitPolicy) {
+    start_daemon();
+    EXPECT_TRUE(stays_quiet(50ms));
+    profiles->set_active(true);
+    ASSERT_TRUE(reports("system", "balanced"));
+    EXPECT_EQ(writes, 0U);
     ASSERT_EQ(changes.size(), 1U);
-    EXPECT_EQ(changes.back(), profiles.status());
-    profiles.configure(seaside::PowerProfile::performance);
+    EXPECT_EQ(changes.back(), profiles->status());
+    profiles->configure(seaside::PowerProfile::performance);
     EXPECT_EQ(changes.size(), 1U);
-    ASSERT_TRUE(reports("unsupported"));
-    EXPECT_EQ(profiles.status().effective, "balanced");
-    EXPECT_EQ(power.writes, 0U);
+    ASSERT_TRUE(reports("unsupported", "balanced"));
+    EXPECT_EQ(writes, 0U);
     ASSERT_EQ(changes.size(), 2U);
-    EXPECT_EQ(changes.back(), profiles.status());
+    EXPECT_EQ(changes.back(), profiles->status());
 
-    profiles.configure(seaside::PowerProfile::saver);
+    profiles->configure(seaside::PowerProfile::saver);
     EXPECT_EQ(changes.size(), 2U);
-    ASSERT_TRUE(reports("applied"));
-    EXPECT_EQ(profiles.status().effective, "saver");
-    EXPECT_EQ(power.effective, "power-saver");
-    EXPECT_EQ(power.writes, 1U);
+    ASSERT_TRUE(reports("applied", "saver"));
+    EXPECT_EQ(effective, "power-saver");
+    EXPECT_EQ(writes, 1U);
     ASSERT_EQ(changes.size(), 3U);
-    EXPECT_EQ(changes.back(), profiles.status());
+    EXPECT_EQ(changes.back(), profiles->status());
+    select_elsewhere("balanced");
+    ASSERT_TRUE(reports("changed-externally", "balanced"));
+    EXPECT_EQ(writes, 1U);
 
-    profiles.configure(std::nullopt);
-    EXPECT_EQ(changes.size(), 3U);
-    power.effective = "balanced";
-    ASSERT_TRUE(pump_until([&] {
-        profiles.tick(false);
-        return profiles.status().effective == "balanced";
-    }));
-    EXPECT_EQ(profiles.status().state, "system");
-    EXPECT_EQ(power.writes, 1U);
-    ASSERT_EQ(changes.size(), 4U);
-    EXPECT_EQ(changes.back(), profiles.status());
+    profiles->configure(std::nullopt);
+    ASSERT_TRUE(reports("system", "balanced"));
+    const auto known = changes.size();
+    deny = true;
+    profiles->configure(seaside::PowerProfile::saver);
+    ASSERT_TRUE(reports("denied", "balanced"));
+    EXPECT_TRUE(stays_quiet(100ms) || stays_quiet(100ms));
+    EXPECT_EQ(profiles->status().state, "denied");
+    EXPECT_EQ(writes, 1U);
+    ASSERT_EQ(changes.size(), known + 1);
+    EXPECT_EQ(changes.back(), profiles->status());
+}
 
-    power.deny = true;
-    profiles.configure(seaside::PowerProfile::saver);
-    ASSERT_TRUE(reports("denied"));
-    EXPECT_EQ(profiles.status().effective, "balanced");
-    EXPECT_EQ(power.writes, 1U);
-    ASSERT_EQ(changes.size(), 5U);
-    EXPECT_EQ(changes.back(), profiles.status());
+TEST_F(PowerProfilesTest, FollowsAnnouncedChangesWithoutAskingAgain) {
+    start_daemon();
+    profiles->set_active(true);
+    ASSERT_TRUE(reports("system", "balanced"));
+    // Longer than any pause between attempts, so nothing asks regularly.
+    EXPECT_TRUE(stays_quiet(500ms));
+    EXPECT_EQ(questions, 1U);
+    // Also on another virtual terminal.
+    profiles->set_active(false);
+    select_elsewhere("power-saver");
+    ASSERT_TRUE(reports("system", "saver"));
+    profiles->set_active(true);
+    EXPECT_TRUE(stays_quiet(100ms));
+    EXPECT_EQ(questions, 2U);
+}
+
+TEST_F(PowerProfilesTest, SelectsAProfileOnlyWhileTheSessionIsActive) {
+    start_daemon();
+    profiles->set_active(true);
+    ASSERT_TRUE(reports("system", "balanced"));
+    profiles->set_active(false);
+    profiles->configure(seaside::PowerProfile::saver);
+    ASSERT_TRUE(pump_until([&] { return questions == 2; }, 20s));
+    EXPECT_TRUE(stays_quiet(100ms));
+    EXPECT_EQ(profiles->status().state, "checking");
+    EXPECT_EQ(writes, 0U);
+    profiles->set_active(true);
+    ASSERT_TRUE(reports("applied", "saver"));
+    EXPECT_EQ(writes, 1U);
+}
+
+TEST_F(PowerProfilesTest, NoticesWhenTheServiceComesAndGoes) {
+    profiles->set_active(true);
+    ASSERT_TRUE(reports("unavailable", std::nullopt));
+    // Nothing asks again until the bus announces the service.
+    EXPECT_TRUE(stays_quiet(300ms));
+    start_daemon();
+    ASSERT_TRUE(reports("system", "balanced"));
+    stop_daemon();
+    ASSERT_TRUE(reports("unavailable", std::nullopt));
+    start_daemon();
+    ASSERT_TRUE(reports("system", "balanced"));
+    profiles->configure(seaside::PowerProfile::saver);
+    ASSERT_TRUE(reports("applied", "saver"));
+    effective = "balanced";
+    stop_daemon();
+    ASSERT_TRUE(reports("unavailable", std::nullopt));
+    start_daemon();
+    ASSERT_TRUE(reports("applied", "saver"));
+    EXPECT_EQ(writes, 2U);
+}
+
+TEST_F(PowerProfilesTest, ConnectsAgainAfterTheBusWasLost) {
+    start_daemon();
+    profiles->configure(seaside::PowerProfile::saver);
+    profiles->set_active(true);
+    ASSERT_TRUE(reports("applied", "saver"));
+    daemon->stop();
+    ASSERT_TRUE(reports("unavailable", std::nullopt));
+    stop_daemon();
+    daemon.reset();
+    effective = "balanced";
+    std::filesystem::remove(directory.path() / "bus");
+    daemon = std::make_unique<PrivateDaemon>(address);
+    start_daemon();
+    ASSERT_TRUE(reports("applied", "saver"));
+    EXPECT_EQ(writes, 2U);
+    profiles->stop();
+    EXPECT_TRUE(stays_quiet(200ms));
 }
 
 class SystemdUserProbeTest : public SessionBusTest {
@@ -1050,6 +1144,61 @@ TEST_F(SessionBusTest, DisconnectCompletesPendingCallsAndKeepsTheWaylandLoopAliv
     EXPECT_EQ(bus->pending(), 0U);
     EXPECT_EQ(bus->native_handle(), nullptr);
     EXPECT_EQ(wl_event_loop_dispatch(loop, 0), 0);
+}
+
+TEST_F(SessionBusTest, ALostConnectionIsReportedOnceAfterItsCallsHaveFailed) {
+    ASSERT_TRUE(start_service());
+    ASSERT_TRUE(connect());
+    unsigned failed_calls = 0, reports = 0;
+    bus->on_lost([&] {
+        ++reports;
+        EXPECT_EQ(failed_calls, 1U);
+        EXPECT_EQ(bus->last_error(), BusError::disconnected);
+        bus.reset();
+    });
+    ASSERT_TRUE(request(
+        "Hold",
+        [&](const BusReply &reply) {
+            EXPECT_EQ(reply.error, BusError::disconnected);
+            ++failed_calls;
+        },
+        30s));
+    ASSERT_TRUE(pump_until([&] { return held.size() == 1; }));
+    EXPECT_EQ(reports, 0U);
+    daemon->stop();
+    ASSERT_TRUE(pump_until([&] { return reports > 0; }, 20s));
+    EXPECT_FALSE(bus);
+}
+
+TEST_F(SessionBusTest, ALossWithoutPendingCallsOrBeforeAskingIsStillReported) {
+    ASSERT_TRUE(connect());
+    unsigned reports = 0;
+    bus->on_lost([&] { ++reports; });
+    daemon->stop();
+    ASSERT_TRUE(pump_until([&] { return reports > 0; }, 20s));
+    EXPECT_FALSE(pump_until([&] { return reports > 1; }, 100ms));
+    bus->on_lost([&] { reports += 10; });
+    EXPECT_EQ(reports, 1U);
+    EXPECT_TRUE(pump_until([&] { return reports == 11; }, 20s));
+}
+
+TEST_F(SessionBusTest, ALossDuringACallFromTheOwnerIsReportedLater) {
+    ASSERT_TRUE(connect());
+    ASSERT_TRUE(start_service());
+    const auto call = request("Hold", [](const BusReply &) { ADD_FAILURE() << "cancelled"; }, 60s);
+    ASSERT_TRUE(call);
+    unsigned losses = 0;
+    bus->on_lost([&] {
+        ++losses;
+        bus.reset();
+    });
+    fail_bus_timer_updates = true;
+    EXPECT_TRUE(bus->cancel(*call));
+    fail_bus_timer_updates = false;
+    EXPECT_NE(bus->last_error(), BusError::none);
+    EXPECT_EQ(losses, 0U);
+    ASSERT_TRUE(pump_until([&] { return losses == 1; }, 20s));
+    EXPECT_FALSE(bus);
 }
 
 TEST_F(SessionBusTest, ShutdownSuppressesPendingCallsAndContainsThrowingCallbacks) {

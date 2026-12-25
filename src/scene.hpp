@@ -53,6 +53,7 @@ class Scene final {
     void set_render_policy(bool direct_scanout, seaside_tearing_mode tearing, bool night_light,
                            int temperature_kelvin) noexcept;
     void set_blur(bool enabled, double strength, int passes) noexcept;
+    void set_failure_handler(seaside_scene_failure_fn callback, void *data) noexcept;
     void set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept;
     void set_before_frame(seaside_scene_before_frame_fn callback, void *data) noexcept;
     // False when the output is disabled and cannot deliver the frame.
@@ -74,6 +75,7 @@ class Scene final {
                            seaside_layer_hidden_fn hidden, void *data) noexcept;
     seaside_scene_rect layer_work_area(wlr_output *output, seaside_scene_rect bounds,
                                        bool fullscreen) noexcept;
+    void set_overlays_over_fullscreen(bool shown) noexcept;
     void dismiss_unfocused_grabs(wlr_surface *target) noexcept;
     void select_layer(wlr_surface *surface) noexcept;
     wlr_surface *layer_keyboard_focus(wlr_output *focused_output) noexcept;

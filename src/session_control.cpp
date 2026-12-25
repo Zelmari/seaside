@@ -501,6 +501,7 @@ IpcResult SessionControl::query(std::string_view method, const LiveConfig &confi
             {"clipboard", {{"history", active.clipboard.history}}},
             {"render",
              {{"tearing", tearing_mode_name(active.render.tearing)},
+              {"overlays_over_fullscreen", active.render.overlays_over_fullscreen},
               {"adaptive_sync", adaptive_sync(config.transaction())}}}};
     }
     return std::unexpected(IpcError{"unknown_method", "Unknown query"});

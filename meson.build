@@ -551,7 +551,8 @@ bridge_paths = configure_file(output: 'bridge_paths.hpp', configuration: bridge_
 
 session_foundation = static_library(
   'seaside-session-foundation',
-  ['src/media_playback.cpp', 'src/session_activation.cpp', 'src/session_bus.cpp', 'src/session_pipewire.cpp',
+  ['src/deadline.cpp', 'src/media_playback.cpp', 'src/service_retry.cpp', 'src/session_activation.cpp',
+   'src/session_bus.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
    'src/session_commands.cpp', 'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
   include_directories: include_directories('src'),
@@ -580,10 +581,20 @@ test('part3-startup-gate', startup_gate_tests, suite: ['unit', 'part3'], timeout
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '3,12.2b'},
 )
 
+deadline_tests = executable(
+  'seaside-deadline-tests', 'tests/unit/deadline_test.cpp',
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, wayland_server],
+  link_with: session_foundation, install: false,
+)
+test('part3-deadline', deadline_tests, suite: ['unit', 'part3'], timeout: 60,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '3', 'SEASIDE_REQUIREMENTS': '11'},
+)
+
 session_commands_tests = executable(
   'seaside-session-commands-tests', 'tests/unit/session_commands_test.cpp',
   include_directories: include_directories('src', 'tests/unit'),
-  dependencies: [gtest, nlohmann_json],
+  dependencies: [gtest, nlohmann_json, wayland_server],
   link_with: session_foundation, install: false,
 )
 test('part3-session-commands', session_commands_tests, suite: ['unit', 'part3'], timeout: 30,
@@ -872,7 +883,7 @@ test('part8-input-before-frame', input_before_frame, suite: ['integration', 'par
 tearing_fixture_sources = [
   'tests/integration/tearing_fixture.cpp', 'tests/integration/part8_frame_fault.cpp',
   xdg_shell_client_header, xdg_shell_private_code, display_protocols['tearing-control-v1'],
-  display_protocols['content-type-v1'],
+  display_protocols['content-type-v1'], layer_client, layer_client_code,
 ]
 tearing_fixture_link_args = [
   '-Wl,--wrap=wlr_output_commit_state', '-Wl,--wrap=wlr_output_is_drm', '-Wl,--wrap=drmGetCap',
@@ -1064,7 +1075,7 @@ part4_fixture = executable(
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
   link_args: ['-Wl,--wrap=wl_event_source_timer_update',
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
-              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
+              '-Wl,--wrap=wlr_scene_rect_create', '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
@@ -1100,7 +1111,7 @@ pointer_path_bench = executable(
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
   link_args: ['-Wl,--wrap=wl_event_source_timer_update',
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
-              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
+              '-Wl,--wrap=wlr_scene_rect_create', '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
@@ -1214,6 +1225,10 @@ test('part13-sandboxed-app', part4_fixture, args: ['sandboxed-app'],
 test('part9-layer-shell', part4_fixture, args: ['layer-shell'], suite: ['integration', 'part9'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1,11,12.2b'},
 )
+test('part9-overlays-over-fullscreen', part4_fixture, args: ['overlays-over-fullscreen'],
+  suite: ['integration', 'part9'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1'},
+)
 test('part9-fullscreen-stability', part4_fixture, args: ['fullscreen-stability'],
   suite: ['integration', 'part9'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '4.4,6.1,7.1'},
@@ -1282,7 +1297,7 @@ session_lock_test = executable(
   dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
   link_args: ['-Wl,--wrap=wl_event_source_timer_update',
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
-              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip'],
+              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip', '-Wl,--wrap=wlr_scene_rect_create'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )

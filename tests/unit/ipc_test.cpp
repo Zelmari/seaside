@@ -710,6 +710,20 @@ TEST(IpcSettings, TearingModeAcceptsOnlyTheThreeModes) {
         ipc::parse_record(R"({"v":1,"id":1,"method":"query.tearing","params":{}})")));
 }
 
+TEST(IpcSettings, OverlaysOverFullscreenAcceptsOnlyABoolean) {
+    const auto decode = [](const IpcJson &value) {
+        return ipc::decode_setting_edit(
+            {{"setting", "render.overlays_over_fullscreen"}, {"value", value}});
+    };
+    const auto edit = decode(true);
+    ASSERT_TRUE(edit);
+    EXPECT_EQ(edit->setting, Setting::overlays_over_fullscreen);
+    EXPECT_TRUE(std::get<bool>(edit->value));
+    for (const auto &value : {IpcJson("true"), IpcJson("toggle"), IpcJson(1), IpcJson(nullptr)}) {
+        EXPECT_FALSE(decode(value)) << value.dump();
+    }
+}
+
 TEST_F(IpcFixture, SettingsUpdatesValidateTypesAndWaitForTheCommitEvent) {
     IpcServer::Completion completion;
     auto deferred = make_server("wayland-12",

@@ -39,6 +39,9 @@ class Desktop final {
     }
     // A mapped window changed its title, app ID or icon. Fast changes are grouped.
     void on_metadata(std::function<void(WindowId)> notify) { metadata_ = std::move(notify); }
+    // failed() has become true. Runs in the middle of the failed operation, so
+    // it must not throw or use this object.
+    void on_failure(std::function<void()> notify) { failure_ = std::move(notify); }
     wlr_output *focused_output_handle() const noexcept;
     // The monitor that owns the window's workspace, also while it is hidden.
     wlr_output *window_output_handle(WindowId id) const noexcept;
@@ -124,6 +127,7 @@ class Desktop final {
     void publish_metadata(WindowId id);
     static void before_output_frame(void *self, wlr_output *output) noexcept;
     std::uint64_t window_event(const seaside_scene_window_event &event);
+    void fail() noexcept;
     void project_all();
     void project_window(WindowId id, bool resize = false, bool geometry_only = false);
     void project(WindowId resize = 0, WindowId root = 0, WindowId previous_focus = 0);
@@ -149,6 +153,7 @@ class Desktop final {
     std::function<void()> projected_;
     std::function<void(WindowId, WorkspaceId)> attention_;
     std::function<void(WindowId)> metadata_;
+    std::function<void()> failure_;
     UpdateLimiter metadata_limiter_{[this](WindowId id) { publish_metadata(id); }};
     FullscreenAspect fullscreen_aspect_ = FullscreenAspect::preserve;
     std::map<wlr_output *, Output> outputs_;

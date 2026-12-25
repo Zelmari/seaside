@@ -194,6 +194,32 @@ static bool pointer_locked(const TtyInputState *input) {
     return input->constraint && input->constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
 }
 
+// A layer above a fullscreen window, such as a volume popup, does not take a
+// pointer that the window has locked or confined. A layer that takes the
+// keyboard still ends the constraint, as any change of keyboard focus does.
+static bool constraint_ignores_layers(const TtyInputState *input, const wlr_surface *hit) {
+    const auto *constraint = input->constraint;
+    seaside_pointer_content content;
+    return constraint && hit != constraint->surface &&
+           input->observer->pointer_content(constraint->surface, content) && content.fullscreen;
+}
+
+// Hit-test the pointer, or another position, on behalf of an active constraint.
+static bool constraint_target(TtyInputState *input, TtyPointerTarget &target,
+                              std::optional<seaside_cursor_point> at = std::nullopt) {
+    const auto hit_test = [&] {
+        return at ? input->observer->pointer_target_at(at->x, at->y, target)
+                  : input->observer->pointer_target(target);
+    };
+    const bool found = hit_test();
+    if (!constraint_ignores_layers(input, target.surface)) {
+        return found;
+    }
+    target = {};
+    target.below_layers = true;
+    return hit_test();
+}
+
 // Xwayland emulates XWarpPointer, and SDL its warp fallback, with a locked
 // pointer and a cursor position hint. Show the cursor where the client left
 // it once the lock ends. The hint is in the locked surface's coordinates.
@@ -494,7 +520,7 @@ static uint64_t refresh_constraint(TtyInputState *input, uint64_t window = 0,
     if (known_hover) {
         hover = *known_hover;
     } else {
-        input->observer->pointer_target(hover);
+        constraint_target(input, hover);
     }
     struct wlr_pointer_constraint_v1 *candidate = nullptr;
     // The scene hit is current even while the seat suppresses locked motion.
@@ -1001,7 +1027,7 @@ static uint64_t update_pointer_target(TtyInputState *input, uint32_t time_msec,
         if (landed) {
             target = *landing;
         }
-        if ((!landed && !input->observer->pointer_target(target)) ||
+        if ((!landed && !constraint_target(input, target)) ||
             target.surface != input->constraint->surface ||
             !constraint_contains(input->constraint, target.sx, target.sy)) {
             leave_constraint(input, true);
@@ -1210,8 +1236,7 @@ static bool confine_delta(TtyInputState *input, const TtyPointerTarget &origin, 
         // The visible crop can end partway through a logical surface pixel.
         target = seaside_cursor_clamp(content.bounds, target);
         TtyPointerTarget hit{};
-        if (!input->observer->pointer_target_at(target.x, target.y, hit) ||
-            hit.surface != origin.surface ||
+        if (!constraint_target(input, hit, target) || hit.surface != origin.surface ||
             !constraint_contains(input->constraint, hit.sx, hit.sy)) {
             return false;
         }
@@ -1234,8 +1259,7 @@ static void move_pointer(TtyInputState *input, uint32_t time_msec, bool absolute
     TtyPointerTarget landing{};
     if (input->constraint) {
         TtyPointerTarget origin{};
-        if (!input->observer->pointer_target(origin) ||
-            origin.surface != input->constraint->surface ||
+        if (!constraint_target(input, origin) || origin.surface != input->constraint->surface ||
             !constraint_contains(input->constraint, origin.sx, origin.sy)) {
             leave_constraint(input, true);
         } else {
@@ -1808,6 +1832,11 @@ void TtyInput::set_auto_center_on_lock(bool enabled) noexcept {
     state_->auto_center_on_lock = enabled;
 }
 
+static void fail(TtyInputState *input) {
+    input->snapshot.failed = true;
+    input->observer->input_failed();
+}
+
 static void handle_new_input(struct wl_listener *listener, void *data) noexcept {
     TtyInputState *input = wl_container_of(listener, input, new_input);
     auto *base = static_cast<wlr_input_device *>(data);
@@ -1816,7 +1845,7 @@ static void handle_new_input(struct wl_listener *listener, void *data) noexcept 
     }
     struct tty_device *device = new (std::nothrow) tty_device{};
     if (!device) {
-        input->snapshot.failed = true;
+        fail(input);
         return;
     }
     device->input = input;

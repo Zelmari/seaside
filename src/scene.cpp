@@ -236,6 +236,10 @@ seaside_scene_rect Scene::layer_work_area(wlr_output *output, seaside_scene_rect
     return seaside_scene_layer_work_area(bridge_.get(), output, bounds, fullscreen);
 }
 
+void Scene::set_overlays_over_fullscreen(bool shown) noexcept {
+    seaside_scene_set_overlays_over_fullscreen(bridge_.get(), shown);
+}
+
 void Scene::dismiss_unfocused_grabs(wlr_surface *target) noexcept {
     seaside_scene_dismiss_unfocused_grabs(bridge_.get(), target);
 }
@@ -321,6 +325,10 @@ void Scene::set_render_policy(bool direct_scanout, seaside_tearing_mode tearing,
 
 void Scene::set_blur(bool enabled, double strength, int passes) noexcept {
     seaside_scene_set_blur(bridge_.get(), enabled, strength, passes);
+}
+
+void Scene::set_failure_handler(seaside_scene_failure_fn callback, void *data) noexcept {
+    seaside_scene_set_failure_handler(bridge_.get(), callback, data);
 }
 
 void Scene::set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept {

@@ -562,15 +562,28 @@ struct PortalProbe::Impl final : std::enable_shared_from_this<Impl> {
         if (self.step != Step::create && self.step != Step::response) {
             return 0;
         }
+        if (matches_sender(message, local) &&
+            sd_bus_message_is_signal(message, local, "Disconnected") > 0) {
+            self.receive_response({ServiceFailure::disconnected, -ENOTCONN});
+            return 0;
+        }
         const auto *path = sd_bus_message_get_path(message);
         if (!path || self.request_path != path || !matches_sender(message, self.frontend_owner) ||
             sd_bus_message_is_signal(message, request_interface, "Response") <= 0) {
             return 0;
         }
-        if (!self.response) {
-            self.response = self.read_response(message);
-        }
+        self.receive_response(self.read_response(message));
         return 1;
+    }
+
+    // It can arrive before the reply that names the request.
+    void receive_response(ServiceReport report) noexcept {
+        if (!response) {
+            response = report;
+            if (step == Step::response && timer) {
+                wl_event_source_timer_update(timer, 1);
+            }
+        }
     }
 
     void start_create() {
@@ -620,7 +633,9 @@ struct PortalProbe::Impl final : std::enable_shared_from_this<Impl> {
             }
         } else if (!abandoned) {
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-            const auto interval = std::min(25ms, remaining).count();
+            // The bus reports a response. Nothing reports a binding.
+            const auto interval =
+                (step == Step::response ? remaining : std::min(25ms, remaining)).count();
             if (wl_event_source_timer_update(timer, static_cast<int>(interval)) < 0) {
                 finish({ServiceFailure::internal_error, -errno});
             }
