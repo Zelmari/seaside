@@ -133,9 +133,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         idle_ = seaside::IdlePower::create(
             loop_, server_.display(),
             [this](wlr_output *output, bool on) {
-                const bool changed = drm_.set_output_power(output, on);
-                idle_power_changed_ |= changed;
-                return changed;
+                if (!drm_.set_output_power(output, on)) {
+                    return false;
+                }
+                // Displays change one after the other. Publish them together.
+                publish_.set_soon();
+                return true;
             },
             [this](wlr_surface *surface) { return scene_.visible_output(surface); },
             [this](wlr_output *output) { return desktop_.fullscreen_inhibits_idle(output); });
@@ -389,6 +392,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         timer_.reset();
         update_.clear();
         appearance_deadline_.clear();
+        publish_.clear();
         autostart_->cancel();
         portal_retry_.stop();
         pipewire_retry_.stop();
@@ -1599,9 +1603,6 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             power_.set_active(display.active);
         }
         idle_->set_active(ready_ && display.active);
-        if (std::exchange(idle_power_changed_, false)) {
-            publish();
-        }
     }
 
     seaside::Server &server_;
@@ -1657,12 +1658,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                                                update_.set_soon();
                                            }};
     seaside::Deadline update_{loop_, [this] { update(); }};
+    seaside::Deadline publish_{loop_, [this] { publish(); }};
     Outcome outcome_;
     bool attaching_startup_ = true;
     bool applying_config_ = false;
     seaside::AdaptiveSync adaptive_sync_restore_ = seaside::AdaptiveSync::fullscreen;
     bool output_config_pending_ = false;
-    bool idle_power_changed_ = false;
     bool config_error_visible_ = false;
     seaside::TearingMode last_tearing_on_ = seaside::TearingMode::client;
     bool ipc_exiting_ = false;
