@@ -35,6 +35,9 @@ class SessionControl {
     // Window rows, as query.windows returns them.
     IpcJson windows() const;
     void publish(IpcServer &ipc);
+    // Brings the events level with what a query is about to answer. Otherwise a
+    // change that a client read, and that is then undone, would never be reported.
+    void publish_before(std::string_view query, IpcServer &ipc);
     // Sends a new title, app ID or icon of a window that publish() announced.
     void publish_metadata(IpcServer &ipc, WindowId id);
     void set_renderer(const char *renderer) noexcept { renderer_ = renderer; }
@@ -66,6 +69,8 @@ class SessionControl {
         bool mapped;
         // The monitor that owns the workspace, also while it is hidden.
         std::optional<OutputId> output;
+        // A window that hides and returns gets a new one.
+        std::string identifier;
 
         bool operator==(const PublishedWindow &) const = default;
         IpcJson json() const;
@@ -122,8 +127,8 @@ class SessionControl {
     const char *renderer_ = nullptr;
     wlr_security_context_manager_v1 *sandboxes_ = nullptr;
     std::map<WindowId, PublishedWindow> published_windows_;
-    // Mapped windows only.
-    std::map<WindowId, WindowMetadata> published_metadata_;
+    // Mapped windows only. Empty if a query has told something newer.
+    std::map<WindowId, std::optional<WindowMetadata>> published_metadata_;
     std::map<WorkspaceId, WorkspaceState> published_workspaces_;
     std::map<OutputId, PublishedOutput> published_outputs_;
     FocusState published_focus_;

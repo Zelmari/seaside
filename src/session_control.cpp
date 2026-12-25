@@ -271,15 +271,16 @@ IpcJson SessionControl::WindowMetadata::json() const {
 SessionControl::PublishedWindow SessionControl::window_state(WindowId id,
                                                              const WindowState &window) const {
     const auto &desktop = desktop_.windows();
+    const char *identifier = scene_.window_metadata(id).identifier;
     return {window.home_workspace, desktop.window_flags(id), window.mapped,
-            std::optional<OutputId>(desktop.window_output(id))};
+            std::optional<OutputId>(desktop.window_output(id)), identifier ? identifier : ""};
 }
 
 IpcJson SessionControl::window_row(WindowId id, const WindowState &window) const {
-    auto row = window_state(id, window).json();
+    const auto state = window_state(id, window);
+    auto row = state.json();
     row.update(window_metadata(id).json());
-    const char *identifier = scene_.window_metadata(id).identifier;
-    row["identifier"] = identifier ? Json(identifier) : Json(nullptr);
+    row["identifier"] = state.identifier.empty() ? Json(nullptr) : Json(state.identifier);
     row["sandbox"] = window_sandbox(id);
     return row;
 }
@@ -517,6 +518,26 @@ void SessionControl::publish_metadata(IpcServer &ipc, WindowId id) {
     }
 }
 
+void SessionControl::publish_before(std::string_view query, IpcServer &ipc) {
+    constexpr std::array<std::string_view, 4> state_queries{"query.outputs", "query.workspaces",
+                                                            "query.windows", "query.focus"};
+    if (!std::ranges::contains(state_queries, query)) {
+        return;
+    }
+    outputs_.refresh();
+    publish(ipc);
+    if (query != "query.windows") {
+        return;
+    }
+    // Reporting a title here would let a client that queries after every event
+    // go around the limit. Its waiting report is sent even if the title returns.
+    for (auto &[id, published] : published_metadata_) {
+        if (published != window_metadata(id)) {
+            published.reset();
+        }
+    }
+}
+
 void SessionControl::publish(IpcServer &ipc) {
     const auto &desktop = desktop_.windows();
     for (auto old = published_windows_.begin(); old != published_windows_.end();) {
@@ -533,27 +554,29 @@ void SessionControl::publish(IpcServer &ipc) {
         old = published_windows_.erase(old);
     }
     for (const auto &[id, window] : desktop.state().windows()) {
-        const auto next = window_state(id, window);
+        auto next = window_state(id, window);
         auto [previous, inserted] = published_windows_.try_emplace(id, next);
-        const bool was_mapped = !inserted && previous->second.mapped;
-        if (was_mapped != next.mapped) {
-            if (next.mapped) {
-                // The whole row, so a listener needs no query for a new window.
-                auto data = window_row(id, window);
-                data["window_id"] = id;
-                ipc.event("window.mapped", std::move(data));
-                published_metadata_.insert_or_assign(id, window_metadata(id));
-            } else {
-                ipc.event("window.unmapped",
-                          ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
-                published_metadata_.erase(id);
-            }
-        } else if (!inserted && previous->second != next) {
+        auto &published = previous->second;
+        const bool was_mapped = !inserted && published.mapped;
+        const bool same_mapping =
+            was_mapped && next.mapped && published.identifier == next.identifier;
+        if (was_mapped && !same_mapping) {
+            ipc.event("window.unmapped",
+                      ipc_workspace_reference(window.home_workspace, {{"window_id", id}}));
+            published_metadata_.erase(id);
+        }
+        if (next.mapped && !same_mapping) {
+            // The whole row, so a listener needs no query for a new window.
+            auto data = window_row(id, window);
+            data["window_id"] = id;
+            ipc.event("window.mapped", std::move(data));
+            published_metadata_.insert_or_assign(id, window_metadata(id));
+        } else if (was_mapped == next.mapped && !inserted && published != next) {
             auto data = next.json();
             data["window_id"] = id;
             ipc.event("window.changed", std::move(data));
         }
-        previous->second = next;
+        published = std::move(next);
     }
     for (const auto &[id, output] : outputs_.outputs()) {
         const auto &state = output.status.settings;
