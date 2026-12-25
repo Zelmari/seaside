@@ -483,6 +483,11 @@ const char *power_profile_name(PowerProfile profile) noexcept {
     return "balanced";
 }
 
+PowerProfiles::PowerProfiles(wl_event_loop *loop, ObservedChange observed_change,
+                             std::chrono::milliseconds retry_delay)
+    : loop_(loop), observed_change_(std::move(observed_change)),
+      retry_(loop, [this] { refresh(); }, {.after_fault = retry_delay, .first = retry_delay}) {}
+
 void PowerProfiles::configure(std::optional<PowerProfile> profile) noexcept {
     if (profile == requested_) {
         return;
@@ -494,38 +499,89 @@ void PowerProfiles::configure(std::optional<PowerProfile> profile) noexcept {
     requested_ = profile;
     profile_pending_ = profile.has_value();
     status_.state = profile_pending_ ? "checking" : "system";
-    next_ = {};
+    refresh();
 }
 
-void PowerProfiles::tick(bool active) noexcept {
-    active_ = active;
-    if (pending_ || Clock::now() < next_) {
+void PowerProfiles::set_active(bool active) noexcept {
+    if (active == active_) {
         return;
     }
-    if (bus_ && bus_->last_error() != BusError::none) {
-        bus_.reset();
-        profile_pending_ = requested_.has_value();
+    active_ = active;
+    if (active && (!std::exchange(started_, true) || profile_pending_)) {
+        refresh();
     }
-    if (!bus_) {
-        const auto *address = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
-        auto bus =
-            SessionBus::connect(loop_, address ? address : "unix:path=/run/dbus/system_bus_socket");
-        if (!bus) {
-            mark_unavailable();
-            return;
-        }
-        bus_ = std::move(*bus);
-    }
-    query();
 }
 
 void PowerProfiles::stop() noexcept {
-    active_ = false;
+    active_ = started_ = false;
+    retry_.stop();
     pending_.reset();
     bus_.reset();
 }
 
-void PowerProfiles::query() noexcept try {
+int PowerProfiles::on_service_signal(sd_bus_message *message, void *self, sd_bus_error *) noexcept {
+    auto &profiles = *static_cast<PowerProfiles *>(self);
+    const char *name = nullptr, *old_owner = nullptr, *new_owner = nullptr;
+    if (sd_bus_message_is_signal(message, "org.freedesktop.DBus", "NameOwnerChanged") > 0 &&
+        sd_bus_message_read(message, "sss", &name, &old_owner, &new_owner) > 0 && !*new_owner) {
+        // Asking for a profile starts the service again. Wait a little, in
+        // case it keeps failing.
+        profiles.mark_unavailable(false);
+        if (profiles.requested_) {
+            profiles.retry_.fault();
+        }
+    } else {
+        profiles.refresh();
+    }
+    return 0;
+}
+
+bool PowerProfiles::connect() {
+    const auto *address = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    auto bus =
+        SessionBus::connect(loop_, address ? address : "unix:path=/run/dbus/system_bus_socket");
+    if (!bus) {
+        return false;
+    }
+    // The bus owns these matches. They are installed before the first
+    // question, so no later change is missed.
+    const auto name = std::string(power_service);
+    for (const auto &rule :
+         {"type='signal',path='" + std::string(power_path) +
+              "',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='" +
+              name + "'",
+          "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+          "member='NameOwnerChanged',arg0='" +
+              name + "'"}) {
+        if (sd_bus_add_match_async((*bus)->native_handle(), nullptr, rule.c_str(),
+                                   on_service_signal, nullptr, this) < 0) {
+            return false;
+        }
+    }
+    bus_ = std::move(*bus);
+    bus_->on_lost([this] {
+        pending_.reset();
+        bus_.reset();
+        mark_unavailable();
+    });
+    return true;
+}
+
+// Changes that arrive during a question are part of its answer.
+void PowerProfiles::refresh() noexcept try {
+    if (!started_ || pending_) {
+        return;
+    }
+    if (bus_ || connect()) {
+        query();
+    } else {
+        mark_unavailable();
+    }
+} catch (...) {
+    mark_unavailable();
+}
+
+void PowerProfiles::query() {
     auto request = method(bus_->native_handle(), power_service, power_path,
                           "org.freedesktop.DBus.Properties", "GetAll");
     if (!request || sd_bus_message_set_auto_start(request.get(), requested_.has_value()) < 0 ||
@@ -542,18 +598,21 @@ void PowerProfiles::query() noexcept try {
     } else {
         mark_unavailable();
     }
-} catch (...) {
-    mark_unavailable();
 }
 
 void PowerProfiles::read_state(const BusReply &reply) noexcept try {
     Status observed;
     if (reply.error != BusError::none || !parse_power_state(reply.message, observed)) {
-        mark_unavailable();
+        const auto *error = reply.message ? sd_bus_message_get_error(reply.message) : nullptr;
+        // The bus says when a missing service appears.
+        const bool missing =
+            error && (sd_bus_error_has_name(error, SD_BUS_ERROR_SERVICE_UNKNOWN) > 0 ||
+                      sd_bus_error_has_name(error, SD_BUS_ERROR_NAME_HAS_NO_OWNER) > 0);
+        mark_unavailable(!missing);
         return;
     }
+    retry_.succeeded();
     observed.state = status_.state;
-    next_ = Clock::now() + 3s;
     const char *desired = requested_ ? power_profile_name(*requested_) : nullptr;
     if (!desired) {
         observed.state = "system";
@@ -587,7 +646,6 @@ void PowerProfiles::select() noexcept try {
         pending_.reset();
         if (reply.error == BusError::none) {
             profile_pending_ = false;
-            next_ = {};
         } else if (reply.native_error == -EPERM || reply.native_error == -EACCES) {
             profile_pending_ = false;
             if (status_.state != "denied") {
@@ -596,7 +654,9 @@ void PowerProfiles::select() noexcept try {
             }
         } else {
             mark_unavailable();
+            return;
         }
+        refresh();
     });
     if (call) {
         pending_ = *call;
@@ -607,9 +667,13 @@ void PowerProfiles::select() noexcept try {
     mark_unavailable();
 }
 
-void PowerProfiles::mark_unavailable() noexcept {
+void PowerProfiles::mark_unavailable(bool retry) noexcept {
     profile_pending_ = requested_.has_value();
-    next_ = Clock::now() + 3s;
+    if (retry) {
+        retry_.failed();
+    } else {
+        retry_.stop();
+    }
     set_observed_status({.effective = {}, .available = {}, .state = "unavailable"});
 }
 

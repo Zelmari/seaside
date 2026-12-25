@@ -25,6 +25,7 @@ extern "C" {
 #include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_keyboard_group.h>
 #include <wlr/types/wlr_shm.h>
 }
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -220,6 +221,37 @@ static void exercise(bool backend_first) noexcept {
         wlr_backend_finish(&backend);
     }
     wlr_pointer_finish(&pointer);
+}
+
+static void exercise_unusable_keyboard() noexcept {
+    struct Observer : seaside::TtyInputObserver {
+        unsigned failures = 0;
+        void input_failed() noexcept override { ++failures; }
+    } observer;
+    struct wlr_backend backend = {};
+    wlr_backend_init(&backend, &backend_impl);
+    struct wl_display *display = wl_display_create();
+    auto created = seaside::TtyInput::create(&backend, observer);
+    check(display && created && (*created)->enable_keyboard(display),
+          "cannot create the keyboard bridge");
+    auto input = std::move(*created);
+
+    // A keyboard can only be in one group.
+    struct wlr_keyboard keyboard = {};
+    wlr_keyboard_init(&keyboard, &keyboard_impl, "test keyboard");
+    struct wlr_keyboard_group *other = wlr_keyboard_group_create();
+    check(other && wlr_keyboard_group_add_keyboard(other, &keyboard),
+          "cannot prepare the grouped keyboard");
+    check(!input->snapshot().failed && observer.failures == 0, "input failed without a reason");
+    wl_signal_emit_mutable(&backend.events.new_input, &keyboard.base);
+    check(input->snapshot().failed && observer.failures == 1,
+          "an unusable keyboard was not reported");
+
+    wlr_keyboard_group_destroy(other);
+    input.reset();
+    wlr_keyboard_finish(&keyboard);
+    wlr_backend_finish(&backend);
+    wl_display_destroy(display);
 }
 
 struct keyboard_client {
@@ -1980,6 +2012,7 @@ int main(int argc, char **argv) {
     if (argc == 1 || (argc == 2 && strcmp(argv[1], "keyboard") == 0)) {
         exercise(true);
         exercise(false);
+        exercise_unusable_keyboard();
         exercise_wayland_keyboard();
     }
     if (argc == 1 || (argc == 2 && strcmp(argv[1], "pointer") == 0)) {

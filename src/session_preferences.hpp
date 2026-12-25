@@ -2,6 +2,7 @@
 #define SEASIDE_SESSION_PREFERENCES_HPP
 
 #include "config.hpp"
+#include "service_retry.hpp"
 #include "session_bus.hpp"
 
 #include <chrono>
@@ -52,6 +53,8 @@ class SettingsPortal final {
 
 const char *power_profile_name(PowerProfile profile) noexcept;
 
+// Follows the power profile service on the system bus, and selects a profile if
+// the user asked for one. The service announces its changes.
 class PowerProfiles final {
   public:
     struct Status {
@@ -64,36 +67,41 @@ class PowerProfiles final {
 
     using ObservedChange = std::function<void()>;
 
-    explicit PowerProfiles(wl_event_loop *loop, ObservedChange observed_change)
-        : loop_(loop), observed_change_(std::move(observed_change)) {}
+    explicit PowerProfiles(wl_event_loop *loop, ObservedChange observed_change,
+                           std::chrono::milliseconds retry_delay = std::chrono::seconds(3));
     ~PowerProfiles() = default;
     PowerProfiles(const PowerProfiles &) = delete;
     PowerProfiles &operator=(const PowerProfiles &) = delete;
 
     void configure(std::optional<PowerProfile> profile) noexcept;
-    void tick(bool active) noexcept;
+    // The first activation connects. A profile is only selected while the
+    // session is active, because the system may refuse it otherwise.
+    void set_active(bool active) noexcept;
     void stop() noexcept;
     const Status &status() const noexcept { return status_; }
 
   private:
-    using Clock = std::chrono::steady_clock;
-
-    void query() noexcept;
+    static int on_service_signal(sd_bus_message *message, void *self,
+                                 struct sd_bus_error *) noexcept;
+    bool connect();
+    void refresh() noexcept;
+    void query();
     void read_state(const BusReply &reply) noexcept;
     void select() noexcept;
-    void mark_unavailable() noexcept;
+    void mark_unavailable(bool retry = true) noexcept;
     void set_observed_status(Status status) noexcept;
     void notify_observed_change() noexcept;
 
     wl_event_loop *loop_;
     ObservedChange observed_change_;
+    ServiceRetry retry_;
     std::unique_ptr<SessionBus> bus_;
     std::optional<SessionBus::CallId> pending_;
     std::optional<PowerProfile> requested_;
-    Clock::time_point next_{};
     Status status_;
     bool profile_pending_ = false;
     bool active_ = false;
+    bool started_ = false;
 };
 
 } // namespace seaside

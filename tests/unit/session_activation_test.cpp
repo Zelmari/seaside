@@ -104,6 +104,7 @@ class PortalActivationTest : public testing::Test {
     std::vector<std::string> stopped;
     bool foreign_unit = false;
     bool next_portal_claims_on_launch = false;
+    bool launched_unit_claims_name = true;
     unsigned get_unit_by_pid = 0;
     StopBehavior stop_behavior = StopBehavior::normal;
 
@@ -408,10 +409,12 @@ class PortalActivationTest : public testing::Test {
                 return claimed;
             }
         }
-        const int claimed = sd_bus_request_name_async(manager->native_handle(), nullptr,
-                                                      chosen->name, 0, nullptr, nullptr);
-        if (claimed < 0) {
-            return claimed;
+        if (launched_unit_claims_name) {
+            const int claimed = sd_bus_request_name_async(manager->native_handle(), nullptr,
+                                                          chosen->name, 0, nullptr, nullptr);
+            if (claimed < 0) {
+                return claimed;
+            }
         }
         return sd_bus_reply_method_return(message, "o", "/org/freedesktop/systemd1/job/1");
     }
@@ -533,6 +536,25 @@ TEST_F(PortalActivationTest, ASecondLiveSessionPreservesTheFirstSessionsPortalUn
     recover();
     ASSERT_EQ(outcome->second.failure, ServiceFailure::none);
     EXPECT_EQ(started.size(), portals.size());
+}
+
+TEST_F(PortalActivationTest, ChecksSeldomForAPortalThatNeverClaimsItsName) {
+    launched_unit_claims_name = false;
+    auto result = PortalActivation::start(
+        *client, "wayland-seaside-activation-test",
+        [this](StartupService service, ServiceReport report) { outcome.emplace(service, report); },
+        2s);
+    ASSERT_TRUE(result);
+    activation = std::move(*result);
+    unsigned wakeups = 0;
+    while (!outcome) {
+        ASSERT_EQ(wl_event_loop_dispatch(loop.get(), 20'000), 0);
+        ++wakeups;
+    }
+    EXPECT_EQ(started.size(), 1U);
+    EXPECT_EQ(outcome->second.failure, ServiceFailure::timeout);
+    // Checking every 25 ms takes at least 150.
+    EXPECT_LT(wakeups, 120U);
 }
 
 TEST_F(PortalActivationTest, DistinguishesMissingPortalBinaryFromAnInaccessibleBinary) {

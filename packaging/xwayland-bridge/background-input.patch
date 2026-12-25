@@ -50,7 +50,15 @@
      let mut server_state = EarlyServerState::new(dh, data.server(), connection);
      server_state.run();
  
-@@ -229,7 +245,15 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+@@ -213,6 +229,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+         data.xwayland_ready(display, xwl_pid);
+     }
+     let mut server_state = xstate.server_state_setup(server_state);
++    server_state.set_xwayland_socket(xwayland_socket.try_clone().unwrap());
+ 
+     #[cfg(feature = "systemd")]
+     {
+@@ -229,7 +246,15 @@ pub fn main(mut data: impl RunData) -> Option<()> {
          xstate.handle_events(&mut server_state);
  
          display.dispatch_clients(&mut *server_state).unwrap();
@@ -67,7 +75,7 @@
          display.flush_clients().unwrap();
  
          if let Some(sel) = server_state.take_selection_update::<Clipboard>() {
-@@ -244,7 +268,16 @@ pub fn main(mut data: impl RunData) -> Option<()> {
+@@ -244,7 +269,16 @@ pub fn main(mut data: impl RunData) -> Option<()> {
              xstate.update_global_scale(scale);
          }
  
@@ -87,7 +95,7 @@
                      let status = xwayland_exit_code(&mut quit_rx);
 --- /dev/null
 +++ b/src/server/automation.rs
-@@ -0,0 +1,899 @@
+@@ -0,0 +1,963 @@
 +//! Seats that Seaside creates to send input to an X11 window in the background.
 +//!
 +//! Xwayland gives every seat after the first its own pair of master devices, so such a seat has
@@ -105,6 +113,9 @@
 +//! from both sides: the private seat gives way while the user is in another of its windows.
 +
 +use super::*;
++use rustix::event::epoll;
++use rustix::ioctl::{Getter, Opcode, ioctl};
++use std::os::fd::OwnedFd;
 +use std::time::Instant;
 +use wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as RelativePointerServer;
 +use wayland_server::protocol::{wl_keyboard::WlKeyboard, wl_pointer::WlPointer};
@@ -120,6 +131,12 @@
 +
 +/// How many closed seats may keep their devices. Each has eight, and X11 only has 256.
 +const MAX_LINGERING: usize = 4;
++
++/// How long to wait for Xwayland to read its input before giving up on the order of requests.
++const READ_TIMEOUT: Timespec = Timespec {
++    tv_sec: 1,
++    tv_nsec: 0,
++};
 +
 +#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 +pub struct AutomationDevices {
@@ -160,6 +177,48 @@
 +    removed: Option<(Instant, GlobalId)>,
 +}
 +
++/// The bridge's end of Xwayland's Wayland connection.
++pub(super) struct XwaylandSocket {
++    socket: UnixStream,
++    /// Becomes ready each time Xwayland reads from the connection.
++    reads: OwnedFd,
++}
++
++impl XwaylandSocket {
++    pub fn new(socket: UnixStream) -> rustix::io::Result<Self> {
++        let reads = epoll::create(epoll::CreateFlags::CLOEXEC)?;
++        let flags = epoll::EventFlags::OUT | epoll::EventFlags::ET;
++        epoll::add(&reads, &socket, epoll::EventData::new_u64(0), flags)?;
++        Ok(Self { socket, reads })
++    }
++
++    fn all_read(&self) -> rustix::io::Result<bool> {
++        // SIOCOUTQ has the same number as TIOCOUTQ.
++        const SIOCOUTQ: Opcode = 0x5411;
++        // SAFETY: SIOCOUTQ writes one int.
++        let unread = unsafe { ioctl(&self.socket, Getter::<SIOCOUTQ, i32>::new()) }?;
++        // The kernel takes the last byte off its count just after it reports a read. Unread data
++        // counts for far more than its size.
++        Ok(unread <= 1)
++    }
++
++    /// Returns false if that takes too long.
++    fn wait_until_read(&self) -> rustix::io::Result<bool> {
++        let mut events = [epoll::Event {
++            flags: epoll::EventFlags::empty(),
++            data: epoll::EventData::new_u64(0),
++        }];
++        while !self.all_read()? {
++            match epoll::wait(&self.reads, &mut events, Some(&READ_TIMEOUT)) {
++                Ok(0) => return Ok(false),
++                Ok(_) | Err(rustix::io::Errno::INTR) => {}
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(true)
++    }
++}
++
 +/// Marks the relative pointer of a private seat.
 +pub(super) struct PrivateSeat;
 +
@@ -171,6 +230,7 @@
 +    user_pointer: Option<(x::Window, Point)>,
 +    user_keyboard: Option<x::Window>,
 +    pub unconfine: bool,
++    pub xwayland: Option<XwaylandSocket>,
 +    /// The part of an X11 resource ID that numbers the resources of one client.
 +    pub resource_mask: u32,
 +}
@@ -184,6 +244,7 @@
 +            user_pointer: None,
 +            user_keyboard: None,
 +            unconfine: false,
++            xwayland: None,
 +            resource_mask: 0x1f_ffff,
 +        }
 +    }
@@ -494,10 +555,21 @@
 +}
 +
 +impl<C: XConnection> ServerState<C> {
-+    /// Xwayland handles everything sent before this call before any later X11 request.
++    /// Makes Xwayland handle everything sent before this call before any later X11 request.
++    ///
++    /// Sending it first is not enough. Xwayland serves an X11 client for as long as it finds
++    /// requests from it, and only looks at its Wayland socket in between. So send none until it
++    /// has read everything. It handles what it read before it serves a client again.
 +    fn flush_xwayland(&mut self) {
 +        if let Err(e) = self.dh.flush_clients() {
 +            warn!("could not flush events to Xwayland: {e:?}");
++        }
++        if let Some(xwayland) = &self.automation.xwayland {
++            match xwayland.wait_until_read() {
++                Ok(true) => {}
++                Ok(false) => warn!("Xwayland does not read its input"),
++                Err(e) => warn!("could not wait for Xwayland: {e:?}"),
++            }
 +        }
 +    }
 +
@@ -1459,7 +1531,7 @@
  };
  use crate::{X11Selection, XConnection, timespec_from_millis};
 +pub use automation::AutomationDevices;
-+use automation::{Automation, PrivateSeat};
++use automation::{Automation, PrivateSeat, XwaylandSocket};
  use clientside::MyWorld;
  use decoration::{DecorationsData, DecorationsDataSatellite};
 -use hecs::Entity;
@@ -1492,7 +1564,7 @@
              decoration_manager,
              world,
          };
-@@ -625,6 +630,11 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -625,6 +630,18 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
  }
  
  impl<C: XConnection> ServerState<C> {
@@ -1501,10 +1573,17 @@
 +        self.automation.resource_mask = mask;
 +    }
 +
++    /// Sets the bridge's end of Xwayland's Wayland connection.
++    pub fn set_xwayland_socket(&mut self, socket: UnixStream) {
++        self.automation.xwayland = XwaylandSocket::new(socket)
++            .inspect_err(|e| warn!("could not watch the connection to Xwayland: {e:?}"))
++            .ok();
++    }
++
      pub fn run(&mut self) {
          if let Some(r) = self.queue.prepare_read() {
              let fd = r.connection_fd();
-@@ -645,7 +655,9 @@ impl<C: XConnection> ServerState<C> {
+@@ -645,7 +662,9 @@ impl<C: XConnection> ServerState<C> {
      pub fn handle_clientside_events(&mut self) {
          self.handle_globals();
  
@@ -1515,7 +1594,7 @@
              if !self.world.contains(target) {
                  warn!("could not handle clientside event: stale object");
                  continue;
-@@ -770,6 +782,7 @@ impl<C: XConnection> ServerState<C> {
+@@ -770,6 +789,7 @@ impl<C: XConnection> ServerState<C> {
              self.unfocus = false;
          }
  
@@ -1523,7 +1602,7 @@
          self.handle_selection_events();
          self.handle_activations();
          if let Err(e) = self.queue.flush() {
-@@ -831,6 +844,16 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -831,6 +851,16 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
          let globals = std::mem::take(&mut self.world.removed_globals);
          for global in globals {
              let (global_struct, global_id) = self.globals_map.remove(&global).unwrap();
@@ -1540,7 +1619,7 @@
              self.dh.disable_global::<InnerServerState<S>>(global_id);
              if global_struct.interface == <WlOutput>::interface().name {
                  self.remove_output(global);
-@@ -1064,7 +1087,42 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1064,7 +1094,42 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              return;
          };
  
@@ -1584,7 +1663,7 @@
      }
  
      pub fn can_change_position(&self, window: x::Window) -> bool {
-@@ -1181,6 +1239,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1181,6 +1246,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              if self.last_hovered == Some(window) {
                  self.last_hovered.take();
              }
@@ -1592,7 +1671,7 @@
              win.mapped = false;
          }
  
-@@ -1245,6 +1304,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1245,6 +1311,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
      }
  
      pub fn activate_window(&mut self, window: x::Window) {
@@ -1603,7 +1682,7 @@
          let Some(activation_state) = self.activation_state.as_ref() else {
              return;
          };
-@@ -1282,6 +1345,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1282,6 +1352,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
      }
  
      pub fn move_window(&mut self, window: x::Window) {
@@ -1613,7 +1692,7 @@
          let Some(data) = self
              .windows
              .get(&window)
-@@ -1307,6 +1373,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1307,6 +1380,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
      }
  
      pub fn resize_window(&mut self, window: x::Window, direction: MoveResizeDirection) {
@@ -1623,7 +1702,7 @@
          let Some(data) = self
              .windows
              .get(&window)
-@@ -1354,6 +1423,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1354,6 +1430,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                  self.world.despawn(id).unwrap();
              }
          }
@@ -1631,7 +1710,7 @@
      }
  
      pub fn new_global_scale(&mut self) -> Option<f64> {
-@@ -1416,7 +1486,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1416,7 +1493,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
  
              let window_data = data.get::<&WindowData>().unwrap();
              if window_data.attrs.role.is_popup() {
@@ -1644,7 +1723,7 @@
              }
              splash = window_data.attrs.role == WindowRole::Splash;
  
-@@ -1452,6 +1526,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1452,6 +1533,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              );
          }
  
@@ -1656,7 +1735,17 @@
  
 --- a/src/server/tests.rs
 +++ b/src/server/tests.rs
-@@ -163,6 +163,10 @@ struct FakeXConnection {
+@@ -7,7 +7,8 @@ use std::collections::HashMap;
+ use std::io::Write;
+ use std::os::fd::{AsRawFd, BorrowedFd};
+ use std::os::unix::net::UnixStream;
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, mpsc::RecvTimeoutError};
++use std::time::Duration;
+ use testwl::{SendDataForMimeFn, SurfaceRole};
+ use wayland_client::{
+     Connection, Proxy, WEnum,
+@@ -163,6 +164,13 @@ struct FakeXConnection {
      send_take_focus_window: Option<Window>,
      windows: HashMap<Window, WindowData>,
      set_window_dims_counter: usize,
@@ -1664,10 +1753,31 @@
 +    device_focus: Option<(u16, Window)>,
 +    client_pointer: Option<u16>,
 +    input_pixels: Option<Vec<(i16, i16)>>,
++    /// Xwayland's end of its connection to the satellite, to check that it has read everything
++    /// before the pixels change.
++    xwayland: Option<Arc<Connection>>,
  }
  
  impl FakeXConnection {
-@@ -254,6 +258,27 @@ impl super::XConnection for FakeXConnection {
+@@ -179,6 +187,17 @@ impl FakeXConnection {
+             .get(&window)
+             .unwrap_or_else(|| panic!("Unknown window: {window:?}"))
+     }
++
++    /// Where a click lands depends on the pixels at the time Xwayland handles it.
++    #[track_caller]
++    fn assert_earlier_input_arrived(&self) {
++        if let Some(xwayland) = &self.xwayland {
++            let backend = xwayland.backend();
++            let mut fds = [PollFd::from_borrowed_fd(backend.poll_fd(), PollFlags::IN)];
++            let unread = poll(&mut fds, Some(&timespec_from_millis(0))).unwrap();
++            assert_eq!(unread, 0, "Xwayland has not read earlier input yet");
++        }
++    }
+ }
+ 
+ type FakeX11Selection = Vec<testwl::PasteData>;
+@@ -254,6 +273,29 @@ impl super::XConnection for FakeXConnection {
      fn unmap_window(&mut self, _: x::Window) {
          todo!()
      }
@@ -1686,16 +1796,51 @@
 +    }
 +
 +    fn isolate_input(&mut self, _: x::Window, pixels: &[(i16, i16)]) {
++        self.assert_earlier_input_arrived();
 +        self.input_pixels = Some(pixels.to_vec());
 +    }
 +
 +    fn restore_input(&mut self, _: x::Window) {
++        self.assert_earlier_input_arrived();
 +        self.input_pixels = None;
 +    }
  }
  
  type EarlyTestFixture = TestFixture<NoConnection<FakeX11Selection>>;
-@@ -3493,3 +3518,217 @@ fn decorations_max_height_int_max() {
+@@ -263,6 +305,8 @@ struct TestFixture<C: XConnection> {
+     satellite: ServerState<C>,
+     /// Our connection to satellite - i.e., where Xwayland sends requests to
+     xwls_connection: Arc<Connection>,
++    /// Satellite's end of that connection
++    xwls_socket: UnixStream,
+     /// Satellite's display - must dispatch this for our server state to advance
+     xwls_display: Display<InnerServerState<C::X11Selection>>,
+     surface_serial: u64,
+@@ -384,6 +428,7 @@ impl EarlyTestFixture {
+         });
+ 
+         let (fake_client, xwls_server) = UnixStream::pair().unwrap();
++        let socket = xwls_server.try_clone().unwrap();
+         let satellite = ServerState::new(display.handle(), Some(client_s), xwls_server);
+         let testwl = thread.join().unwrap();
+ 
+@@ -397,6 +442,7 @@ impl EarlyTestFixture {
+             testwl,
+             satellite,
+             xwls_connection: xwls_connection.into(),
++            xwls_socket: socket,
+             xwls_display: display,
+             surface_serial: 1,
+             registry,
+@@ -410,6 +456,7 @@ impl EarlyTestFixture {
+             testwl: self.testwl,
+             satellite: self.satellite.upgrade_connection(connection),
+             xwls_connection: self.xwls_connection,
++            xwls_socket: self.xwls_socket,
+             xwls_display: self.xwls_display,
+             surface_serial: self.surface_serial,
+             registry: self.registry,
+@@ -3493,3 +3540,249 @@ fn decorations_max_height_int_max() {
  /// See Pointer::handle_event for an explanation.
  #[test]
  fn popup_pointer_motion_workaround() {}
@@ -1893,6 +2038,38 @@
 +            .iter()
 +            .any(|e| matches!(e, Ev::<WlPointer>::Enter { surface_x, .. } if *surface_x == 5.5))
 +    );
++
++    // Clicks in quick succession, while Xwayland is busy and does not read its input at once.
++    let private = f.testwl.private_seat().pointer.clone().unwrap();
++    let xwayland = f.xwls_connection.clone();
++    f.satellite.connection.xwayland = Some(xwayland.clone());
++    let socket = f.xwls_socket.try_clone().unwrap();
++    f.satellite.set_xwayland_socket(socket);
++    let (busy, idle) = std::sync::mpsc::channel::<()>();
++    std::thread::scope(|scope| {
++        scope.spawn(move || {
++            while idle.recv_timeout(Duration::from_millis(20)) == Err(RecvTimeoutError::Timeout) {
++                if let Some(guard) = xwayland.prepare_read() {
++                    let _ = guard.read();
++                }
++            }
++        });
++        for x in [20, 30, 40] {
++            private.motion(0, x.into(), 6.0);
++            private.button(3, 0, 272, s_proto::wl_pointer::ButtonState::Pressed);
++            private.button(4, 0, 272, s_proto::wl_pointer::ButtonState::Released);
++            private.frame();
++            f.testwl.dispatch();
++            f.satellite.run();
++        }
++        drop(busy);
++    });
++    assert_eq!(
++        f.connection().input_pixels,
++        Some(vec![(50, 50), (30, 6), (40, 6)])
++    );
++    f.satellite.connection.xwayland = None;
++    f.satellite.automation.xwayland = None;
 +
 +    // The user goes to another window of the same X11 client.
 +    f.testwl.move_pointer_to(sibling_id, 3.0, 3.0);

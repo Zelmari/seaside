@@ -51,6 +51,7 @@
 #include <linux/input-event-codes.h>
 #include <map>
 #include <memory>
+#include <new>
 #include <png.h>
 #include <poll.h>
 #include <set>
@@ -83,6 +84,10 @@ extern "C" {
 extern "C" int __real_wl_event_source_remove(wl_event_source *source);
 extern "C" int __real_wl_event_source_timer_update(wl_event_source *source, int delay);
 struct wlr_scene_node;
+struct wlr_scene_rect;
+struct wlr_scene_tree;
+extern "C" wlr_scene_rect *__real_wlr_scene_rect_create(wlr_scene_tree *parent, int width,
+                                                        int height, const float color[4]);
 extern "C" void __real_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node, const wlr_box *box);
 
 namespace {
@@ -101,6 +106,8 @@ constexpr unsigned all_tiled_edges = 0xf;
 constexpr std::uint32_t red = 0xa03030;
 constexpr std::uint32_t green = 0x30a030;
 constexpr std::uint32_t blue = 0x3030a0;
+
+bool reject_next_rect = false;
 
 struct ClipTrace {
     ClipTrace() { active = this; }
@@ -1372,6 +1379,34 @@ bool run_part4(const Fixture &fixture) {
     REQUIRE(!windows.focused_window() && windows.state().valid());
     REQUIRE(!desktop.failed() && !scene.snapshot().failed);
     desktop.remove_output(part3_output_handle(output.get()));
+    return true;
+}
+
+bool run_failure_report(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    unsigned reports = 0;
+    desktop.on_failure([&] { ++reports; });
+    REQUIRE(desktop.dispatch(action(ActionKind::workspace, 2)) && !desktop.failed() && !reports);
+    desktop.on_projection([] { throw std::bad_alloc(); });
+    REQUIRE(!desktop.dispatch(action(ActionKind::workspace, 3)));
+    desktop.on_projection({});
+    REQUIRE(desktop.failed() && reports == 1);
+    desktop.on_failure({});
+
+    auto &scene = fixture.scene;
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client) &&
+            connection.attach(client, ordinary_width, ordinary_height));
+    REQUIRE(!scene.snapshot().failed);
+    reports = 0;
+    scene.set_failure_handler([](void *count) { ++*static_cast<unsigned *>(count); }, &reports);
+    reject_next_rect = true;
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_fullscreen)) && !reject_next_rect);
+    REQUIRE(scene.snapshot().failed && reports == 1);
+    scene.set_failure_handler(nullptr, nullptr);
     return true;
 }
 
@@ -9097,6 +9132,13 @@ extern "C" void __wrap_wlr_scene_subsurface_tree_set_clip(wlr_scene_node *node,
     __real_wlr_scene_subsurface_tree_set_clip(node, box);
 }
 
+extern "C" wlr_scene_rect *__wrap_wlr_scene_rect_create(wlr_scene_tree *parent, int width,
+                                                        int height, const float color[4]) {
+    return std::exchange(reject_next_rect, false)
+               ? nullptr
+               : __real_wlr_scene_rect_create(parent, width, height, color);
+}
+
 extern "C" int __wrap_wl_event_source_remove(wl_event_source *source) {
     if (auto *deadline = OpeningDeadline::active) {
         std::erase(deadline->timers, source);
@@ -9123,6 +9165,7 @@ int main(int argc, char **argv) {
         edge_drag.window.allow_edge_drag = true;
         return run_fixture(config, run_part4) && run_fixture(config, run_sparse_view_ids) &&
                        run_fixture(config, run_workspace_topology) &&
+                       run_fixture(config, run_failure_report) &&
                        run_fixture(config, run_cross_output_cycle) &&
                        run_fixture(config, run_scratchpad) &&
                        run_fixture(config, run_floating_borders) &&

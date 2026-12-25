@@ -344,6 +344,23 @@ class PipeWireProbeTest : public testing::Test {
         return true;
     }
 
+    static constexpr auto sink_tool =
+        "/usr/bin/timeout 1s /usr/bin/pw-metadata --remote seaside-test --name default "
+        "0 default.configured.audio.sink";
+
+    static bool contains_selection(std::string_view selection) {
+        auto *reader = popen(sink_tool, "r");
+        if (!reader) {
+            return false;
+        }
+        std::string response;
+        std::array<char, 256> buffer{};
+        while (fgets(buffer.data(), buffer.size(), reader)) {
+            response += buffer.data();
+        }
+        return pclose(reader) == 0 && response.find(selection) != std::string::npos;
+    }
+
     void dispatch_quietly() {
         for (unsigned i = 0; i < 4; ++i) {
             ASSERT_GE(wl_event_loop_dispatch(loop, 5), 0);
@@ -415,24 +432,10 @@ TEST_F(PipeWireProbeTest, DefaultProbeUsesConfiguredNativeSocketWithoutPortal) {
 TEST_F(PipeWireProbeTest, RapidAudioEditsAndReconnectRestoreTheOriginalRoute) {
     ASSERT_TRUE(write_client_config({}, true));
     ASSERT_TRUE(start_server(true)) << server_log();
-    constexpr auto tool =
-        "/usr/bin/timeout 1s /usr/bin/pw-metadata --remote seaside-test --name default "
-        "0 default.configured.audio.sink";
     constexpr auto original = R"({"name":"prior-sink","stream":"rear"})";
-    const std::string seed = std::string(tool) + " '" + original + "' Spa:String:JSON >/dev/null";
+    const std::string seed =
+        std::string(sink_tool) + " '" + original + "' Spa:String:JSON >/dev/null";
     ASSERT_EQ(std::system(seed.c_str()), 0);
-    const auto contains_selection = [&](std::string_view selection) {
-        auto *reader = popen(tool, "r");
-        if (!reader) {
-            return false;
-        }
-        std::string response;
-        std::array<char, 256> buffer{};
-        while (fgets(buffer.data(), buffer.size(), reader)) {
-            response += buffer.data();
-        }
-        return pclose(reader) == 0 && response.find(selection) != std::string::npos;
-    };
     ASSERT_TRUE(contains_selection(original)) << server_log();
     auto ownership = std::make_shared<seaside::AudioRouteOwnership>();
     const auto connect_audio = [&] {
@@ -466,6 +469,42 @@ TEST_F(PipeWireProbeTest, RapidAudioEditsAndReconnectRestoreTheOriginalRoute) {
     probe.reset();
     ASSERT_TRUE(connect_audio());
     ASSERT_TRUE(dispatch_until([&] { return contains_selection(original); }));
+}
+
+TEST_F(PipeWireProbeTest, AnUnansweredRouteStopsBlockingALaterOne) {
+    ASSERT_TRUE(write_client_config({}, true));
+    ASSERT_TRUE(start_server(true)) << server_log();
+    auto opened = PipeWireProbe::create(loop, {.remote = socket()}, [](auto) {}, [](auto) {});
+    ASSERT_TRUE(opened);
+    probe = std::move(*opened);
+    ASSERT_TRUE(dispatch_until([&] { return probe->audio_route_status(true).metadata_ready; }))
+        << server_log();
+    dispatch_quietly();
+
+    // Handles events until none came for a while, and returns how long after
+    // the start the last one was.
+    const auto last_event = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        auto last = 0ns;
+        for (;;) {
+            const auto before = std::chrono::steady_clock::now();
+            EXPECT_EQ(wl_event_loop_dispatch(loop, 2500), 0);
+            const auto now = std::chrono::steady_clock::now();
+            if (now - before >= 2490ms) {
+                return last;
+            }
+            last = now - start;
+        }
+    };
+    // A stopped server reports nothing back. The second choice waits for the
+    // answer to the first, and is then sent with its own time to be answered.
+    ASSERT_EQ(kill(child, SIGSTOP), 0);
+    probe->set_audio_routes("first", std::nullopt);
+    probe->set_audio_routes("second", std::nullopt);
+    EXPECT_GE(last_event(), 3990ms);
+    ASSERT_EQ(kill(child, SIGCONT), 0);
+    EXPECT_TRUE(dispatch_until([&] { return contains_selection(R"("name":"second")"); }))
+        << server_log();
 }
 
 TEST_F(PipeWireProbeTest, PrivateRealServerCompletesCoreRoundtrip) {

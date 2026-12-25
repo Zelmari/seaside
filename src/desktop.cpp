@@ -176,7 +176,7 @@ bool Desktop::add_output(wlr_output *output, std::string_view id, WindowRect bou
     project_all();
     return true;
 } catch (...) {
-    failed_ = true;
+    fail();
     return false;
 }
 
@@ -189,7 +189,7 @@ void Desktop::remove_output(wlr_output *output) noexcept try {
         }
         scene_.detach_output(output);
         if (!windows_.remove_output(record->second.id)) {
-            failed_ = true;
+            fail();
         }
         outputs_.erase(record);
         // The window list tells taskbars which windows left the output. They
@@ -198,7 +198,7 @@ void Desktop::remove_output(wlr_output *output) noexcept try {
         scene_.remove_output(output);
     }
 } catch (...) {
-    failed_ = true;
+    fail();
 }
 
 bool Desktop::update_output(wlr_output *output, WindowRect bounds) noexcept try {
@@ -224,8 +224,15 @@ bool Desktop::update_output(wlr_output *output, WindowRect bounds) noexcept try 
     project();
     return true;
 } catch (...) {
-    failed_ = true;
+    fail();
     return false;
+}
+
+void Desktop::fail() noexcept {
+    failed_ = true;
+    if (failure_) {
+        failure_();
+    }
 }
 
 void Desktop::set_primary_output(std::string_view id) noexcept try {
@@ -234,14 +241,14 @@ void Desktop::set_primary_output(std::string_view id) noexcept try {
     }
     if (!windows_.set_primary_output(id)) {
         cancel_drag();
-        failed_ = true;
+        fail();
         return;
     }
     discard_drag();
     scene_.select_layer(nullptr);
     project_all();
 } catch (...) {
-    failed_ = true;
+    fail();
 }
 
 void Desktop::apply_config(const Config &config) noexcept try {
@@ -265,7 +272,7 @@ void Desktop::apply_config(const Config &config) noexcept try {
     }
     project();
 } catch (...) {
-    failed_ = true;
+    fail();
 }
 
 wlr_output *Desktop::focused_output_handle() const noexcept {
@@ -299,7 +306,7 @@ void Desktop::on_layer_changed(void *self, bool work_area_changed) noexcept {
             desktop.refresh_layer_focus();
         }
     } catch (...) {
-        desktop.failed_ = true;
+        desktop.fail();
     }
 }
 
@@ -391,7 +398,7 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
             root = 0;
             discard_drag();
             if (!windows_.update_output(record.id, *bounds, work)) {
-                failed_ = true;
+                fail();
                 continue;
             }
             record.work = work;
@@ -620,7 +627,7 @@ int Desktop::on_opening_deadline(void *self) noexcept {
         desktop.finish_opening(target.workspace);
         desktop.project();
     } catch (...) {
-        desktop.failed_ = true;
+        desktop.fail();
     }
     return 0;
 }
@@ -648,7 +655,7 @@ void Desktop::cancel_drag() noexcept try {
         project_window(id);
     }
 } catch (...) {
-    failed_ = true;
+    fail();
 }
 
 std::uint64_t Desktop::on_window(void *self, const seaside_scene_window_event *event) noexcept {
@@ -656,7 +663,7 @@ std::uint64_t Desktop::on_window(void *self, const seaside_scene_window_event *e
     try {
         return desktop.window_event(*event);
     } catch (...) {
-        desktop.failed_ = true;
+        desktop.fail();
         return 0;
     }
 }
@@ -1122,7 +1129,7 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
     }
     return changed;
 } catch (...) {
-    failed_ = true;
+    fail();
     return std::unexpected(DesktopActionError::invalid_state);
 }
 
@@ -1151,7 +1158,7 @@ std::expected<bool, DesktopActionError> Desktop::focus_window(WindowId id) noexc
     project_window(id);
     return focus() != previous;
 } catch (...) {
-    failed_ = true;
+    fail();
     return std::unexpected(DesktopActionError::invalid_state);
 }
 
@@ -1197,7 +1204,7 @@ Desktop::move_background_window(WindowId id, WorkspaceId workspace) noexcept try
     }
     return true;
 } catch (...) {
-    failed_ = true;
+    fail();
     return std::unexpected(DesktopActionError::invalid_state);
 }
 
@@ -1215,7 +1222,7 @@ void Desktop::finish_focus_cycle(bool committed) noexcept try {
         input_->set_focus_cycle(false, committed && selected);
     }
 } catch (...) {
-    failed_ = true;
+    fail();
 }
 
 bool Desktop::button(WindowId id, std::uint32_t button, bool pressed, std::uint8_t modifiers,
@@ -1292,7 +1299,7 @@ bool Desktop::button(WindowId id, std::uint32_t button, bool pressed, std::uint8
     }
     return drag_.has_value();
 } catch (...) {
-    failed_ = true;
+    fail();
     return false;
 }
 
@@ -1338,7 +1345,7 @@ void Desktop::motion(double x, double y) noexcept try {
     }
     apply_drag_motion(x, y, frame_paced_resize_);
 } catch (...) {
-    failed_ = true;
+    fail();
 }
 
 void Desktop::before_output_frame(void *self, wlr_output *output) noexcept {
@@ -1357,7 +1364,7 @@ void Desktop::before_output_frame(void *self, wlr_output *output) noexcept {
                                    !desktop.windows_.focus_cycle_active());
         }
     } catch (...) {
-        desktop.failed_ = true;
+        desktop.fail();
     }
 }
 

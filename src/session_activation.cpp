@@ -159,6 +159,7 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
     std::size_t stage = 0;
     std::optional<SessionBus::CallId> pending;
     wl_event_source *timer = nullptr;
+    unsigned owner_checks = 0;
     bool stopped = false;
     bool recovering = false;
     bool checking_owners = true;
@@ -355,6 +356,9 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
             if (step == Step::pid) {
                 candidate_owner = owner;
             }
+            if (step == Step::launch) {
+                owner_checks = 0;
+            }
             if (step == Step::launch || step == Step::lifetime) {
                 units[step == Step::lifetime ? lifetime_index : stage].requested = true;
             }
@@ -401,7 +405,10 @@ struct PortalActivation::Impl final : std::enable_shared_from_this<Impl> {
                 return {ServiceFailure::internal_error, -errno};
             }
         }
-        if (wl_event_source_timer_update(timer, 25) < 0) {
+        // A portal usually claims its name at once. Ask less often for one that
+        // can't start, for example because PipeWire is missing.
+        const int pause_ms = ++owner_checks <= 20 ? 25 : 250;
+        if (wl_event_source_timer_update(timer, pause_ms) < 0) {
             return {ServiceFailure::internal_error, -errno};
         }
         return {};

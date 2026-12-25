@@ -132,6 +132,8 @@ struct seaside_scene_bridge {
     struct wl_event_source *blur_check;
     struct wl_list blur_surfaces;
     SceneListener blur_new_surface, blur_compositor_destroy;
+    seaside_scene_failure_fn on_failure;
+    void *on_failure_data;
     seaside_scene_frame_fn frame_observer;
     void *frame_observer_data;
     seaside_scene_before_frame_fn before_frame;
@@ -829,6 +831,13 @@ static void projected_frame(struct wl_listener *listener, void *data) noexcept {
     wl_signal_emit_mutable(&p->scene_surface->buffer->events.frame_done, data);
 }
 
+static void fail(struct seaside_scene_bridge *scene) {
+    scene->snapshot.failed = true;
+    if (scene->on_failure) {
+        scene->on_failure(scene->on_failure_data);
+    }
+}
+
 static struct projected_surface *get_projected_surface(struct scene_view *view,
                                                        struct wlr_scene_surface *surface,
                                                        struct wlr_scene_tree *parent) {
@@ -840,7 +849,7 @@ static struct projected_surface *get_projected_surface(struct scene_view *view,
         static_cast<projected_surface *>(calloc(1, sizeof(*projected)));
     if (!projected || !(projected->display = wlr_scene_buffer_create(parent, nullptr))) {
         free(projected);
-        view->owner->snapshot.failed = true;
+        fail(view->owner);
         return nullptr;
     }
     projected->view = view;
@@ -1155,7 +1164,7 @@ static void project_tree(struct scene_view *view, struct projection_branches &br
     if (!branches.display) {
         branches.display = wlr_scene_tree_create(root);
         if (!branches.display) {
-            view->owner->snapshot.failed = true;
+            fail(view->owner);
             return;
         }
         wlr_scene_node_set_enabled(&branches.native->node, false);
@@ -1759,7 +1768,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     struct wlr_xdg_toplevel *toplevel = static_cast<wlr_xdg_toplevel *>(data);
     auto *view = new (std::nothrow) scene_view{};
     if (!view) {
-        scene->snapshot.failed = true;
+        fail(scene);
         wl_client_post_no_memory(wl_resource_get_client(toplevel->resource));
         return;
     }
@@ -1787,7 +1796,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
             wlr_scene_node_destroy(&view->tree->node);
         }
         delete view;
-        scene->snapshot.failed = true;
+        fail(scene);
         wl_client_post_no_memory(wl_resource_get_client(toplevel->resource));
         return;
     }
@@ -1829,7 +1838,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
         }
     }
     if (!indexed && scene->window) {
-        scene->snapshot.failed = true;
+        fail(scene);
         wl_client_post_no_memory(wl_resource_get_client(toplevel->resource));
     }
     scene->snapshot.live_toplevels++;
@@ -3145,7 +3154,7 @@ static void output_repaint(void *data) noexcept {
     if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
         wlr_scene_output_send_frame_done(output->viewport, &now);
     } else {
-        output->owner->snapshot.failed = true;
+        fail(output->owner);
     }
 }
 
@@ -3471,6 +3480,12 @@ void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, do
         drop_front(output);
         wlr_output_schedule_frame(output->viewport->output);
     }
+}
+
+void seaside_scene_set_failure_handler(struct seaside_scene_bridge *scene,
+                                       seaside_scene_failure_fn callback, void *data) {
+    scene->on_failure = callback;
+    scene->on_failure_data = data;
 }
 
 void seaside_scene_set_frame_observer(struct seaside_scene_bridge *scene,
@@ -3867,7 +3882,7 @@ static void project_border(struct scene_view *view, size_t side, struct wlr_box 
     if (!border) {
         border = wlr_scene_rect_create(view->tree, bounds.width, bounds.height, color);
         if (!border) {
-            view->owner->snapshot.failed = true;
+            fail(view->owner);
             return;
         }
         view->borders[side] = border;
@@ -4003,7 +4018,7 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
         // after lowering it so it never hides the client during creation.
         view->fullscreen_background = wlr_scene_rect_create(view->tree, 0, 0, black);
         if (!view->fullscreen_background) {
-            scene->snapshot.failed = true;
+            fail(scene);
         } else {
             wlr_scene_node_lower_to_bottom(&view->fullscreen_background->node);
         }
