@@ -1,6 +1,7 @@
 #include "scene_bridge.hpp"
 
 #include "automation_seat_visibility.hpp"
+#include "background_effect.hpp"
 #include "cursor_generation.hpp"
 #include "layer_scene.hpp"
 #include "popup_grab.hpp"
@@ -169,7 +170,8 @@ struct scene_view {
     struct wlr_scene_tree *tree;
     struct wlr_scene_tree *xdg_tree, *popup_tree;
     struct projection_branches branches;
-    struct seaside_scene_blur *blur;
+    // Null if it could not be allocated.
+    struct seaside_blur_host *blur;
     struct wlr_scene_rect *fullscreen_background;
     struct wlr_scene_rect *borders[4];
     struct wl_list link;
@@ -451,13 +453,16 @@ static bool retry_blocked_blur(blocked_blur &blocked, wlr_surface *source, bool 
 static void invalidate_blur(struct seaside_scene_bridge *scene, wlr_surface *source = nullptr,
                             bool removed = false) {
     if (scene->blur_strength > 0) {
+        // The commit can have changed nothing but the region.
+        const bool asks = source && seaside::background_blur_region(source);
         struct scene_output *output;
         wl_list_for_each(output, &scene->outputs, link) {
             // A cull-hidden replacement/destroy, or a change of stacking, can
             // make the last blocked patch sampleable. A blocked patch never
             // forces composition or schedules another attempt on its own.
             const bool retry_blocked = retry_blocked_blur(output->blocked, source, removed);
-            if ((output->blur_active || retry_blocked) && output->viewport->output->enabled) {
+            if ((output->blur_active || retry_blocked || asks) &&
+                output->viewport->output->enabled) {
                 // wlroots may cull pixels hidden directly by an opaque node,
                 // but they can still contribute to a neighboring blur sample.
                 wlr_output_schedule_frame(output->viewport->output);
@@ -1479,10 +1484,16 @@ static void place_popup_tree(struct scene_view *view) {
                                 active ? view->tree->node.y : 0);
 }
 
+static void drop_window_blur(struct scene_view *view) {
+    if (view->blur) {
+        seaside_scene_blur_destroy(&view->blur->blur);
+    }
+}
+
 static void view_unmap(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct scene_view *view = wl_container_of(listener, view, unmap);
-    seaside_scene_blur_destroy(&view->blur);
+    drop_window_blur(view);
     seaside_window_capture_unmap(view->capture);
     view->capture = nullptr;
     if (view->mapped) {
@@ -1796,7 +1807,7 @@ static void view_set_app_id(struct wl_listener *listener, void *) noexcept {
 
 static void destroy_view(struct scene_view *view) {
     view->toplevel->base->data = nullptr;
-    seaside_scene_blur_destroy(&view->blur);
+    drop_window_blur(view);
     if (view->pending_icon) {
         wlr_xdg_toplevel_icon_v1_unref(view->pending_icon);
     }
@@ -1878,6 +1889,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
         return;
     }
     view->tree->node.data = view;
+    view->blur = seaside_blur_host_add(view->tree, view->xdg_tree, view);
     toplevel->base->data = view;
     wlr_scene_node_set_enabled(&view->tree->node, false);
     view->commit.notify = view_commit;
@@ -2075,6 +2087,7 @@ static void new_popup(struct wl_listener *listener, void *data) noexcept {
         wlr_xdg_popup_destroy(xdg);
         return;
     }
+    seaside_blur_host_add(popup->tree, popup->surface_tree);
     popup->view = view;
     popup->popup = xdg;
     popup->awaiting_background_map =
@@ -2176,13 +2189,31 @@ static void update_output_appearance(struct scene_output *view) {
     fit_banner(view, false);
 }
 
+// Visits everything that can blur from the bottom of the scene to the top. The
+// visitor may add nodes to the tree it is given.
+template <typename Visit>
+static void for_each_blur_host(wlr_scene_tree *tree, Visit visit, bool shown = true) {
+    shown = shown && tree->node.enabled;
+    auto *host = seaside_blur_host_find(tree);
+    const auto *content = host ? host->content : nullptr;
+    if (host) {
+        visit(tree, *host, shown);
+    }
+    wlr_scene_node *node;
+    wl_list_for_each(node, &tree->children, link) {
+        if (node->type == WLR_SCENE_NODE_TREE && wlr_scene_tree_from_node(node) != content) {
+            for_each_blur_host(wlr_scene_tree_from_node(node), visit, shown);
+        }
+    }
+}
+
 static void clear_output_blur(struct scene_output *output) {
     output->blocked.clear();
     if (output->blur_active) {
-        struct scene_view *view;
-        wl_list_for_each(view, &output->owner->views, link) {
-            seaside_scene_blur_remove_output(view->blur, output->viewport->output);
-        }
+        for_each_blur_host(
+            &output->owner->scene->tree, [&](wlr_scene_tree *, seaside_blur_host &host, bool) {
+                seaside_scene_blur_remove_output(host.blur, output->viewport->output);
+            });
         output->blur_active = false;
     }
 }
@@ -2484,6 +2515,96 @@ static struct wlr_box window_box(const struct scene_view *view) {
     return box;
 }
 
+// Boxes that touch still touch afterwards. Without memory nothing is left.
+static void scale_region(pixman_region32_t *region, const wlr_fbox &source, const wlr_box &target) {
+    int count;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(region, &count);
+    std::vector<pixman_box32_t> scaled;
+    try {
+        scaled.reserve(count);
+    } catch (const std::bad_alloc &) {
+        count = 0;
+    }
+    const double x = target.width / source.width, y = target.height / source.height;
+    for (const auto &box : std::span(boxes, count)) {
+        const pixman_box32_t edges{target.x + (int)lround((box.x1 - source.x) * x),
+                                   target.y + (int)lround((box.y1 - source.y) * y),
+                                   target.x + (int)lround((box.x2 - source.x) * x),
+                                   target.y + (int)lround((box.y2 - source.y) * y)};
+        if (edges.x1 < edges.x2 && edges.y1 < edges.y2) {
+            scaled.push_back(edges);
+        }
+    }
+    pixman_region32_fini(region);
+    if (!pixman_region32_init_rects(region, scaled.data(), (int)scaled.size())) {
+        pixman_region32_init(region);
+    }
+}
+
+// Adds the parts of a tree where its surfaces ask for blur, in layout coordinates.
+static void collect_blur_requests(wlr_scene_node *node, pixman_region32_t *area) {
+    int x, y;
+    if (!node->enabled) {
+        return;
+    }
+    if (node->type == WLR_SCENE_NODE_TREE) {
+        wlr_scene_node *child;
+        wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link) {
+            collect_blur_requests(child, area);
+        }
+        return;
+    }
+    if (node->type != WLR_SCENE_NODE_BUFFER || !wlr_scene_node_coords(node, &x, &y)) {
+        return;
+    }
+    auto *buffer = wlr_scene_buffer_from_node(node);
+    const auto *surface = seaside_scene_buffer_surface(buffer);
+    const auto *region = surface ? seaside::background_blur_region(surface) : nullptr;
+    const int width = buffer->dst_width, height = buffer->dst_height;
+    if (!region || width <= 0 || height <= 0) {
+        return;
+    }
+    // The part of the surface this node shows. An unscaled node starts where
+    // its clip does.
+    wlr_fbox source{(double)node->x, (double)node->y, (double)width, (double)height};
+    if (buffer->point_accepts_input == projected_point_accepts_input) {
+        source = static_cast<projected_surface *>(node->data)->source;
+    }
+    if (wlr_fbox_empty(&source)) {
+        return;
+    }
+    pixman_region32_t shown;
+    pixman_region32_init(&shown);
+    const int left = (int)floor(source.x), top = (int)floor(source.y);
+    pixman_region32_intersect_rect(&shown, region, left, top,
+                                   (int)ceil(source.x + source.width) - left,
+                                   (int)ceil(source.y + source.height) - top);
+    if (source.width == width && source.height == height) {
+        pixman_region32_translate(&shown, x - left, y - top);
+    } else {
+        scale_region(&shown, source, {x, y, width, height});
+    }
+    pixman_region32_intersect_rect(&shown, &shown, x, y, width, height);
+    pixman_region32_union(area, area, &shown);
+    pixman_region32_fini(&shown);
+}
+
+// Where to blur behind a window, bar or menu, in layout coordinates.
+static void collect_blur_area(const seaside_blur_host &host, pixman_region32_t *area) {
+    const auto *view = static_cast<const scene_view *>(host.window);
+    if (view &&
+        ((view->id && !view->placement.visible) || view->placement.fullscreen || !view->mapped)) {
+        return;
+    }
+    collect_blur_requests(&host.content->node, area);
+    if (view && !pixman_region32_not_empty(area)) {
+        // A window that doesn't choose gets blur wherever it is see-through.
+        // Its shadow and invisible resize edges lie outside this box.
+        const struct wlr_box window = window_box(view);
+        pixman_region32_union_rect(area, area, window.x, window.y, window.width, window.height);
+    }
+}
+
 static bool prepare_blur(struct scene_output *output) {
     struct seaside_scene_bridge *scene = output->owner;
     output->blocked.clear();
@@ -2493,31 +2614,28 @@ static bool prepare_blur(struct scene_output *output) {
     const struct wlr_box viewport = {output->viewport->x, output->viewport->y, output->width,
                                      output->height};
     bool applied = false;
-    struct wlr_scene_node *node;
-    // Render bottom to top so a stacked window samples lower blur layers.
-    wl_list_for_each(node, &scene->windows->children, link) {
-        struct scene_view *view = static_cast<scene_view *>(node->data);
-        if (!view || node != &view->tree->node) {
-            continue;
-        }
-        if ((view->id && !view->placement.visible) || view->placement.fullscreen || !view->mapped) {
-            seaside_scene_blur_remove_output(view->blur, output->viewport->output);
-            continue;
-        }
-        // Clients draw shadows and invisible resize edges outside their window.
-        pixman_region32_t area;
-        const struct wlr_box window = window_box(view);
-        pixman_region32_init_rect(&area, window.x, window.y, window.width, window.height);
-        wlr_surface *blocked = nullptr;
-        applied |=
-            seaside_scene_blur_update(&view->blur, &scene->scene->tree, view->tree, view->xdg_tree,
-                                      &area, output->viewport->output, &viewport,
-                                      scene->blur_strength, scene->blur_passes, &blocked);
-        pixman_region32_fini(&area);
-        if (blocked) {
-            output->blocked.add(blocked);
-        }
-    }
+    // Going up, everything samples the blur of what lies below it.
+    for_each_blur_host(
+        &scene->scene->tree, [&](wlr_scene_tree *tree, seaside_blur_host &host, bool shown) {
+            pixman_region32_t area;
+            pixman_region32_init(&area);
+            if (shown) {
+                collect_blur_area(host, &area);
+            }
+            if (pixman_region32_not_empty(&area)) {
+                wlr_surface *blocked = nullptr;
+                applied |=
+                    seaside_scene_blur_update(&host.blur, &scene->scene->tree, tree, host.content,
+                                              &area, output->viewport->output, &viewport,
+                                              scene->blur_strength, scene->blur_passes, &blocked);
+                if (blocked) {
+                    output->blocked.add(blocked);
+                }
+            } else {
+                seaside_scene_blur_remove_output(host.blur, output->viewport->output);
+            }
+            pixman_region32_fini(&area);
+        });
     return applied;
 }
 
@@ -3425,10 +3543,10 @@ void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, do
     scene->blur_strength = effective;
     scene->blur_passes = passes;
     if (effective == 0) {
-        struct scene_view *view;
-        wl_list_for_each(view, &scene->views, link) {
-            seaside_scene_blur_destroy(&view->blur);
-        }
+        for_each_blur_host(&scene->scene->tree,
+                           [](wlr_scene_tree *, seaside_blur_host &host, bool) {
+                               seaside_scene_blur_destroy(&host.blur);
+                           });
     }
     struct scene_output *output;
     wl_list_for_each(output, &scene->outputs, link) {
@@ -3934,7 +4052,7 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
         previous.fullscreen != placement->fullscreen || previous.visible != placement->visible) {
         // Patches are clipped to their output and positioned relative to this
         // tree. Rebuild them before drawing at the new location.
-        seaside_scene_blur_destroy(&view->blur);
+        drop_window_blur(view);
     }
     wlr_scene_node_set_position(&view->tree->node, box.x, box.y);
     place_popup_tree(view);

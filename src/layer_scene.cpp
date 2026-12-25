@@ -1,6 +1,7 @@
 #include "layer_scene.hpp"
 #include "popup_grab.hpp"
 #include "popup_scene.hpp"
+#include "scene_blur.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_layer_shell_compat.hpp"
 #include "wlr_scene_compat.hpp"
@@ -439,6 +440,7 @@ static void new_surface(struct wl_listener *listener, void *data) noexcept {
         wlr_layer_surface_v1_destroy(role);
         return;
     }
+    seaside_blur_host_add(surface->tree, surface->surface_tree);
     role->output = output->output;
     surface->role = role;
     surface->owner = layers;
@@ -721,6 +723,7 @@ bool seaside_layer_scene_add_popup(struct seaside_layer_scene *layers, struct wl
         wlr_xdg_popup_destroy(role);
         return true;
     }
+    seaside_blur_host_add(popup->tree, popup->surface_tree);
     popup->layer = layer;
     popup->role = role;
     seaside_popup_focus_init(&popup->focus, role);

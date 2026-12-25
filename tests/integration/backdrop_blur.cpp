@@ -5,13 +5,34 @@
 
 #include "background_effect.hpp"
 #include "ext-background-effect-v1-client-protocol.h"
+#include "wayland_listener.hpp"
+
+#include <drm_fourcc.h>
+
+extern "C" {
+#include <wlr/interfaces/wlr_output.h>
+#include <wlr/render/wlr_texture.h>
+#include <wlr/util/box.h>
+#include <wlr/util/transform.h>
+}
 
 namespace {
 
 constexpr std::uint32_t half_black = 0x80000000;
 
-// Fills a surface with one premultiplied ARGB colour and commits it.
-bool paint_argb(Client &client, wl_surface *surface, int width, int height, std::uint32_t argb) {
+using Paint = std::function<std::uint32_t(int x, int y)>;
+
+Paint solid(std::uint32_t argb) {
+    return [argb](int, int) { return argb; };
+}
+
+// Squares of 8 pixels. Whatever is not exactly black or white was blurred.
+std::uint32_t checkers(int x, int y) {
+    return (x / 8 + y / 8) % 2 ? 0xffffffff : 0xff000000;
+}
+
+// Fills a surface with premultiplied ARGB colours and commits it.
+bool paint_argb(Client &client, wl_surface *surface, int width, int height, const Paint &paint) {
     const int stride = width * 4, length = stride * height;
     const seaside::StorageFd file(memfd_create("blur-client", MFD_CLOEXEC));
     if (file.get() < 0 || ftruncate(file.get(), length) != 0) {
@@ -22,7 +43,10 @@ bool paint_argb(Client &client, wl_surface *surface, int width, int height, std:
     if (data == MAP_FAILED) {
         return false;
     }
-    std::fill_n(static_cast<std::uint32_t *>(data), width * height, argb);
+    auto *pixels = static_cast<std::uint32_t *>(data);
+    for (int i = 0; i < width * height; ++i) {
+        pixels[i] = paint(i % width, i / width);
+    }
     munmap(data, static_cast<std::size_t>(length));
     auto *pool = wl_shm_create_pool(client.shm, file.get(), length);
     auto *buffer =
@@ -34,6 +58,92 @@ bool paint_argb(Client &client, wl_surface *surface, int width, int height, std:
     wl_buffer_destroy(buffer);
     return true;
 }
+
+// The picture on an output, addressed like the desktop.
+class Screen {
+  public:
+    explicit Screen(part3_output *output) : output_(part3_output_handle(output)) {
+        listener_.connect(output_->events.commit, *this, on_commit);
+    }
+    ~Screen() { wl_list_remove(&listener_.listener.link); }
+    Screen(const Screen &) = delete;
+    Screen &operator=(const Screen &) = delete;
+
+    wlr_output *output() const { return output_; }
+    unsigned frames() const { return frames_; }
+    int width() const { return size().first; }
+    int height() const { return size().second; }
+
+    std::uint32_t at(int x, int y) const {
+        int width, height;
+        wlr_output_transformed_resolution(output_, &width, &height);
+        wlr_box box{static_cast<int>((x + 0.5) * output_->scale),
+                    static_cast<int>((y + 0.5) * output_->scale), 1, 1};
+        wlr_box_transform(&box, &box, wlr_output_transform_invert(output_->transform), width,
+                          height);
+        return pixels_.empty() ? 0 : pixels_[box.y * output_->width + box.x] & 0xffffff;
+    }
+
+    // True if the checkers are blurred inside the boxes and nowhere else.
+    bool blurred_only_in(std::span<const WindowRect> boxes, bool print = false) const {
+        // Scaling smooths the edges of the squares, so look at their centres.
+        const int step = output_->scale == 1 ? 1 : 8;
+        for (int y = step / 2; y < height(); y += step) {
+            for (int x = step / 2; x < width(); x += step) {
+                const auto pixel = at(x, y);
+                const bool blurred = pixel != 0 && pixel != 0xffffff;
+                const bool expected = std::ranges::any_of(boxes, [&](const WindowRect &box) {
+                    return x >= box.x && y >= box.y && x < box.x + box.width &&
+                           y < box.y + box.height;
+                });
+                if (pixels_.empty() || blurred != expected) {
+                    if (print) {
+                        std::fprintf(stderr, "Expected %s pixel at (%d, %d), got %06x\n",
+                                     expected ? "a blurred" : "a sharp", x, y, pixel);
+                    }
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+  private:
+    std::pair<int, int> size() const {
+        int width, height;
+        wlr_output_effective_resolution(output_, &width, &height);
+        return {width, height};
+    }
+
+    static void on_commit(wl_listener *listener, void *data) noexcept {
+        auto &screen = seaside::Listener<Screen>::from(listener);
+        const auto &state = *static_cast<wlr_output_event_commit *>(data)->state;
+        if (!(state.committed & WLR_OUTPUT_STATE_BUFFER) || !state.buffer) {
+            return;
+        }
+        ++screen.frames_;
+        const int width = state.buffer->width, height = state.buffer->height;
+        screen.pixels_.assign(static_cast<std::size_t>(width) * height, 0);
+        auto *client = wlr_client_buffer_get(state.buffer);
+        auto *texture = client ? client->texture
+                               : wlr_texture_from_buffer(screen.output_->renderer, state.buffer);
+        wlr_texture_read_pixels_options options{};
+        options.data = screen.pixels_.data();
+        options.format = DRM_FORMAT_ARGB8888;
+        options.stride = static_cast<std::uint32_t>(width) * 4;
+        if (!texture || !wlr_texture_read_pixels(texture, &options)) {
+            screen.pixels_.clear();
+        }
+        if (!client) {
+            wlr_texture_destroy(texture);
+        }
+    }
+
+    wlr_output *output_;
+    seaside::Listener<Screen> listener_;
+    std::vector<std::uint32_t> pixels_;
+    unsigned frames_ = 0;
+};
 
 // A client's side of ext_background_effect_v1.
 struct Effects {
@@ -139,12 +249,12 @@ bool run_invisible_edges(const Fixture &fixture) {
     REQUIRE(connection.connect(upper) && connection.open(upper));
     xdg_surface_ack_configure(upper.xdg, upper.serial);
     xdg_surface_set_window_geometry(upper.xdg, 0, 0, 40, 40);
-    REQUIRE(paint_argb(upper, upper.surface, 40, 40, half_black));
+    REQUIRE(paint_argb(upper, upper.surface, 40, 40, solid(half_black)));
     Subsurface edge;
     edge.surface = wl_compositor_create_surface(upper.compositor);
     edge.role = wl_subcompositor_get_subsurface(upper.subcompositor, edge.surface, upper.surface);
     wl_subsurface_set_position(edge.role, -5, 0);
-    REQUIRE(paint_argb(upper, edge.surface, 5, 40, 0));
+    REQUIRE(paint_argb(upper, edge.surface, 5, 40, solid(0)));
     wl_surface_commit(upper.surface);
     REQUIRE(lower_id && connection.wait(upper, [&] { return newest_window(fixture) > lower_id; }));
     const auto upper_id = newest_window(fixture);
@@ -292,20 +402,320 @@ bool run_protocol_errors(const Fixture &fixture) {
     return true;
 }
 
+// One client that shows checkers on every output and can put bars over them.
+class Stage {
+  public:
+    explicit Stage(const Fixture &fixture) : fixture(fixture), connection(fixture.display) {}
+
+    bool start(std::initializer_list<part3_output *> outputs) {
+        effect = seaside::BackgroundEffect::create(fixture.display);
+        fixture.scene.set_blur(true, 1, 2);
+        int x = 0;
+        for (auto *output : outputs) {
+            auto &screen = screens.emplace_back(std::make_unique<Screen>(output));
+            const WindowRect bounds{x, 0, screen->width(), screen->height()};
+            REQUIRE(fixture.desktop.add_output(screen->output(),
+                                               "blur-" + std::to_string(screens.size()), bounds));
+            x += bounds.width;
+        }
+        REQUIRE(effect && connection.connect(client) && client.layers);
+        REQUIRE(effects.bind(connection, client));
+        for (std::size_t i = 0; i < screens.size(); ++i) {
+            auto &backdrop = backdrops.emplace_back(std::make_unique<Layer>());
+            backdrop->create(client, client.outputs[i], ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, all,
+                             0, 0, -1);
+            REQUIRE(show(*backdrop, checkers));
+            REQUIRE(expect_blur(*screens[i], {}));
+        }
+        return true;
+    }
+
+    // A see-through layer surface.
+    bool show(Layer &layer, const Paint &paint = solid(0)) {
+        zwlr_layer_surface_v1_add_listener(layer.role, &layer_listener, &layer);
+        wl_surface_commit(layer.surface);
+        REQUIRE(connection.wait(client, [&] { return layer.serial != 0; }));
+        zwlr_layer_surface_v1_ack_configure(layer.role, layer.serial);
+        REQUIRE(paint_argb(client, layer.surface, layer.width, layer.height, paint));
+        return connection.roundtrip(client);
+    }
+
+    bool show_bar(Layer &bar, int height, std::uint32_t level = ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+                  std::size_t output = 0) {
+        bar.create(client, client.outputs[output], level,
+                   ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                       ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                   0, static_cast<std::uint32_t>(height), height);
+        return show(bar);
+    }
+
+    ext_background_effect_surface_v1 *blur(wl_surface *surface,
+                                           std::initializer_list<WindowRect> boxes) {
+        auto *object =
+            ext_background_effect_manager_v1_get_background_effect(effects.manager, surface);
+        set_blur_region(client, object, boxes);
+        wl_surface_commit(surface);
+        return object;
+    }
+
+    bool expect_blur(const Screen &screen, std::initializer_list<WindowRect> boxes) {
+        const std::span expected(boxes.begin(), boxes.size());
+        return connection.wait(client, [&] { return screen.blurred_only_in(expected); }) ||
+               screen.blurred_only_in(expected, true);
+    }
+
+    // True if no output draws a frame while the client and the server have
+    // time to do so.
+    bool idle() {
+        const auto frames = [&] {
+            unsigned count = 0;
+            for (const auto &screen : screens) {
+                count += screen->frames();
+            }
+            return count;
+        };
+        // What is already on its way may still arrive.
+        for (int i = 0; i < 20; ++i) {
+            REQUIRE(connection.pump(client));
+        }
+        const unsigned before = frames();
+        for (int i = 0; i < 40; ++i) {
+            REQUIRE(connection.pump(client));
+        }
+        return frames() == before;
+    }
+
+    static constexpr std::uint32_t all =
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+
+    const Fixture &fixture;
+    std::unique_ptr<seaside::BackgroundEffect> effect;
+    std::vector<std::unique_ptr<Screen>> screens;
+    Connection connection;
+    Client client;
+    Effects effects;
+    std::vector<std::unique_ptr<Layer>> backdrops;
+};
+
+bool run_regions(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get()}));
+    auto &screen = *stage.screens[0];
+    auto &client = stage.client;
+    Layer bar;
+    REQUIRE(stage.show_bar(bar, 24) && stage.expect_blur(screen, {}));
+
+    // Changing the region alone is enough to redraw.
+    auto *blur = stage.blur(bar.surface, {{8, 0, 40, 16}});
+    REQUIRE(stage.expect_blur(screen, {{8, 0, 40, 16}}));
+    set_blur_region(client, blur, {{3, 5, 10, 9}, {20, 1, 7, 30}, {24, 8, 50, 3}});
+    REQUIRE(stage.connection.roundtrip(client) && stage.expect_blur(screen, {{8, 0, 40, 16}}));
+    wl_surface_commit(bar.surface);
+    REQUIRE(stage.expect_blur(screen, {{3, 5, 10, 9}, {20, 1, 7, 23}, {24, 8, 50, 3}}));
+    set_blur_region(client, blur, {{-1000, -1000, 100000, 100000}});
+    wl_surface_commit(bar.surface);
+    REQUIRE(stage.expect_blur(screen, {{0, 0, 160, 24}}));
+    set_blur_region(client, blur, {{INT_MIN, INT_MIN, INT_MAX, INT_MAX}, {0, 100, 160, 24}});
+    wl_surface_commit(bar.surface);
+    REQUIRE(stage.expect_blur(screen, {}));
+
+    // The blur follows the bar.
+    set_blur_region(client, blur, {{0, 0, 160, 24}});
+    zwlr_layer_surface_v1_set_margin(bar.role, 13, 0, 0, 0);
+    wl_surface_commit(bar.surface);
+    REQUIRE(stage.expect_blur(screen, {{0, 13, 160, 24}}));
+
+    // Destroying the object ends it, and so does unmapping the bar.
+    ext_background_effect_surface_v1_destroy(blur);
+    wl_surface_commit(bar.surface);
+    REQUIRE(stage.expect_blur(screen, {}));
+    blur = stage.blur(bar.surface, {{0, 0, 80, 8}});
+    REQUIRE(stage.expect_blur(screen, {{0, 13, 80, 8}}));
+    bar.destroy();
+    REQUIRE(stage.expect_blur(screen, {}));
+    ext_background_effect_surface_v1_destroy(blur);
+
+    // A surface can be cut out of rounded corners, but not out of confetti.
+    Layer panel;
+    REQUIRE(stage.show_bar(panel, 90));
+    blur = ext_background_effect_manager_v1_get_background_effect(stage.effects.manager,
+                                                                  panel.surface);
+    const auto ask = [&](int columns) {
+        auto *region = wl_compositor_create_region(client.compositor);
+        for (int y = 0; y < 90; ++y) {
+            for (int x = 0; x < columns; ++x) {
+                wl_region_add(region, 2 * x + y % 2, y, 1, 1);
+            }
+        }
+        ext_background_effect_surface_v1_set_blur_region(blur, region);
+        wl_region_destroy(region);
+        wl_surface_commit(panel.surface);
+    };
+    ask(40);
+    REQUIRE(stage.connection.wait(client, [&] {
+        return screen.at(1, 1) != 0 && screen.at(78, 88) != 0xffffff && screen.at(0, 1) == 0;
+    }));
+    ask(60);
+    return stage.expect_blur(screen, {});
+}
+
+bool run_transforms(const Fixture &fixture, float scale, wl_output_transform transform) {
+    auto output = fixture.output();
+    REQUIRE(output && part3_output_set_scale(output.get(), scale) &&
+            part3_output_set_transform(output.get(), transform));
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get()}));
+    auto &screen = *stage.screens[0];
+    Layer bar;
+    REQUIRE(stage.show_bar(bar, 24));
+    auto *blur = stage.blur(bar.surface, {{8, 8, 16, 8}, {40, 0, 24, 16}});
+    REQUIRE(stage.expect_blur(screen, {{8, 8, 16, 8}, {40, 0, 24, 16}}));
+    ext_background_effect_surface_v1_destroy(blur);
+    return true;
+}
+
+// The newest window at the same place and size as its content.
+bool place(Stage &stage, WindowId id, WindowRect box, bool fit = false) {
+    auto placement = placed(box, id);
+    placement.border_width = 0;
+    placement.fit_resize_buffer = fit;
+    stage.fixture.scene.place_window(id, placement);
+    return stage.connection.roundtrip(stage.client);
+}
+
+bool run_moving_content(const Fixture &fixture) {
+    auto output = fixture.output(), other = fixture.output();
+    REQUIRE(output && other);
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get(), other.get()}));
+    auto &screen = *stage.screens[0], &second = *stage.screens[1];
+    auto &client = stage.client;
+    auto &connection = stage.connection;
+    Layer bar;
+    REQUIRE(stage.show_bar(bar, 16));
+    auto *blur = stage.blur(bar.surface, {{0, 0, 160, 16}});
+    REQUIRE(stage.expect_blur(screen, {{0, 0, 160, 16}}) && stage.expect_blur(second, {}));
+
+    // A window below the bar shows through it, wherever it goes and whatever
+    // it draws.
+    REQUIRE(connection.open(client) && connection.attach(client, 60, 60, true, red));
+    const auto id = newest_window(fixture);
+    const auto wait_color = [&](int x, int y, std::uint32_t color) {
+        return connection.wait(client, [&] { return screen.at(x, y) == color; });
+    };
+    REQUIRE(id && place(stage, id, {0, 0, 60, 60}));
+    REQUIRE(wait_color(2, 4, red) && screen.at(150, 4) != red);
+    REQUIRE(place(stage, id, {100, 0, 60, 60}));
+    REQUIRE(wait_color(157, 4, red) && screen.at(2, 4) != red);
+    REQUIRE(connection.attach(client, 60, 60, false, green));
+    REQUIRE(wait_color(157, 4, green) && wait_color(157, 40, green));
+
+    // Fullscreen hides the bar and its blur. Leaving it brings both back.
+    REQUIRE(fixture.desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0, id));
+    REQUIRE(connection.wait(client, [&] { return client.configured.fullscreen; }));
+    REQUIRE(connection.attach_configured(client, blue) && wait_color(80, 4, blue));
+    REQUIRE(connection.wait(client, [&] {
+        const char *reason = fixture.scene.render_status(screen.output()).fallback_reason;
+        return !reason || !std::string_view(reason).contains("blur");
+    }));
+    REQUIRE(fixture.desktop.dispatch(action(ActionKind::toggle_window_fullscreen), 0, id));
+    client.destroy_window();
+    REQUIRE(stage.expect_blur(screen, {{0, 0, 160, 16}}));
+
+    // A menu blurs the bar and what is below that.
+    Popup popup;
+    REQUIRE(connection.open_popup(client, popup, &bar));
+    auto *menu_blur = stage.blur(popup.surface, {{0, 0, 100, 100}});
+    REQUIRE(paint_argb(client, popup.surface, 12, 8, solid(0)));
+    REQUIRE(
+        stage.expect_blur(screen, {{0, 0, 160, 16}, {popup.geometry.x, popup.geometry.y, 12, 8}}));
+    ext_background_effect_surface_v1_destroy(menu_blur);
+    wl_surface_commit(popup.surface);
+
+    // Turning blur off in the config ends it everywhere until it is back.
+    fixture.scene.set_blur(false, 1, 2);
+    REQUIRE(stage.expect_blur(screen, {}));
+    fixture.scene.set_blur(true, 1, 2);
+    REQUIRE(stage.expect_blur(screen, {{0, 0, 160, 16}}));
+
+    // One bar for each monitor, with an own region.
+    Layer second_bar;
+    REQUIRE(stage.show_bar(second_bar, 24, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, 1));
+    auto *second_blur = stage.blur(second_bar.surface, {{40, 0, 80, 24}});
+    REQUIRE(stage.expect_blur(second, {{40, 0, 80, 24}}));
+    REQUIRE(stage.expect_blur(screen, {{0, 0, 160, 16}}));
+    ext_background_effect_surface_v1_destroy(second_blur);
+    ext_background_effect_surface_v1_destroy(blur);
+    return true;
+}
+
+bool run_window_regions(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output);
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get()}));
+    auto &screen = *stage.screens[0];
+    auto &client = stage.client;
+    REQUIRE(stage.connection.open(client));
+    xdg_surface_ack_configure(client.xdg, client.serial);
+    REQUIRE(paint_argb(client, client.surface, 40, 40, solid(0)) &&
+            stage.connection.wait(client, [&] { return newest_window(fixture) != 0; }));
+    const auto id = newest_window(fixture);
+    REQUIRE(place(stage, id, {16, 24, 40, 40}));
+    REQUIRE(stage.expect_blur(screen, {{16, 24, 40, 40}}));
+
+    // A region replaces the blur a window gets by itself, and follows its
+    // surface when that is scaled.
+    auto *blur = stage.blur(client.surface, {{0, 0, 10, 20}, {30, 30, 100, 100}});
+    REQUIRE(stage.expect_blur(screen, {{16, 24, 10, 20}, {46, 54, 10, 10}}));
+    REQUIRE(place(stage, id, {16, 8, 80, 60}, true));
+    REQUIRE(stage.expect_blur(screen, {{16, 8, 20, 30}, {76, 53, 20, 15}}));
+    ext_background_effect_surface_v1_destroy(blur);
+    wl_surface_commit(client.surface);
+    REQUIRE(stage.expect_blur(screen, {{16, 8, 80, 60}}));
+    return true;
+}
+
 } // namespace
 
+// Draws with the graphics card if a render node such as /dev/dri/renderD128
+// follows the name of the scenario.
 int main(int argc, char **argv) {
     const std::string_view scenario = argc > 1 ? argv[1] : "";
+    const char *render_node = argc > 2 ? argv[2] : nullptr;
     auto config = seaside::default_config();
     config.window.tiling = false;
-    if (scenario == "windows") {
-        return run_fixture(config, run_invisible_edges) ? EXIT_SUCCESS : EXIT_FAILURE;
+    const auto run = [&](auto test) {
+        return run_fixture(config, test, false, SceneSetup::server_first, render_node);
+    };
+    const std::map<std::string_view, std::function<bool()>> scenarios{
+        {"windows", [&] { return run(run_invisible_edges); }},
+        {"protocol", [&] { return run(run_protocol) && run(run_protocol_errors); }},
+        {"regions", [&] { return run(run_regions); }},
+        {"content", [&] { return run(run_moving_content); }},
+        {"window-regions", [&] { return run(run_window_regions); }},
+        {"transforms",
+         [&] {
+             constexpr std::pair<float, wl_output_transform> modes[]{
+                 {1, WL_OUTPUT_TRANSFORM_90},     {1, WL_OUTPUT_TRANSFORM_FLIPPED_270},
+                 {2, WL_OUTPUT_TRANSFORM_NORMAL}, {1.25, WL_OUTPUT_TRANSFORM_NORMAL},
+                 {1.25, WL_OUTPUT_TRANSFORM_270}, {1.5, WL_OUTPUT_TRANSFORM_FLIPPED},
+             };
+             return std::ranges::all_of(modes, [&](const auto &mode) {
+                 std::fprintf(stderr, "Scale %.2f, transform %d\n", mode.first, mode.second);
+                 return run([&](const Fixture &fixture) {
+                     return run_transforms(fixture, mode.first, mode.second);
+                 });
+             });
+         }},
+    };
+    const auto found = scenarios.find(scenario);
+    if (found == scenarios.end()) {
+        std::fprintf(stderr, "Unknown blur scenario\n");
+        return EXIT_FAILURE;
     }
-    if (scenario == "protocol") {
-        return run_fixture(config, run_protocol) && run_fixture(config, run_protocol_errors)
-                   ? EXIT_SUCCESS
-                   : EXIT_FAILURE;
-    }
-    std::fprintf(stderr, "Unknown blur scenario\n");
-    return EXIT_FAILURE;
+    return found->second() ? EXIT_SUCCESS : EXIT_FAILURE;
 }

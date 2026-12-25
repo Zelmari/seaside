@@ -1135,7 +1135,7 @@ backdrop_blur_test = executable(
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
 )
-foreach scenario : ['windows', 'protocol']
+foreach scenario : ['windows', 'protocol', 'regions', 'transforms', 'content', 'window-regions']
   test('part11-backdrop-' + scenario, backdrop_blur_test, args: [scenario],
     suite: ['integration', 'part11'], timeout: 30)
 endforeach

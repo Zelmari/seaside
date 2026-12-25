@@ -28,6 +28,9 @@ extern "C" {
 static_assert(std::is_standard_layout_v<wlr_scene_node>);
 
 enum { BLUR_DOWNSAMPLE = 4, BLUR_MAX_DIMENSION = 1024, BLUR_MAX_PASSES = 4 };
+// Every rectangle of a region is one more thing to draw. Rounded corners take
+// one for each row, so this leaves room for a menu full of rounded buttons.
+constexpr int max_blur_rects = 4096;
 
 struct blur_image {
     struct wlr_buffer buffer;
@@ -246,6 +249,38 @@ void seaside_scene_blur_destroy(struct seaside_scene_blur **blur) {
         free(*blur);
         *blur = nullptr;
     }
+}
+
+struct blur_host_addon {
+    wlr_addon addon;
+    seaside_blur_host host;
+};
+static_assert(std::is_standard_layout_v<blur_host_addon>);
+
+static void destroy_host(wlr_addon *addon) noexcept {
+    blur_host_addon *owner = wl_container_of(addon, owner, addon);
+    seaside_scene_blur_destroy(&owner->host.blur);
+    wlr_addon_finish(addon);
+    delete owner;
+}
+
+static const wlr_addon_interface host_impl = {"seaside-blur-host", destroy_host};
+
+seaside_blur_host *seaside_blur_host_add(wlr_scene_tree *tree, wlr_scene_tree *content,
+                                         void *window) {
+    auto *owner = new (std::nothrow) blur_host_addon{};
+    if (!owner) {
+        return nullptr;
+    }
+    owner->host = {.content = content, .window = window, .blur = nullptr};
+    wlr_addon_init(&owner->addon, &tree->node.addons, &host_impl, &host_impl);
+    return &owner->host;
+}
+
+seaside_blur_host *seaside_blur_host_find(wlr_scene_tree *tree) {
+    wlr_addon *addon = wlr_addon_find(&tree->node.addons, &host_impl, &host_impl);
+    blur_host_addon *owner = nullptr;
+    return addon ? &(wl_container_of(addon, owner, addon))->host : nullptr;
 }
 
 static bool has_texture(const struct wlr_scene_buffer *buffer) {
@@ -760,7 +795,8 @@ bool seaside_scene_blur_update(struct seaside_scene_blur **blur, struct wlr_scen
 
     struct blur_patch *patch = output_patch(*blur, output);
     bool applied = false;
-    if (pixman_region32_not_empty(&coverage)) {
+    if (pixman_region32_not_empty(&coverage) &&
+        pixman_region32_n_rects(&coverage) <= max_blur_rects) {
         const int extent = viewport->width > viewport->height ? viewport->width : viewport->height;
         int scale = (extent - 1) / BLUR_MAX_DIMENSION + 1;
         if (scale < BLUR_DOWNSAMPLE) {

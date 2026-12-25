@@ -10,6 +10,20 @@ struct wlr_scene_tree;
 struct wlr_surface;
 struct seaside_scene_blur;
 
+// A tree that can have blur behind its content, such as a window or a bar.
+struct seaside_blur_host {
+    struct wlr_scene_tree *content;
+    // The window it belongs to, if it is one.
+    void *window;
+    struct seaside_scene_blur *blur;
+};
+
+// Lives as long as the tree. Null without memory, and then it just never blurs.
+struct seaside_blur_host *seaside_blur_host_add(struct wlr_scene_tree *tree,
+                                                struct wlr_scene_tree *content,
+                                                void *window = nullptr);
+struct seaside_blur_host *seaside_blur_host_find(struct wlr_scene_tree *tree);
+
 // Call after assigning a compositor-owned immutable image to a scene node,
 // or pass false when replacing one with an untracked buffer.
 void seaside_scene_blur_mark_image(struct wlr_scene_buffer *node, bool immutable);
