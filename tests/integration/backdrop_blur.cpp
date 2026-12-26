@@ -7,7 +7,9 @@
 #include "ext-background-effect-v1-client-protocol.h"
 #include "wayland_listener.hpp"
 
+#include <array>
 #include <drm_fourcc.h>
+#include <random>
 
 extern "C" {
 #include <wlr/backend/headless.h>
@@ -1019,6 +1021,382 @@ bool run_window_regions(const Fixture &fixture) {
     return true;
 }
 
+// Changes bars, windows and menus at random. What the monitors show must equal
+// a complete repaint each time, and stay the same with a blur made from scratch.
+class RandomDesktop {
+  public:
+    RandomDesktop(const Fixture &fixture, unsigned seed)
+        : random_(seed), outputs_{fixture.output(refresh), fixture.output(refresh)},
+          stage_(fixture) {}
+    ~RandomDesktop() {
+        for (const auto &output : outputs_) {
+            stage_.fixture.desktop.remove_output(part3_output_handle(output.get()));
+        }
+    }
+    RandomDesktop(const RandomDesktop &) = delete;
+    RandomDesktop &operator=(const RandomDesktop &) = delete;
+
+    bool run() {
+        REQUIRE(outputs_[0] && outputs_[1]);
+        if (chance(60)) {
+            constexpr float scales[]{1, 1.25f, 1.5f, 2};
+            const float scale = scales[pick(0, 3)];
+            const auto transform = static_cast<wl_output_transform>(pick(0, 7));
+            REQUIRE(part3_output_set_scale(outputs_[0].get(), scale) &&
+                    part3_output_set_transform(outputs_[0].get(), transform));
+        }
+        REQUIRE(stage_.start({outputs_[0].get(), outputs_[1].get()}));
+        for (std::size_t i = 0; i < backdrops_.size(); ++i) {
+            const auto &layer = *stage_.backdrops[i];
+            backdrops_[i] = {layer.width, layer.height, checkers, false};
+        }
+        auto &scene = stage_.fixture.scene;
+        for (int round = 0; round < 25; ++round) {
+            const double strength = pick(1, 10) / 10.0;
+            const int passes = pick(1, 3);
+            scene.set_blur(true, strength, passes);
+            for (int steps = pick(1, 4); steps > 0; --steps) {
+                REQUIRE(change_something());
+            }
+            REQUIRE(settle());
+            const auto shown = pictures();
+            for (const auto &output : outputs_) {
+                part3_output_damage_whole(output.get());
+            }
+            REQUIRE(settle() && still_shows(shown, "Old picture"));
+            scene.set_blur(false, strength, passes);
+            REQUIRE(settle());
+            scene.set_blur(true, strength, passes);
+            REQUIRE(settle() && still_shows(shown, "Old blur"));
+        }
+        return true;
+    }
+
+  private:
+    static constexpr int refresh = 1'000'000; // a frame each millisecond
+
+    struct Picture {
+        int width = 0, height = 0;
+        Paint paint;
+        bool opaque = false;
+    };
+    struct Blur {
+        Blur() = default;
+        ~Blur() { reset(); }
+        Blur(const Blur &) = delete;
+        Blur &operator=(const Blur &) = delete;
+        void reset() {
+            if (object) {
+                ext_background_effect_surface_v1_destroy(std::exchange(object, nullptr));
+            }
+        }
+        ext_background_effect_surface_v1 *object = nullptr;
+    };
+    struct Bar {
+        Layer layer;
+        Subsurface child;
+        Blur blur;
+        Picture picture;
+    };
+    struct Window {
+        Client client;
+        Effects effects;
+        Blur blur;
+        std::unique_ptr<Popup> menu;
+        Picture picture;
+        WindowId id = 0;
+        std::uint64_t stacking = 0;
+    };
+
+    // Independent of the compiler, unlike the distributions of the library.
+    int pick(int low, int high) {
+        return low + static_cast<int>(random_() % static_cast<unsigned>(high - low + 1));
+    }
+    bool chance(int percent) { return pick(1, 100) <= percent; }
+    template <class Items> auto *any(Items &items) {
+        return items.empty() ? nullptr : items[pick(0, static_cast<int>(items.size()) - 1)].get();
+    }
+
+    bool draw(Client &client, wl_surface *surface, Picture &picture) {
+        const std::uint32_t color = 0xff000000 | (random_() & 0xffffff);
+        const int look = pick(0, 4), shift = pick(0, 7);
+        const Paint paints[]{
+            solid(0),
+            solid(half_black),
+            solid(color),
+            [shift](int x, int y) { return checkers(x + shift, y); },
+            [color](int x, int y) { return (x / 7 + y / 5) % 3 ? 0u : color; },
+        };
+        Paint paint = paints[look];
+        bool opaque = look == 2 || look == 3;
+        WindowRect part{0, 0, picture.width, picture.height};
+        if (picture.paint && chance(50)) {
+            part = {pick(0, picture.width - 1), pick(0, picture.height - 1), pick(1, picture.width),
+                    pick(1, picture.height)};
+            opaque = opaque && picture.opaque;
+            paint = [part, paint, old = picture.paint](int x, int y) {
+                const bool inside = x >= part.x && y >= part.y && x < part.x + part.width &&
+                                    y < part.y + part.height;
+                return inside ? paint(x, y) : old(x, y);
+            };
+        }
+        picture.paint = paint;
+        picture.opaque = opaque;
+        auto *region = wl_compositor_create_region(client.compositor);
+        if (opaque && chance(70)) {
+            const bool whole = chance(70);
+            wl_region_add(region, 0, 0, picture.width, whole ? picture.height : 10);
+        }
+        wl_surface_set_opaque_region(surface, region);
+        wl_region_destroy(region);
+        return paint_argb(client, surface, picture.width, picture.height, paint, &part);
+    }
+
+    void choose_blur(Client &client, Effects &effects, Blur &blur, wl_surface *surface,
+                     const Picture &size) {
+        if (!blur.object) {
+            blur.object =
+                ext_background_effect_manager_v1_get_background_effect(effects.manager, surface);
+        } else if (chance(20)) {
+            blur.reset();
+            return;
+        }
+        auto *region = wl_compositor_create_region(client.compositor);
+        for (int boxes = pick(0, 6); boxes > 0; --boxes) {
+            const WindowRect box{pick(-10, size.width), pick(-10, size.height),
+                                 pick(1, size.width + 5), pick(1, size.height + 5)};
+            wl_region_add(region, box.x, box.y, box.width, box.height);
+            const WindowRect hole{pick(0, size.width), pick(0, size.height), pick(1, 20),
+                                  pick(1, 20)};
+            if (chance(30)) {
+                wl_region_subtract(region, hole.x, hole.y, hole.width, hole.height);
+            }
+        }
+        ext_background_effect_surface_v1_set_blur_region(blur.object,
+                                                         chance(90) ? region : nullptr);
+        wl_region_destroy(region);
+    }
+
+    void move_bar(const Bar &bar) {
+        const WindowRect margin{pick(-10, 40), pick(-10, 40), pick(-10, 40), pick(-10, 40)};
+        zwlr_layer_surface_v1_set_margin(bar.layer.role, margin.x, margin.y, margin.width,
+                                         margin.height);
+    }
+
+    bool add_bar() {
+        auto &bar = *bars_.emplace_back(std::make_unique<Bar>());
+        auto &client = stage_.client;
+        auto *output = client.outputs[chance(75) ? 0 : 1];
+        const auto level = static_cast<std::uint32_t>(pick(0, 3));
+        const auto anchor = static_cast<std::uint32_t>(pick(0, 15));
+        bar.picture.width = pick(8, stage_.screens[0]->width());
+        bar.picture.height = pick(4, 50);
+        bar.layer.create(client, output, level, anchor, bar.picture.width, bar.picture.height,
+                         chance(80) ? -1 : 0);
+        move_bar(bar);
+        if (chance(70)) {
+            choose_blur(client, stage_.effects, bar.blur, bar.layer.surface, bar.picture);
+        }
+        zwlr_layer_surface_v1_add_listener(bar.layer.role, &layer_listener, &bar.layer);
+        wl_surface_commit(bar.layer.surface);
+        REQUIRE(stage_.connection.wait(client, [&] { return bar.layer.serial != 0; }));
+        zwlr_layer_surface_v1_ack_configure(bar.layer.role, bar.layer.serial);
+        return draw(client, bar.layer.surface, bar.picture);
+    }
+
+    bool change_child(Bar &bar) {
+        auto &client = stage_.client;
+        auto &child = bar.child;
+        if (!child.surface) {
+            child.surface = wl_compositor_create_surface(client.compositor);
+            child.role = wl_subcompositor_get_subsurface(client.subcompositor, child.surface,
+                                                         bar.layer.surface);
+            if (chance(50)) {
+                wl_subsurface_set_desync(child.role);
+            }
+        }
+        const int x = pick(-10, 40), y = pick(-10, 20);
+        wl_subsurface_set_position(child.role, x, y);
+        if (chance(30)) {
+            wl_subsurface_place_below(child.role, bar.layer.surface);
+        }
+        Picture picture{pick(4, 60), pick(4, 30), {}, false};
+        REQUIRE(draw(client, child.surface, picture));
+        if (chance(80)) {
+            wl_surface_commit(bar.layer.surface);
+        }
+        return true;
+    }
+
+    bool add_window() {
+        const auto &fixture = stage_.fixture;
+        auto &connection = stage_.connection;
+        const auto before = newest_window(fixture);
+        auto &window = *windows_.emplace_back(std::make_unique<Window>());
+        auto &client = window.client;
+        REQUIRE(connection.connect(client) && window.effects.bind(connection, client) &&
+                connection.open(client));
+        xdg_surface_ack_configure(client.xdg, client.serial);
+        window.picture.width = pick(20, 100);
+        window.picture.height = pick(20, 80);
+        REQUIRE(draw(client, client.surface, window.picture));
+        REQUIRE(connection.wait(client, [&] { return newest_window(fixture) != before; }));
+        window.id = newest_window(fixture);
+        window.stacking = ++stacking_;
+        return true;
+    }
+
+    void place(Window &window) {
+        const int width = stage_.screens[0]->width(), height = stage_.screens[0]->height();
+        if (chance(40)) {
+            window.stacking = ++stacking_;
+        }
+        WindowRect box{pick(-20, width), pick(-20, height), window.picture.width,
+                       window.picture.height};
+        const bool stretched = chance(20);
+        if (stretched) {
+            box.width = pick(20, 100);
+            box.height = pick(20, 80);
+        }
+        auto placement = placed(box, window.stacking);
+        placement.output = placement.clip = {0, 0, width, height};
+        if (chance(30)) {
+            placement.clip = {pick(0, width / 2), pick(0, height / 2), pick(1, width),
+                              pick(1, height)};
+        }
+        placement.fit_resize_buffer = stretched;
+        placement.border_width = pick(0, 2);
+        placement.visible = chance(90);
+        stage_.fixture.scene.place_window(window.id, placement);
+    }
+
+    bool toggle_menu(Window &window) {
+        if (window.menu) {
+            window.menu.reset();
+            return true;
+        }
+        window.menu = std::make_unique<Popup>();
+        const int x = pick(0, 15);
+        const std::uint32_t color = random_() & 0xffffff;
+        // Seaside may dismiss it right away.
+        (void)stage_.connection.open_popup(window.client, *window.menu, nullptr, 0, x, nullptr,
+                                           color);
+        return true;
+    }
+
+    bool change_something() {
+        auto &client = stage_.client;
+        auto *bar = any(bars_);
+        auto *window = any(windows_);
+        const int change = pick(0, 16);
+        if (change <= 1) {
+            return bars_.size() >= 6 || add_bar();
+        }
+        if (change <= 7) {
+            if (!bar) {
+                return true;
+            }
+            switch (change) {
+            case 2:
+                choose_blur(client, stage_.effects, bar->blur, bar->layer.surface, bar->picture);
+                wl_surface_commit(bar->layer.surface);
+                return true;
+            case 3:
+                move_bar(*bar);
+                wl_surface_commit(bar->layer.surface);
+                return true;
+            case 4:
+                return change_child(*bar);
+            case 5:
+                if (chance(60)) {
+                    std::erase_if(bars_, [&](const auto &entry) { return entry.get() == bar; });
+                }
+                return true;
+            default:
+                return draw(client, bar->layer.surface, bar->picture);
+            }
+        }
+        if (change == 8) {
+            return windows_.size() >= 3 || add_window();
+        }
+        if (change == 9) {
+            const int output = pick(0, 1);
+            return draw(client, stage_.backdrops[output]->surface, backdrops_[output]);
+        }
+        if (!window) {
+            return true;
+        }
+        switch (change) {
+        case 10:
+            choose_blur(window->client, window->effects, window->blur, window->client.surface,
+                        window->picture);
+            wl_surface_commit(window->client.surface);
+            return true;
+        case 11:
+            return toggle_menu(*window);
+        case 12:
+            if (chance(50)) {
+                window->menu.reset();
+                window->blur.reset();
+                window->client.destroy_window();
+                REQUIRE(stage_.connection.roundtrip(window->client));
+                std::erase_if(windows_, [&](const auto &entry) { return entry.get() == window; });
+            }
+            return true;
+        case 13:
+        case 14:
+            place(*window);
+            return true;
+        default:
+            return draw(window->client, window->client.surface, window->picture);
+        }
+    }
+
+    // Waits until everything the clients sent is on the monitors.
+    bool settle() {
+        for (int i = 0; i < 3; ++i) {
+            for (const auto &window : windows_) {
+                REQUIRE(stage_.connection.roundtrip(window->client));
+            }
+            REQUIRE(stage_.connection.roundtrip(stage_.client));
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (int calm = 0; calm < 3;) {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            REQUIRE(stage_.connection.pump(stage_.client));
+            const bool busy = std::ranges::any_of(stage_.screens, [](const auto &screen) {
+                return screen->output()->needs_frame || screen->output()->frame_pending;
+            });
+            calm = busy ? 0 : calm + 1;
+        }
+        return true;
+    }
+
+    std::vector<std::vector<std::uint32_t>> pictures() const {
+        std::vector<std::vector<std::uint32_t>> copies;
+        for (const auto &screen : stage_.screens) {
+            copies.push_back(screen->pixels());
+        }
+        return copies;
+    }
+
+    bool still_shows(const std::vector<std::vector<std::uint32_t>> &shown,
+                     const char *problem) const {
+        for (std::size_t i = 0; i < shown.size(); ++i) {
+            REQUIRE(same_picture(*stage_.screens[i], shown[i], problem));
+        }
+        return true;
+    }
+
+    std::mt19937 random_;
+    std::array<Output, 2> outputs_;
+    Stage stage_;
+    std::array<Picture, 2> backdrops_;
+    std::vector<std::unique_ptr<Bar>> bars_;
+    std::vector<std::unique_ptr<Window>> windows_;
+    std::uint64_t stacking_ = 10;
+};
+
 // Prints how long a frame takes on a big monitor while a window below a bar
 // keeps changing: without blur, with a plain region and with rounded corners.
 bool run_cost(const Fixture &fixture) {
@@ -1117,6 +1495,21 @@ int main(int argc, char **argv) {
         {"window-regions", [&] { return run(run_window_regions); }},
         {"edges", [&] { return run(run_edges); }},
         {"idle", [&] { return run(run_idle); }},
+        {"random",
+         [&] {
+             const char *chosen = std::getenv("SEASIDE_TEST_SEED");
+             const std::vector<unsigned> seeds =
+                 chosen ? std::vector<unsigned>{static_cast<unsigned>(std::atoi(chosen))}
+                        : std::vector<unsigned>{6, 15, 59, 73, 167};
+             return std::ranges::all_of(seeds, [&](unsigned seed) {
+                 const bool passed = run(
+                     [&](const Fixture &fixture) { return RandomDesktop(fixture, seed).run(); });
+                 if (!passed) {
+                     std::fprintf(stderr, "Failed with SEASIDE_TEST_SEED=%u\n", seed);
+                 }
+                 return passed;
+             });
+         }},
         {"explicit-sync", [&] { return run(run_explicit_sync); }},
         {"cost", [&] { return run(run_cost); }},
         {"transforms",
