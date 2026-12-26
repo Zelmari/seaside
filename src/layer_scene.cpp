@@ -30,6 +30,8 @@ struct seaside_layer_scene {
     seaside_layer_changed_fn changed;
     seaside_layer_hidden_fn hidden;
     void *data;
+    void (*arranged)(void *data);
+    void *arranged_data;
     struct layer_surface *selected;
     uint64_t arranges;
     bool overlays_over_fullscreen;
@@ -315,6 +317,7 @@ static void arrange_output(struct seaside_layer_scene *layers, struct layer_outp
     }
     // Without fullscreen every mapped layer is visible and the two areas match.
     output->work = output->fullscreen ? window_area(layers, output) : work;
+    layers->arranged(layers->arranged_data);
 }
 
 static bool same_area(struct seaside_scene_rect a, struct seaside_scene_rect b) {
@@ -476,12 +479,15 @@ static void shell_destroy(struct wl_listener *listener, void *data) noexcept {
 
 struct seaside_layer_scene *seaside_layer_scene_create(struct wl_display *display,
                                                        struct wlr_scene_tree *windows,
-                                                       struct wlr_scene_tree *drag_icons) {
+                                                       struct wlr_scene_tree *drag_icons,
+                                                       void (*arranged)(void *data), void *data) {
     struct seaside_layer_scene *layers =
         static_cast<seaside_layer_scene *>(calloc(1, sizeof(*layers)));
     if (!layers) {
         return nullptr;
     }
+    layers->arranged = arranged;
+    layers->arranged_data = data;
     layers->loop = wl_display_get_event_loop(display);
     wl_list_init(&layers->outputs);
     wl_list_init(&layers->surfaces);

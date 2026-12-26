@@ -3422,7 +3422,9 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
         wlr_xdg_toplevel_icon_manager_v1_create(display, 1);
     scene->tearing = wlr_tearing_control_manager_v1_create(display, 1);
     scene->content_type = wlr_content_type_manager_v1_create(display, 1);
-    scene->layers = seaside_layer_scene_create(display, scene->windows, scene->drag_icons);
+    scene->layers = seaside_layer_scene_create(
+        display, scene->windows, scene->drag_icons,
+        [](void *data) { blur_may_change(static_cast<seaside_scene_bridge *>(data)); }, scene);
     if (!scene->activation || !decoration_manager || !icon_manager || !scene->tearing ||
         !scene->content_type || !scene->layers) {
         seaside_layer_scene_destroy(scene->layers);

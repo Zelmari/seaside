@@ -880,6 +880,17 @@ bool run_idle(const Fixture &fixture) {
     REQUIRE(stage.connection.wait(client, [&] { return (tint() >> 16) < (tint() & 0xff); }));
     REQUIRE(stage.idle());
 
+    // A panel that appears there does the same.
+    Layer late;
+    late.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM,
+                ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 40, 32, -1);
+    REQUIRE(stage.show(late, solid(0xff000000 | red)));
+    REQUIRE(stage.connection.wait(client, [&] { return (tint() >> 16) > (tint() & 0xff); }));
+    REQUIRE(stage.idle());
+    late.destroy();
+    REQUIRE(stage.connection.wait(client, [&] { return (tint() >> 16) < (tint() & 0xff); }));
+    REQUIRE(stage.idle());
+
     // The same after the monitor refused a frame and its repetition.
     part8_reject_next_frame(screen.output(), 2);
     REQUIRE(stage.idle() && screen.output()->needs_frame);
