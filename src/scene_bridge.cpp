@@ -3271,6 +3271,16 @@ static void output_destroy(struct wl_listener *listener, void *data) noexcept {
     wlr_drm_syncobj_timeline_unref(output->composition_timeline);
     drop_front(output);
     wl_array_release(&output->frame_consumers);
+    // A window that a bar covered may have entered the output only now. If the
+    // output is being destroyed, it no longer notices that by itself.
+    wlr_scene_node_for_each_buffer(
+        &scene->scene->tree.node,
+        [](wlr_scene_buffer *buffer, int, int, void *handle) {
+            if (auto *surface = wlr_scene_surface_try_from_buffer(buffer)) {
+                wlr_surface_send_leave(surface->surface, static_cast<wlr_output *>(handle));
+            }
+        },
+        output->viewport->output);
     if (scene->appearance) {
         scene->appearance->viewport_changed(output->viewport->output, 0, 0);
     }

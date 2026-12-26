@@ -3247,10 +3247,13 @@ bool map_layer(Connection &connection, Client &client, Layer &layer, int width, 
            layer.height == height && connection.attach_layer(client, layer, color);
 }
 
+enum class Cover { window, layer, overlay };
+
 // A monitor is unplugged while something covers the wallpaper: a window, or an
-// older surface that goes first. As in a session, the desktop only learns of it
-// when the output is being destroyed. The wallpaper must not enter it again.
-template <bool window> bool run_unplug_with_hidden_layer(const Fixture &fixture) {
+// older surface that goes first. Or an overlay covers a window. As in a session,
+// the desktop only learns of it when the output is being destroyed. What was
+// covered must not enter it again.
+template <Cover kind> bool run_unplug_with_hidden_surface(const Fixture &fixture) {
     struct Unplug {
         seaside::Listener<Unplug> destroy;
         seaside::Desktop *desktop;
@@ -3271,21 +3274,29 @@ template <bool window> bool run_unplug_with_hidden_layer(const Fixture &fixture)
         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
     Layer cover, wallpaper;
-    if (window) {
-        REQUIRE(connection.open(client) && connection.attach(client, client.configured.width,
-                                                             client.configured.height, true, red));
+    const auto open_window = [&] {
+        return connection.open(client) && connection.attach(client, client.configured.width,
+                                                            client.configured.height, true, red);
+    };
+    if (kind == Cover::window) {
+        REQUIRE(open_window());
         REQUIRE(fixture.desktop.action(action(ActionKind::toggle_window_fullscreen)));
         REQUIRE(connection.wait(client, [&] { return client.configured.width == 160; }));
         REQUIRE(connection.attach_configured(client, red));
     } else {
-        cover.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, everywhere, 0, 0,
-                     -1);
+        const auto level = kind == Cover::overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
+                                                  : ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+        cover.create(client, client.outputs[0], level, everywhere, 0, 0, -1);
         REQUIRE(map_layer(connection, client, cover, 160, 90, red));
     }
     REQUIRE(wait_pixel(connection, client, output.get(), 80, 45, red));
-    wallpaper.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, everywhere, 0,
-                     0, -1);
-    REQUIRE(map_layer(connection, client, wallpaper, 160, 90, green));
+    if (kind == Cover::overlay) {
+        REQUIRE(open_window());
+    } else {
+        wallpaper.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
+                         everywhere, 0, 0, -1);
+        REQUIRE(map_layer(connection, client, wallpaper, 160, 90, green));
+    }
     REQUIRE(connection.roundtrip(client));
     output.reset();
     REQUIRE(connection.roundtrip(client));
@@ -9351,8 +9362,9 @@ int main(int argc, char **argv) {
         config.window.gaps_outer = 0;
         config.window.gaps_inner = 0;
         config.window.border_width = 0;
-        return run_fixture(config, run_unplug_with_hidden_layer<true>) &&
-                       run_fixture(config, run_unplug_with_hidden_layer<false>) &&
+        return run_fixture(config, run_unplug_with_hidden_surface<Cover::window>) &&
+                       run_fixture(config, run_unplug_with_hidden_surface<Cover::layer>) &&
+                       run_fixture(config, run_unplug_with_hidden_surface<Cover::overlay>) &&
                        run_fixture(config, run_layer_shell)
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
