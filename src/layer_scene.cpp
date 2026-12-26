@@ -704,6 +704,11 @@ static void popup_commit(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct layer_popup *popup = wl_container_of(listener, popup, commit);
     const struct wlr_seat *seat = popup->role->seat;
+    if (popup->menu && !seat) {
+        // The client hid the menu and may keep it for later.
+        popup->menu = false;
+        mark_changed(popup->layer);
+    }
     if (popup->role->base->initial_commit) {
         // Automation has a seat of its own and leaves the user's keyboard alone.
         popup->menu = seat && !seaside::AutomationSeatVisibility::private_global(seat->global);

@@ -3335,6 +3335,11 @@ bool run_layer_shell(const Fixture &fixture) {
         seat.click(100, 5);
         REQUIRE(connection.roundtrip(client) && !menu.dismissed &&
                 client.keyboard_surface == menu.surface);
+        // A hidden menu gives the keyboard back, even if the client keeps it.
+        wl_surface_attach(menu.surface, nullptr, 0, 0);
+        wl_surface_commit(menu.surface);
+        REQUIRE(connection.roundtrip(client));
+        REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == client.surface; }));
     }
     REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == client.surface; }));
     REQUIRE(desktop.keyboard_window() == id);
