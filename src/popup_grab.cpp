@@ -39,8 +39,8 @@ static void on_map(struct wl_listener *listener, void *data) noexcept {
     struct seaside_popup_focus *focus = wl_container_of(listener, focus, map);
     struct wlr_xdg_popup *popup = focus->role;
     if (!popup->seat || !popup->parent ||
-        owner_surface(popup->seat->keyboard_state.focused_surface) !=
-            owner_surface(popup->parent)) {
+        (!focus->from_unfocused && owner_surface(popup->seat->keyboard_state.focused_surface) !=
+                                       owner_surface(popup->parent))) {
         return;
     }
     struct wlr_xdg_popup_grab *grab;
@@ -58,7 +58,8 @@ static void on_unmap(struct wl_listener *listener, void *data) noexcept {
     struct seaside_popup_focus *focus = wl_container_of(listener, focus, unmap);
     struct wlr_xdg_popup *popup = focus->role;
     if (popup->seat && popup->seat->keyboard_state.focused_surface == popup->base->surface &&
-        popup->parent && popup->parent->mapped) {
+        popup->parent && popup->parent->mapped &&
+        (!focus->from_unfocused || wlr_xdg_popup_try_from_wlr_surface(popup->parent))) {
         enter(popup->seat, popup->parent);
     }
 }

@@ -1093,13 +1093,17 @@ bool run_lock_grabs(const Fixture &fixture) {
                 !test.watches[0]->last.contains(icon_color));
     }
 
-    // An app has a menu open, which holds the keyboard and the pointer.
-    REQUIRE(press_window());
-    Popup menu;
-    REQUIRE(connection.open_popup(window, menu, nullptr, window.button_serial, 0, nullptr, blue));
-    REQUIRE(wlr_seat_pointer_has_grab(server_seat));
-    release();
-    {
+    // An app has a menu open, which holds the keyboard and the pointer. Then a bar has.
+    Layer bar;
+    bar.create(window, window.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+               ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM, 40, 10, 0);
+    REQUIRE(map_layer(connection, window, bar, 40, 10, blue));
+    for (Layer *owner : {static_cast<Layer *>(nullptr), &bar}) {
+        REQUIRE(press_window());
+        Popup menu;
+        REQUIRE(connection.open_popup(window, menu, owner, window.button_serial, 0, nullptr, blue));
+        REQUIRE(wlr_seat_pointer_has_grab(server_seat));
+        release();
         LockScreen screen;
         REQUIRE(test.lock_with(screen));
         REQUIRE(connection.wait(window, [&] { return menu.dismissed; }));
@@ -1107,15 +1111,15 @@ bool run_lock_grabs(const Fixture &fixture) {
                 !wlr_seat_keyboard_has_grab(server_seat));
         // The app tries again from behind the lock.
         Popup hidden;
-        (void)connection.open_popup(window, hidden, nullptr, window.button_serial, 0, nullptr,
-                                    blue);
-        REQUIRE(connection.roundtrip(window));
+        (void)connection.open_popup(window, hidden, owner, window.button_serial, 0, nullptr, blue);
+        REQUIRE(connection.roundtrip(window) && window.keyboard_surface != hidden.surface);
         REQUIRE(!wlr_seat_pointer_has_grab(server_seat) &&
                 !wlr_seat_keyboard_has_grab(server_seat));
         seat.key(KEY_A);
         REQUIRE(connection.wait(screen.client, [&] { return screen.released.size() == 1; }));
         REQUIRE(unlock(screen));
     }
+    bar.destroy();
 
     // A game holds the pointer and hides the cursor.
     REQUIRE(press_window());
