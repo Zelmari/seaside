@@ -2360,10 +2360,19 @@ bool run_lock_random(const Fixture &fixture, unsigned seed, int steps) {
             break;
         case 10:
             if (has && chosen->lock) {
+                // It may still have to read that the session is locked.
+                for (int i = 0; i < 2 && test.lock->status().locked && !chosen->locked; ++i) {
+                    alive = alive && connection.roundtrip(chosen->client);
+                }
                 what = chosen->locked ? "unlock" : "early-unlock";
-                may_unlock = chosen->locked && !chosen->finished;
+                const auto told = static_cast<std::ptrdiff_t>(test.statuses.size());
+                may_unlock = chosen->locked;
                 chosen->unlock();
-                alive = connection.roundtrip(chosen->client);
+                alive = alive && connection.roundtrip(chosen->client);
+                // Or the session became locked right before the request arrived.
+                may_unlock |= std::ranges::any_of(test.statuses | std::views::drop(told),
+                                                  &seaside::SessionLock::Status::locked);
+                may_unlock = may_unlock && !chosen->finished;
             }
             break;
         case 11:
