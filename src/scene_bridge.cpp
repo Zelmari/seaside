@@ -1061,8 +1061,8 @@ static void damage_native_viewport(struct wlr_scene *scene, struct wlr_surface *
         !pixman_region32_not_empty(&surface->buffer_damage)) {
         return;
     }
-    // An integral crop can still sample its neighbor, and clipping can round
-    // its extent just below a whole texel. Use the scene's effective crop;
+    // Only a viewport can cut within a texel, and the scene's own damage can
+    // miss the last one then. Use the scene's effective crop;
     // damage_scene_crop skips empty and full-buffer sources.
     struct Context {
         wlr_scene *scene;
