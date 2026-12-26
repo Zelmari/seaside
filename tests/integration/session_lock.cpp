@@ -2527,8 +2527,8 @@ bool run_lock_random(const Fixture &fixture, unsigned seed, int steps) {
     return test.clean();
 }
 
-// An app drags something without offering data, opens a menu during the drag,
-// and closes behind the lock. wlroots stops Seaside if a listener is left over.
+// An app drags something without offering data and opens a menu during the drag.
+// wlroots stops Seaside if the drag is left over when the app closes.
 bool run_lock_drag_and_menu(const Fixture &fixture) {
     LockTest test(fixture);
     REQUIRE(test.start());
@@ -2537,23 +2537,49 @@ bool run_lock_drag_and_menu(const Fixture &fixture) {
     Client app;
     WindowId id{};
     REQUIRE(test.map(app, id, 40, red, "app") && test.shows(app, 0, red));
-    const auto geometry = test.desktop.windows().view(id).geometry;
-    seat.x = geometry.x + 20;
-    seat.y = geometry.y + 20;
-    part3_input_relative(seat.devices.get(), 1, 0, 1, 0);
-    app.button_serial = 0;
-    part3_input_button(seat.devices.get(), BTN_LEFT, true);
-    REQUIRE(connection.wait(app, [&] { return app.button_serial != 0; }));
-    const std::unique_ptr<wl_data_device, decltype(&wl_data_device_release)> device{
-        wl_data_device_manager_get_data_device(app.data_devices, app.seat), wl_data_device_release};
-    wl_data_device_start_drag(device.get(), nullptr, app.surface, nullptr, app.button_serial);
-    REQUIRE(connection.roundtrip(app) && part3_seat_has_drag(seat.input->seat()));
-    {
+    const auto drag_and_open_menu = [&](Client &client, WindowId window) {
+        const auto geometry = test.desktop.windows().view(window).geometry;
+        seat.x = geometry.x + 20;
+        seat.y = geometry.y + 20;
+        part3_input_relative(seat.devices.get(), 1, 0, 1, 0);
+        client.button_serial = 0;
+        part3_input_button(seat.devices.get(), BTN_LEFT, true);
+        REQUIRE(connection.wait(client, [&] { return client.button_serial != 0; }));
+        const std::unique_ptr<wl_data_device, decltype(&wl_data_device_release)> device{
+            wl_data_device_manager_get_data_device(client.data_devices, client.seat),
+            wl_data_device_release};
+        wl_data_device_start_drag(device.get(), nullptr, client.surface, nullptr,
+                                  client.button_serial);
+        REQUIRE(connection.roundtrip(client) && part3_seat_has_drag(seat.input->seat()));
         Popup menu;
-        (void)connection.open_popup(app, menu, nullptr, app.button_serial, 0, nullptr, blue);
+        (void)connection.open_popup(client, menu, nullptr, client.button_serial, 0, nullptr, blue);
+        REQUIRE(part3_seat_has_drag(seat.input->seat()));
+        return true;
+    };
+    // Letting go of the button ends the drag, and the next click arrives.
+    REQUIRE(drag_and_open_menu(app, id) && connection.roundtrip(app));
+    part3_input_button(seat.devices.get(), BTN_LEFT, false);
+    REQUIRE(connection.roundtrip(app) && !part3_seat_has_drag(seat.input->seat()));
+    const auto clicks = app.button_releases;
+    seat.click(seat.x, seat.y);
+    REQUIRE(connection.wait(app, [&] { return app.button_releases == clicks + 1; }));
+    // So does closing the window, or losing the app.
+    for (const bool crash : {false, true}) {
+        Client brief;
+        WindowId brief_id{};
+        REQUIRE(test.map(brief, brief_id, 200, green, "brief"));
+        REQUIRE(drag_and_open_menu(brief, brief_id));
+        if (crash) {
+            shutdown(wl_display_get_fd(brief.display), SHUT_RDWR);
+        } else {
+            brief.destroy_window();
+            REQUIRE(connection.roundtrip(brief));
+        }
+        REQUIRE(connection.wait(app, [&] { return !part3_seat_has_drag(seat.input->seat()); }));
+        part3_input_button(seat.devices.get(), BTN_LEFT, false);
     }
-    REQUIRE(connection.roundtrip(app));
 
+    REQUIRE(drag_and_open_menu(app, id) && connection.roundtrip(app));
     LockScreen screen;
     REQUIRE(test.lock_with(screen) && !part3_seat_has_drag(seat.input->seat()));
     part3_input_button(seat.devices.get(), BTN_LEFT, false);
