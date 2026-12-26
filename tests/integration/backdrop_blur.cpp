@@ -150,6 +150,21 @@ class Screen {
     unsigned frames_ = 0;
 };
 
+// True if a screen still shows the same. Otherwise tells where it doesn't.
+bool same_picture(const Screen &screen, const std::vector<std::uint32_t> &before,
+                  const char *problem) {
+    const auto &pixels = screen.pixels();
+    REQUIRE(pixels.size() == before.size());
+    const auto at = std::ranges::mismatch(before, pixels).in1 - before.begin();
+    if (at == std::ssize(pixels)) {
+        return true;
+    }
+    const int width = screen.output()->width;
+    std::fprintf(stderr, "%s at pixel %td,%td: %08x, not %08x\n", problem, at % width, at / width,
+                 before[at], pixels[at]);
+    return false;
+}
+
 // A client's side of ext_background_effect_v1.
 struct Effects {
     wl_registry *registry = nullptr;
@@ -599,20 +614,14 @@ bool run_thin_pieces(const Fixture &fixture, float scale, wl_output_transform tr
         const unsigned drawn = screen.frames();
         part3_output_damage_whole(output.get());
         REQUIRE(stage.connection.wait(client, [&] { return screen.frames() > drawn; }));
-        const auto [old, fresh] = std::ranges::mismatch(shown, screen.pixels());
-        if (old != shown.end()) {
-            const auto at = static_cast<int>(old - shown.begin()), width = screen.output()->width;
-            std::fprintf(stderr, "Old blur at pixel %d,%d: %06x instead of %06x\n", at % width,
-                         at / width, *old, *fresh);
-            return false;
-        }
+        REQUIRE(same_picture(screen, shown, "Old blur"));
     }
     ext_background_effect_surface_v1_destroy(blur);
     return true;
 }
 
 // At a fractional scale, surfaces end within a pixel. The pixels at their edges
-// must follow every change.
+// must follow every change, and must not get brighter with each.
 bool run_edges(const Fixture &fixture) {
     auto output = fixture.output();
     REQUIRE(output && part3_output_set_scale(output.get(), 1.5));
@@ -634,6 +643,29 @@ bool run_edges(const Fixture &fixture) {
     const auto striped = [](int, int y) { return 0xff000000 | (y == 9 ? green : red); };
     REQUIRE(paint_argb(client, cut.surface, 40, 40, striped, &row));
     REQUIRE(stage.connection.wait(client, [&] { return screen.at(5, 0) != red; }));
+
+    // A panel from pixel 70.5 to 87 is drawn from 71 on. Pixel 70 belongs to the
+    // see-through surface below.
+    auto &backdrop = *stage.backdrops[0];
+    REQUIRE(
+        paint_argb(client, backdrop.surface, backdrop.width, backdrop.height, solid(0x80008000)));
+    Layer panel;
+    panel.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, corner, 11, 40, -1);
+    zwlr_layer_surface_v1_set_margin(panel.role, 8, 0, 0, 47);
+    auto *opaque = wl_compositor_create_region(client.compositor);
+    wl_region_add(opaque, 0, 0, 11, 40);
+    wl_surface_set_opaque_region(panel.surface, opaque);
+    wl_region_destroy(opaque);
+    REQUIRE(stage.show(panel, solid(0xff000000 | blue)) && stage.idle());
+    const auto beside = [&] { return screen.pixels()[30 * screen.output()->width + 70]; };
+    REQUIRE((beside() & 0xffffff) == 0x008000);
+    const auto shown = screen.pixels();
+    for (int i = 0; i < 3; ++i) {
+        const unsigned drawn = screen.frames();
+        REQUIRE(paint_argb(client, panel.surface, 11, 40, solid(0xff000000 | blue)));
+        REQUIRE(stage.connection.wait(client, [&] { return screen.frames() > drawn; }));
+        REQUIRE(same_picture(screen, shown, "Drawn twice"));
+    }
     return true;
 }
 

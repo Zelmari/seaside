@@ -321,6 +321,36 @@
  
  	bool scanout = scanout_result == SCANOUT_SUCCESS;
  	if (scene_output->prev_scanout != scanout) {
+@@ -2557,18 +2586,19 @@
+ 			pixman_region32_intersect(&opaque, &opaque, &entry->node->visible);
+ 
+ 			pixman_region32_translate(&opaque, -scene_output->x, -scene_output->y);
+-			logical_to_buffer_coords(&opaque, &render_data, false);
+-			pixman_region32_subtract(&background, &background, &opaque);
++			// Nodes can end within a pixel and leave it to what is below.
++			// So round up what lies around them, and not the nodes.
++			if (!pixman_region32_empty(&opaque)) {
++				pixman_region32_inverse(&opaque, &opaque, &(pixman_box32_t){
++					.x1 = -1, .y1 = -1,
++					.x2 = render_data.logical.width + 1,
++					.y2 = render_data.logical.height + 1,
++				});
++				logical_to_buffer_coords(&opaque, &render_data, false);
++				pixman_region32_intersect(&background, &background, &opaque);
++			}
+ 			pixman_region32_fini(&opaque);
+ 		}
+-
+-		if (floor(render_data.scale) != render_data.scale) {
+-			wlr_region_expand(&background, &background, 1);
+-
+-			// reintersect with the damage because we never want to render
+-			// outside of the damage region
+-			pixman_region32_intersect(&background, &background, &render_data.damage);
+-		}
+ 	}
+ 
+ 	wlr_render_pass_add_rect(render_pass, &(struct wlr_render_rect_options){
 --- a/backend/libinput/switch.c
 +++ b/backend/libinput/switch.c
 @@ -37,6 +37,8 @@ static bool switch_type_from_libinput(enum libinput_switch type, enum wlr_switch
