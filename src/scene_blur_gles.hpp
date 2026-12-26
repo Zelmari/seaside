@@ -15,6 +15,8 @@ bool seaside_blur_waits_gles(wlr_renderer *renderer);
 // Waits until everything drawn so far is done. False if it can't tell. Does
 // nothing with another renderer.
 bool seaside_blur_finish_gles(wlr_renderer *renderer);
+// True if the processor does the drawing. No display waits for that.
+bool seaside_blur_uses_cpu_gles(wlr_renderer *renderer);
 #else
 inline bool seaside_blur_filter_gles(wlr_texture *, int, int, uint32_t *) {
     return false;
@@ -24,5 +26,8 @@ inline bool seaside_blur_waits_gles(wlr_renderer *) {
 }
 inline bool seaside_blur_finish_gles(wlr_renderer *) {
     return true;
+}
+inline bool seaside_blur_uses_cpu_gles(wlr_renderer *) {
+    return false;
 }
 #endif

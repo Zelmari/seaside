@@ -3074,10 +3074,12 @@ static bool commit_frame(struct scene_output *view) {
             built = fence_implicit_output(&state);
         }
     }
-    if (built && locked && state.buffer && !state.wait_timeline) {
-        // Until its drawing is done, the buffer can still hold an old picture
-        // of the desktop, and not every driver waits for that by itself.
-        built = seaside_blur_finish_gles(output->renderer);
+    if (built && state.buffer && !scanout && !state.wait_timeline &&
+        (locked || seaside_blur_uses_cpu_gles(output->renderer))) {
+        // Until its drawing is done, the buffer still holds an old picture. A
+        // virtual display would keep that one until the next frame. While
+        // locked it could be the desktop, so don't rely on any driver there.
+        built = seaside_blur_finish_gles(output->renderer) || !locked;
     }
     // An undamaged frame shows nothing new, so tearing it gains nothing.
     const bool damaged =

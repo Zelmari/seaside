@@ -31,6 +31,8 @@ bool __real_wlr_scene_output_build_state(wlr_scene_output *output, wlr_output_st
 
 bool finish_drawing(wlr_renderer *renderer) asm(
     "__wrap__Z24seaside_blur_finish_glesP12wlr_renderer");
+bool processor_drawing(wlr_renderer *renderer) asm(
+    "__wrap__Z26seaside_blur_uses_cpu_glesP12wlr_renderer");
 
 namespace {
 
@@ -54,6 +56,8 @@ bool abandoned_color(std::uint32_t rgb) {
 // takes it out.
 std::set<const wlr_buffer *> finished;
 const wlr_buffer *last_drawn = nullptr;
+// Pretends that the processor runs OpenGL. Then every frame must wait.
+bool processor_draws = false;
 
 } // namespace
 
@@ -61,6 +65,10 @@ bool finish_drawing(wlr_renderer *) {
     // These tests draw without OpenGL, which is done at once.
     finished.insert(last_drawn);
     return true;
+}
+
+bool processor_drawing(wlr_renderer *) {
+    return processor_draws;
 }
 
 bool __wrap_wlr_scene_output_build_state(wlr_scene_output *output, wlr_output_state *state,
@@ -136,7 +144,7 @@ struct Watch {
         // A finished picture may be shown again. wlroots clears the buffers of
         // a monitor that is being switched on by itself.
         if (!finished.contains(buffer) && !(event.state->committed & WLR_OUTPUT_STATE_ENABLED) &&
-            armed) {
+            (armed || (processor_draws && !client))) {
             ++leaks;
             print("Frame shown before it was drawn");
         }
@@ -604,9 +612,14 @@ bool run_lock_and_unlock(const Fixture &fixture) {
     // The session can be locked again, by the same program or another one.
     LockScreen again;
     REQUIRE(test.lock_with(again));
+    processor_draws = true;
     again.unlock();
     REQUIRE(connection.wait(second, [&] { return !test.lock->active(); }));
     REQUIRE(test.shows(second, 0, wallpaper_color));
+    for (const auto color : {red, green, blue}) {
+        REQUIRE(connection.repaint_surface(first, 100, 60, color));
+        REQUIRE(test.shows(second, 1, color));
+    }
     return test.clean();
 }
 

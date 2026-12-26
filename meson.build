@@ -1338,6 +1338,7 @@ session_lock_test = executable(
               '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
               '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip', '-Wl,--wrap=wlr_scene_rect_create',
               '-Wl,--wrap=_Z24seaside_blur_finish_glesP12wlr_renderer',
+              '-Wl,--wrap=_Z26seaside_blur_uses_cpu_glesP12wlr_renderer',
               '-Wl,--wrap=wlr_scene_output_build_state'],
   link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
               automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
