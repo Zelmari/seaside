@@ -877,7 +877,8 @@ If you write a bar:
   that text stays readable. Your region is remembered in the meantime.
 - **Keep the shape simple.** Seaside draws every rectangle of the region
   separately and ignores a region of more than 4096.
-- **Windows** that set no region get blur wherever they are see-through.
+- **Windows** that set no region get blur wherever they are see-through. Set an
+  empty region if you want none.
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks). Seaside offers the protocol only when it
   draws with OpenGL ES, which it does with a working graphics driver.

@@ -15,31 +15,45 @@ extern "C" {
 namespace seaside {
 namespace {
 
+struct BlurRegion {
+    pixman_region32_t area;
+    bool set;
+};
+
 // Outlives its protocol object, because destroying that takes effect with the
 // next commit like any other change.
 struct SurfaceEffect {
     wlr_addon addon{};
     wlr_surface_synced synced{};
-    pixman_region32_t pending{}, current{};
+    BlurRegion pending{}, current{};
     wl_resource *resource = nullptr;
 };
 
 void init_region(void *state) {
-    pixman_region32_init(static_cast<pixman_region32_t *>(state));
+    auto &region = *static_cast<BlurRegion *>(state);
+    pixman_region32_init(&region.area);
+    region.set = false;
 }
 
 void finish_region(void *state) {
-    pixman_region32_fini(static_cast<pixman_region32_t *>(state));
+    pixman_region32_fini(&static_cast<BlurRegion *>(state)->area);
 }
 
 // The pending region stays: it applies until the client sets another one.
 void move_region(void *target, void *source) {
-    pixman_region32_copy(static_cast<pixman_region32_t *>(target),
-                         static_cast<pixman_region32_t *>(source));
+    auto &to = *static_cast<BlurRegion *>(target);
+    const auto &from = *static_cast<const BlurRegion *>(source);
+    pixman_region32_copy(&to.area, &from.area);
+    to.set = from.set;
+}
+
+void clear_region(BlurRegion &region) {
+    pixman_region32_clear(&region.area);
+    region.set = false;
 }
 
 constexpr wlr_surface_synced_impl region_impl{
-    .state_size = sizeof(pixman_region32_t),
+    .state_size = sizeof(BlurRegion),
     .init_state = init_region,
     .finish_state = finish_region,
     .move_state = move_region,
@@ -97,16 +111,17 @@ void set_blur_region(wl_client *, wl_resource *resource, wl_resource *region) {
         return;
     }
     if (region) {
-        pixman_region32_copy(&effect->pending, wlr_region_from_resource(region));
+        pixman_region32_copy(&effect->pending.area, wlr_region_from_resource(region));
+        effect->pending.set = true;
     } else {
-        pixman_region32_clear(&effect->pending);
+        clear_region(effect->pending);
     }
 }
 
 void effect_destroyed(wl_resource *resource) {
     if (auto *effect = static_cast<SurfaceEffect *>(wl_resource_get_user_data(resource))) {
         effect->resource = nullptr;
-        pixman_region32_clear(&effect->pending);
+        clear_region(effect->pending);
     }
 }
 
@@ -232,7 +247,7 @@ void BackgroundEffect::set_blur(bool available) noexcept {
 
 const pixman_region32_t *background_blur_region(const wlr_surface *surface) noexcept {
     const auto *effect = find_effect(surface);
-    return effect && pixman_region32_not_empty(&effect->current) ? &effect->current : nullptr;
+    return effect && effect->current.set ? &effect->current.area : nullptr;
 }
 
 } // namespace seaside
