@@ -8,9 +8,12 @@ struct wlr_scene_buffer;
 struct wlr_xdg_popup;
 struct seaside_layer_scene;
 
+// Calls arranged after it shows, hides or moves layers. That can be later than
+// the commit that asked for it.
 struct seaside_layer_scene *seaside_layer_scene_create(struct wl_display *display,
                                                        struct wlr_scene_tree *windows,
-                                                       struct wlr_scene_tree *drag_icons);
+                                                       struct wlr_scene_tree *drag_icons,
+                                                       void (*arranged)(void *data), void *data);
 void seaside_layer_scene_destroy(struct seaside_layer_scene *layers);
 void seaside_layer_scene_set_handler(struct seaside_layer_scene *layers,
                                      seaside_layer_output_fn focused_output,

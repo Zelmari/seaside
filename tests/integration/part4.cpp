@@ -21,6 +21,7 @@
 #include "test_directory.hpp"
 #include "tty_input.hpp"
 #include "viewporter-client-protocol.h"
+#include "wayland_listener.hpp"
 #include "window_list.hpp"
 #include "window_screenshot.hpp"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
@@ -3246,6 +3247,63 @@ bool map_layer(Connection &connection, Client &client, Layer &layer, int width, 
            layer.height == height && connection.attach_layer(client, layer, color);
 }
 
+enum class Cover { window, layer, overlay };
+
+// A monitor is unplugged while something covers the wallpaper: a window, or an
+// older surface that goes first. Or an overlay covers a window. As in a session,
+// the desktop only learns of it when the output is being destroyed. What was
+// covered must not enter it again.
+template <Cover kind> bool run_unplug_with_hidden_surface(const Fixture &fixture) {
+    struct Unplug {
+        seaside::Listener<Unplug> destroy;
+        seaside::Desktop *desktop;
+    } unplug{{}, &fixture.desktop};
+    auto output = fixture.output();
+    auto *handle = part3_output_handle(output.get());
+    REQUIRE(handle);
+    unplug.destroy.connect(handle->events.destroy, unplug, [](wl_listener *listener, void *data) {
+        auto &owner = seaside::Listener<Unplug>::from(listener);
+        wl_list_remove(&listener->link);
+        owner.desktop->remove_output(static_cast<wlr_output *>(data));
+    });
+    REQUIRE(fixture.desktop.add_output(handle, "main", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && client.layers && client.outputs[0]);
+    constexpr auto everywhere =
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    Layer cover, wallpaper;
+    const auto open_window = [&] {
+        return connection.open(client) && connection.attach(client, client.configured.width,
+                                                            client.configured.height, true, red);
+    };
+    if (kind == Cover::window) {
+        REQUIRE(open_window());
+        REQUIRE(fixture.desktop.action(action(ActionKind::toggle_window_fullscreen)));
+        REQUIRE(connection.wait(client, [&] { return client.configured.width == 160; }));
+        REQUIRE(connection.attach_configured(client, red));
+    } else {
+        const auto level = kind == Cover::overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
+                                                  : ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+        cover.create(client, client.outputs[0], level, everywhere, 0, 0, -1);
+        REQUIRE(map_layer(connection, client, cover, 160, 90, red));
+    }
+    REQUIRE(wait_pixel(connection, client, output.get(), 80, 45, red));
+    if (kind == Cover::overlay) {
+        REQUIRE(open_window());
+    } else {
+        wallpaper.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
+                         everywhere, 0, 0, -1);
+        REQUIRE(map_layer(connection, client, wallpaper, 160, 90, green));
+    }
+    REQUIRE(connection.roundtrip(client));
+    output.reset();
+    REQUIRE(connection.roundtrip(client));
+    REQUIRE(!fixture.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
+}
+
 bool run_layer_shell(const Fixture &fixture) {
     auto &desktop = fixture.desktop;
     auto &scene = fixture.scene;
@@ -4557,17 +4615,20 @@ bool run_native_crop_edges(const Fixture &fixture) {
     struct Edge {
         int width, destination, visible, column;
         unsigned max_damage;
+        bool source = true;
     };
     // First damage a column just outside the crop, then the last column
-    // inside a crop. The final full-buffer source is an uncropped control.
-    for (auto [width, destination, visible, column, max_damage] :
-         {Edge{2, 160, 80, 1, 80 * 7}, Edge{300, 0, 79, 78, 3 * 7}, Edge{79, 0, 79, 78, 3}}) {
+    // inside a crop, also without any viewport. The final full-buffer source
+    // is an uncropped control.
+    for (auto [width, destination, visible, column, max_damage, source] :
+         {Edge{2, 160, 80, 1, 80 * 7}, Edge{300, 0, 79, 78, 3 * 7}, Edge{300, 0, 79, 78, 3, false},
+          Edge{79, 0, 79, 78, 3}}) {
         Client client;
         REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
         auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
         if (destination) {
             wp_viewport_set_destination(viewport, destination, 32);
-        } else {
+        } else if (source) {
             wp_viewport_set_source(viewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(32));
         }
         REQUIRE(connection.attach(client, width, 32, true, green));
@@ -4613,6 +4674,33 @@ bool run_native_crop_edges(const Fixture &fixture) {
         REQUIRE(wait_pixel(connection, client, output.get(), visible, 22, 0));
         wp_viewport_destroy(viewport);
     }
+    return true;
+}
+
+// The software renderer rounds a crop to whole pixels, here to one past the
+// buffer. The last pixel is repeated there, as OpenGL does.
+bool run_rounded_crop(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
+    auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+    wp_viewport_set_source(viewport, wl_fixed_from_double(10.5), 0, wl_fixed_from_double(9.5),
+                           wl_fixed_from_int(32));
+    wp_viewport_set_destination(viewport, 10, 32);
+    REQUIRE(connection.attach(client, 20, 32, true, green));
+    const auto id = fixture.desktop.windows().focused_window().value_or(0);
+    REQUIRE(id);
+    seaside_scene_window_placement placement{};
+    placement.geometry = {0, 10, 10, 32};
+    placement.output = placement.clip = {0, 0, 160, 90};
+    placement.visible = true;
+    fixture.scene.place_window(id, placement);
+    REQUIRE(wait_pixel(connection, client, output.get(), 8, 22, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), 9, 22, green));
+    wp_viewport_destroy(viewport);
     return true;
 }
 
@@ -9353,7 +9441,12 @@ int main(int argc, char **argv) {
         config.window.gaps_outer = 0;
         config.window.gaps_inner = 0;
         config.window.border_width = 0;
-        return run_fixture(config, run_layer_shell) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_fixture(config, run_unplug_with_hidden_surface<Cover::window>) &&
+                       run_fixture(config, run_unplug_with_hidden_surface<Cover::layer>) &&
+                       run_fixture(config, run_unplug_with_hidden_surface<Cover::overlay>) &&
+                       run_fixture(config, run_layer_shell)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "overlays-over-fullscreen") {
         config.window.tiling = false;
@@ -9408,6 +9501,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && scenario == "native-viewport") {
         config.window.tiling = false;
         return run_fixture(config, run_native_crop_edges, false, SceneSetup::tty_order) &&
+                       run_fixture(config, run_rounded_crop, false, SceneSetup::tty_order) &&
                        run_viewport_checks(config, false, SceneSetup::tty_order) &&
                        run_fixture(config, run_fractional_viewport<true>, false,
                                    SceneSetup::watch_after_map)
