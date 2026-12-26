@@ -30,7 +30,7 @@ class BackgroundEffect final {
 };
 
 // Where the surface wants blur, in its own coordinates and not yet cut to its
-// size. Null when it wants none.
+// size. Null if it never said, which differs from an empty region.
 const pixman_region32_t *background_blur_region(const wlr_surface *surface) noexcept;
 
 } // namespace seaside

@@ -2540,6 +2540,19 @@ static void collect_blur_requests(wlr_scene_node *node, pixman_region32_t *area)
     pixman_region32_fini(&shown);
 }
 
+// Whether the client decides about blur itself. Its choice counts even where
+// nothing of it is on the screen.
+static bool chooses_blur(const scene_view *view) {
+    bool chosen = false;
+    wlr_surface_for_each_surface(
+        view->toplevel->base->surface,
+        [](wlr_surface *surface, int, int, void *data) noexcept {
+            *static_cast<bool *>(data) |= seaside::background_blur_region(surface) != nullptr;
+        },
+        &chosen);
+    return chosen;
+}
+
 // Where to blur behind a window, bar or menu, in layout coordinates.
 static void collect_blur_area(const seaside_blur_host &host, pixman_region32_t *area) {
     const auto *view = static_cast<const scene_view *>(host.window);
@@ -2548,7 +2561,7 @@ static void collect_blur_area(const seaside_blur_host &host, pixman_region32_t *
         return;
     }
     collect_blur_requests(&host.content->node, area);
-    if (view && !pixman_region32_not_empty(area)) {
+    if (view && !pixman_region32_not_empty(area) && !chooses_blur(view)) {
         // A window that doesn't choose gets blur wherever it is see-through.
         // Its shadow and invisible resize edges lie outside this box.
         const struct wlr_box window = window_box(view);

@@ -207,7 +207,7 @@ wlr_surface *server_surface(const Fixture &fixture, wl_surface *surface) {
     return resource ? wlr_surface_from_resource(resource) : nullptr;
 }
 
-// Empty when the surface asks for no blur.
+// Empty when the surface asks for no blur or never set a region.
 WindowRect blur_extents(const wlr_surface *surface) {
     const auto *region = seaside::background_blur_region(surface);
     if (!region) {
@@ -911,9 +911,39 @@ bool run_window_regions(const Fixture &fixture) {
     REQUIRE(stage.expect_blur(screen, {{16, 24, 10, 20}, {46, 54, 10, 10}}));
     REQUIRE(place(stage, id, {16, 8, 80, 60}, true));
     REQUIRE(stage.expect_blur(screen, {{16, 8, 20, 30}, {76, 53, 20, 15}}));
-    ext_background_effect_surface_v1_destroy(blur);
+
+    // It can also ask for no blur at all, or for blur where nothing is.
+    const auto choose = [&](std::initializer_list<WindowRect> boxes) {
+        set_blur_region(client, blur, boxes);
+        wl_surface_commit(client.surface);
+    };
+    choose({});
+    REQUIRE(stage.expect_blur(screen, {}) && stage.idle());
+    ext_background_effect_surface_v1_set_blur_region(blur, nullptr);
     wl_surface_commit(client.surface);
     REQUIRE(stage.expect_blur(screen, {{16, 8, 80, 60}}));
+    choose({{100, 100, 5, 5}});
+    REQUIRE(stage.expect_blur(screen, {}));
+    choose({{0, 0, 10, 40}});
+    REQUIRE(place(stage, id, {-8, 24, 40, 40}) && stage.expect_blur(screen, {{0, 24, 2, 40}}));
+    REQUIRE(place(stage, id, {-16, 24, 40, 40}) && stage.expect_blur(screen, {}));
+    ext_background_effect_surface_v1_destroy(blur);
+    wl_surface_commit(client.surface);
+    REQUIRE(stage.expect_blur(screen, {{0, 24, 24, 40}}));
+
+    // The choice of a subsurface counts for the window.
+    Subsurface child;
+    child.surface = wl_compositor_create_surface(client.compositor);
+    child.role =
+        wl_subcompositor_get_subsurface(client.subcompositor, child.surface, client.surface);
+    auto *child_blur = stage.blur(child.surface, {});
+    REQUIRE(paint_argb(client, child.surface, 8, 8, solid(0)));
+    wl_surface_commit(client.surface);
+    REQUIRE(stage.expect_blur(screen, {}));
+    ext_background_effect_surface_v1_destroy(child_blur);
+    wl_surface_commit(child.surface);
+    wl_surface_commit(client.surface);
+    REQUIRE(stage.expect_blur(screen, {{0, 24, 24, 40}}));
     return true;
 }
 
