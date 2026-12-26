@@ -230,11 +230,22 @@ static uint32_t rgb(const uint32_t pixels[WIDTH * HEIGHT], int x, int y) {
     return pixels[y * WIDTH + x] & UINT32_C(0xffffff);
 }
 
+static bool update_blur(seaside_scene_blur **blur, wlr_scene_tree *stack, wlr_scene_tree *window,
+                        wlr_scene_tree *content, wlr_output *output, const wlr_box &geometry,
+                        double strength) {
+    pixman_region32_t everywhere;
+    pixman_region32_init_rect(&everywhere, geometry.x, geometry.y, geometry.width, geometry.height);
+    const bool applied = seaside_scene_blur_update(
+        blur, {stack, window, content, &everywhere, output, geometry, strength, 2});
+    pixman_region32_fini(&everywhere);
+    return applied;
+}
+
 static void expect_update(seaside_scene_blur **blur, wlr_scene_tree *stack, wlr_scene_tree *window,
                           wlr_scene_tree *content, wlr_output *output, const wlr_box &geometry,
                           bool miss) {
     const auto before_alloc = allocations, before_read = reads;
-    CHECK(seaside_scene_blur_update(blur, stack, window, content, output, &geometry, 1, 2));
+    CHECK(update_blur(blur, stack, window, content, output, geometry, 1));
     CHECK(allocations - before_alloc == (miss ? 1 : 0));
     CHECK(reads - before_read == (miss ? 1 : 0));
 }
@@ -334,8 +345,7 @@ int main(void) {
     explicit_surface = wlr_scene_surface_try_from_buffer(lower.node)->surface;
     auto expect_decline = [&] {
         const int before_alloc = allocations, before_read = reads;
-        CHECK(!seaside_scene_blur_update(&blur, &scene->tree, window, content, output, &geometry, 1,
-                                         2));
+        CHECK(!update_blur(&blur, &scene->tree, window, content, output, geometry, 1));
         CHECK(allocations == before_alloc && reads == before_read);
     };
     expect_decline();
@@ -354,24 +364,22 @@ int main(void) {
         wlr_scene_rect_create(&scene->tree, GLASS_WIDTH, GLASS_HEIGHT, green);
     CHECK(cover);
     wlr_scene_node_set_position(&cover->node, 40, 20);
-    CHECK(
-        !seaside_scene_blur_update(&blur, &scene->tree, window, content, output, &geometry, 1, 2));
+    CHECK(!update_blur(&blur, &scene->tree, window, content, output, geometry, 1));
     read_output(viewport, pixels);
     CHECK(rgb(pixels, 76, 50) == UINT32_C(0x00ff00));
     wlr_scene_node_destroy(&cover->node);
 
     wlr_scene_rect_set_color(left, green);
-    CHECK(seaside_scene_blur_update(&blur, &scene->tree, window, content, output, &geometry, 1, 2));
+    CHECK(update_blur(&blur, &scene->tree, window, content, output, geometry, 1));
     read_output(viewport, pixels);
     const uint32_t refreshed = rgb(pixels, 76, 50);
     CHECK((refreshed & UINT32_C(0xff0000)) == 0 && (refreshed & 0xff) > 20);
     wlr_scene_node_set_position(&window->node, 80, 20);
-    CHECK(seaside_scene_blur_update(&blur, &scene->tree, window, content, output, &geometry, 1, 2));
+    CHECK(update_blur(&blur, &scene->tree, window, content, output, geometry, 1));
     read_output(viewport, pixels);
     CHECK(rgb(pixels, 76, 50) == UINT32_C(0x00ff00));
     wlr_scene_node_set_position(&window->node, 40, 20);
-    CHECK(
-        !seaside_scene_blur_update(&blur, &scene->tree, window, content, output, &geometry, 0, 2));
+    CHECK(!update_blur(&blur, &scene->tree, window, content, output, geometry, 0));
     read_output(viewport, pixels);
     CHECK((rgb(pixels, 76, 50) & 0xff) == 0);
 
