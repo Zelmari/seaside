@@ -1730,11 +1730,14 @@ bool run_lock_scanout(const Fixture &fixture) {
         return std::string_view(fixture.scene.render_status(monitor).presentation_mode);
     };
     const auto draw_until_scanout = [&] {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (mode() != "scanout" && std::chrono::steady_clock::now() < deadline) {
+        // The mode is that of the last frame on the monitor. That can still be
+        // an older one, such as the bare wallpaper.
+        const auto shown = [&] { return mode() == "scanout" && test.watches[0]->only(green); };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!shown() && std::chrono::steady_clock::now() < deadline) {
             REQUIRE(connection.attach_configured(game, green));
         }
-        return mode() == "scanout" && test.watches[0]->only(green);
+        return shown();
     };
     REQUIRE(draw_until_scanout());
     for (int round = 0; round < 3; ++round) {
