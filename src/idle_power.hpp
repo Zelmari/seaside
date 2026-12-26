@@ -38,6 +38,9 @@ class IdlePower {
     void set_seat(wlr_seat *seat) noexcept { seat_ = seat; }
     bool add(wlr_output *output) noexcept;
     void remove(wlr_output *output) noexcept;
+    // Something else switched this display off and could not wake it. Keeps
+    // trying as for any display that should be on.
+    void left_off(wlr_output *output) noexcept;
     void set_timeout(std::chrono::minutes timeout) noexcept;
     void set_active(bool active) noexcept;
     void visibility_changed() noexcept;

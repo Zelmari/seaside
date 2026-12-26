@@ -368,7 +368,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
              .blank =
                  [this](wlr_output *output) {
                      const bool dark = drm_.set_output_power(output, false);
-                     return dark && (drm_.set_output_power(output, true), true);
+                     if (dark && !drm_.set_output_power(output, true)) {
+                         idle_->left_off(output);
+                     }
+                     return dark;
                  },
              .pointer =
                  [this] {

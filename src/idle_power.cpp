@@ -169,6 +169,14 @@ void IdlePower::remove(wlr_output *output) noexcept {
     visibility_changed();
 }
 
+void IdlePower::left_off(wlr_output *output) noexcept {
+    if (const auto found = outputs_.find(output); found != outputs_.end()) {
+        found->second = {.retry = {}, .sleeping = true};
+        activity_needs_scan_ = true;
+        visibility_changed();
+    }
+}
+
 void IdlePower::set_timeout(std::chrono::minutes timeout) noexcept {
     if (timeout_ != timeout) {
         timeout_ = timeout;
