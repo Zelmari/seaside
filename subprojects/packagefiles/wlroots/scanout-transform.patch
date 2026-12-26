@@ -190,7 +190,59 @@
  
 --- a/types/scene/wlr_scene.c
 +++ b/types/scene/wlr_scene.c
-@@ -2010,14 +2010,6 @@
+@@ -893,6 +893,29 @@
+ 	return scene_buffer;
+ }
+ 
++static void expand_region_xy(pixman_region32_t *region, int dist_x, int dist_y) {
++	if (dist_x == dist_y) {
++		wlr_region_expand(region, region, dist_x);
++		return;
++	}
++
++	int nrects;
++	const pixman_box32_t *rects = pixman_region32_rectangles(region, &nrects);
++	pixman_box32_t *expanded = malloc(nrects * sizeof(expanded[0]));
++	if (expanded == NULL) {
++		return;
++	}
++	for (int i = 0; i < nrects; i++) {
++		expanded[i] = (pixman_box32_t){
++			.x1 = rects[i].x1 - dist_x, .y1 = rects[i].y1 - dist_y,
++			.x2 = rects[i].x2 + dist_x, .y2 = rects[i].y2 + dist_y,
++		};
++	}
++	pixman_region32_fini(region);
++	pixman_region32_init_rects(region, expanded, nrects);
++	free(expanded);
++}
++
+ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buffer,
+ 		struct wlr_buffer *buffer, const struct wlr_scene_buffer_set_buffer_options *options) {
+ 	const struct wlr_scene_buffer_set_buffer_options default_options = {0};
+@@ -992,8 +1015,9 @@
+ 	pixman_region32_init(&trans_damage);
+ 	wlr_region_transform(&trans_damage, damage,
+ 		scene_buffer->transform, buffer->width, buffer->height);
++	// Scaling blends the pixels next to a crop into its edge
+ 	pixman_region32_intersect_rect(&trans_damage, &trans_damage,
+-		box.x, box.y, box.width, box.height);
++		(int)box.x - 1, (int)box.y - 1, (int)box.width + 2, (int)box.height + 2);
+ 	pixman_region32_translate(&trans_damage, -box.x, -box.y);
+ 
+ 	struct wlr_scene *scene = scene_node_get_root(&scene_buffer->node);
+@@ -1022,9 +1046,7 @@
+ 			(int)ceilf(output_scale_x / 2.0f) : 0;
+ 		int dist_y = floor(buffer_scale_y) != buffer_scale_y ?
+ 			(int)ceilf(output_scale_y / 2.0f) : 0;
+-		// TODO: expand with per-axis distances
+-		wlr_region_expand(&output_damage, &output_damage,
+-			dist_x >= dist_y ? dist_x : dist_y);
++		expand_region_xy(&output_damage, dist_x, dist_y);
+ 
+ 		pixman_region32_t cull_region;
+ 		pixman_region32_init(&cull_region);
+@@ -2010,14 +2032,6 @@
  		return;
  	}
  
@@ -205,7 +257,7 @@
  	wlr_linux_dmabuf_v1_set_surface_feedback(scene->linux_dmabuf_v1,
  		surface->surface, &feedback);
  
-@@ -2060,7 +2052,8 @@
+@@ -2060,7 +2074,8 @@
  
  static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
  		struct render_list_entry *entry, struct wlr_output_state *state,
@@ -215,7 +267,7 @@
  	struct wlr_scene_output *scene_output = data->output;
  	struct wlr_scene_node *node = entry->node;
  
-@@ -2097,10 +2090,6 @@
+@@ -2097,10 +2112,6 @@
  		.height = default_height,
  	};
  
@@ -226,7 +278,7 @@
  	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
  	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
  		return SCANOUT_INELIGIBLE;
-@@ -2112,6 +2101,19 @@
+@@ -2112,6 +2123,19 @@
  			buffer->color_range == WLR_COLOR_RANGE_FULL;
  
  	if (!(is_color_repr_none || is_color_repr_identity_full)) {
@@ -246,7 +298,7 @@
  		return SCANOUT_INELIGIBLE;
  	}
  
-@@ -2443,9 +2445,11 @@
+@@ -2443,9 +2467,11 @@
  	// - There are no color transforms that need to be applied
  	// - Damage highlight debugging is not enabled
  	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
@@ -259,7 +311,7 @@
  	}
  
  	if (scanout_result == SCANOUT_INELIGIBLE) {
-@@ -2458,6 +2462,9 @@
+@@ -2458,6 +2484,9 @@
  		// scanout dmabuf feedback
  		scene_output->dmabuf_feedback_debounce++;
  	}

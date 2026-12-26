@@ -32,8 +32,10 @@ std::uint32_t checkers(int x, int y) {
     return (x / 8 + y / 8) % 2 ? 0xffffffff : 0xff000000;
 }
 
-// Fills a surface with premultiplied ARGB colours and commits it.
-bool paint_argb(Client &client, wl_surface *surface, int width, int height, const Paint &paint) {
+// Fills a surface with premultiplied ARGB colours and commits it. If only a
+// part of it changed, the damage says so.
+bool paint_argb(Client &client, wl_surface *surface, int width, int height, const Paint &paint,
+                const WindowRect *damage = nullptr) {
     const int stride = width * 4, length = stride * height;
     const seaside::StorageFd file(memfd_create("blur-client", MFD_CLOEXEC));
     if (file.get() < 0 || ftruncate(file.get(), length) != 0) {
@@ -54,7 +56,8 @@ bool paint_argb(Client &client, wl_surface *surface, int width, int height, cons
         wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     wl_surface_attach(surface, buffer, 0, 0);
-    wl_surface_damage_buffer(surface, 0, 0, width, height);
+    const WindowRect changed = damage ? *damage : WindowRect{0, 0, width, height};
+    wl_surface_damage_buffer(surface, changed.x, changed.y, changed.width, changed.height);
     wl_surface_commit(surface);
     wl_buffer_destroy(buffer);
     return true;
@@ -608,6 +611,32 @@ bool run_thin_pieces(const Fixture &fixture, float scale, wl_output_transform tr
     return true;
 }
 
+// At a fractional scale, surfaces end within a pixel. The pixels at their edges
+// must follow every change.
+bool run_edges(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output && part3_output_set_scale(output.get(), 1.5));
+    Stage stage(fixture);
+    REQUIRE(stage.start({output.get()}));
+    fixture.scene.set_blur(false, 1, 2);
+    auto &screen = *stage.screens[0];
+    auto &client = stage.client;
+    constexpr std::uint32_t corner =
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+
+    // The monitor cuts off ten rows. The last of them blends into the next one.
+    Layer cut;
+    cut.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, corner, 40, 40, -1);
+    zwlr_layer_surface_v1_set_margin(cut.role, -10, 0, 0, 0);
+    REQUIRE(stage.show(cut, solid(0xff000000 | red)));
+    REQUIRE(stage.connection.wait(client, [&] { return screen.at(5, 0) == red; }));
+    const WindowRect row{0, 9, 40, 1};
+    const auto striped = [](int, int y) { return 0xff000000 | (y == 9 ? green : red); };
+    REQUIRE(paint_argb(client, cut.surface, 40, 40, striped, &row));
+    REQUIRE(stage.connection.wait(client, [&] { return screen.at(5, 0) != red; }));
+    return true;
+}
+
 bool run_transforms(const Fixture &fixture, float scale, wl_output_transform transform) {
     auto output = fixture.output();
     REQUIRE(output && part3_output_set_scale(output.get(), scale) &&
@@ -1043,6 +1072,7 @@ int main(int argc, char **argv) {
         {"content", [&] { return run(run_moving_content); }},
         {"over-fullscreen", [&] { return run(run_over_fullscreen); }},
         {"window-regions", [&] { return run(run_window_regions); }},
+        {"edges", [&] { return run(run_edges); }},
         {"idle", [&] { return run(run_idle); }},
         {"explicit-sync", [&] { return run(run_explicit_sync); }},
         {"cost", [&] { return run(run_cost); }},
