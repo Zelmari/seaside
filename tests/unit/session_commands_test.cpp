@@ -1,3 +1,4 @@
+#include "file_limit.hpp"
 #include "session_commands.hpp"
 #include "test_directory.hpp"
 #include "test_loop.hpp"
@@ -127,6 +128,32 @@ TEST_F(SessionCommandsTest, CommandsDoNotInheritSessionDescriptors) {
     ASSERT_TRUE(loop.run_until([&] { return ended; }));
     close(leaked);
     EXPECT_TRUE(std::filesystem::exists(marker));
+}
+
+TEST_F(SessionCommandsTest, CommandsKeepTheUsualLimitForOpenFiles) {
+    rlimit before{};
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &before), 0);
+    ASSERT_GT(before.rlim_max, 200u);
+    auto usual = before;
+    usual.rlim_cur = 200;
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &usual), 0);
+    seaside::raise_file_limit();
+    SessionCommands commands(loop, "wayland-7", "/socket");
+    const auto path = directory.path() / "limit";
+    bool ended = false;
+    ASSERT_TRUE(commands.launch("ulimit -Sn > '" + path.string() + "'; ulimit -Hn >> '" +
+                                    path.string() + "'",
+                                ColorScheme::dark, [&] { ended = true; }));
+    EXPECT_TRUE(loop.run_until([&] { return ended; }));
+    rlimit now{};
+    EXPECT_EQ(getrlimit(RLIMIT_NOFILE, &now), 0);
+    EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &before), 0);
+    EXPECT_EQ(now.rlim_cur, before.rlim_max);
+    std::ifstream input(path);
+    std::string soft, hard;
+    input >> soft >> hard;
+    EXPECT_EQ(soft, "200");
+    EXPECT_NE(hard, "200");
 }
 
 TEST_F(SessionCommandsTest, FinishedCommandsLeaveNoZombieAndNoDescriptor) {

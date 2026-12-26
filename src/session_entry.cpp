@@ -2,6 +2,7 @@
 #include "background_effect.hpp"
 #include "build_info.hpp"
 #include "cursor_theme.hpp"
+#include "file_limit.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
 #include "lock_policy.hpp"
@@ -1845,6 +1846,7 @@ int main(int argc, char **argv) try {
         std::fputs("seaside FAIL: start on the active Linux console as a foreground job\n", stderr);
         return EXIT_FAILURE;
     }
+    seaside::raise_file_limit();
     if (setenv("XDG_CURRENT_DESKTOP", "Seaside", 1) != 0) {
         std::perror("seaside: could not set the current desktop");
         return EXIT_FAILURE;

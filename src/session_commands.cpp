@@ -1,5 +1,6 @@
 #include "session_commands.hpp"
 #include "cursor_environment.hpp"
+#include "file_limit.hpp"
 #include "storage_fd.hpp"
 
 #include <algorithm>
@@ -189,6 +190,7 @@ std::expected<pid_t, int> SessionCommands::spawn(const char *program, char *cons
             error = posix_spawn_file_actions_addclosefrom_np(&actions, wayland_fd >= 0 ? 4 : 3);
         }
         if (!error) {
+            const UsualFileLimit limit;
             error = posix_spawnp(&child.pid, program, &actions, &attr, argv, env);
         }
     }
