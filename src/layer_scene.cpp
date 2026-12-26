@@ -601,6 +601,10 @@ void seaside_layer_scene_reserve_top(struct seaside_layer_scene *layers, struct 
     }
 }
 
+static void leave_output(struct wlr_surface *surface, int, int, void *output) {
+    wlr_surface_send_leave(surface, static_cast<wlr_output *>(output));
+}
+
 void seaside_layer_scene_remove_output(struct seaside_layer_scene *layers,
                                        struct wlr_output *output) {
     struct layer_output *record = find_output(layers, output);
@@ -610,6 +614,9 @@ void seaside_layer_scene_remove_output(struct seaside_layer_scene *layers,
     struct layer_surface *surface, *next;
     wl_list_for_each_safe(surface, next, &layers->surfaces, link) {
         if (surface->output == record) {
+            // Removing one surface can uncover the next. That one then enters an
+            // output that may already be going away, so let it leave again.
+            wlr_layer_surface_v1_for_each_surface(surface->role, leave_output, output);
             wlr_layer_surface_v1_destroy(surface->role);
         }
     }

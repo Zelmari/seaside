@@ -21,6 +21,7 @@
 #include "test_directory.hpp"
 #include "tty_input.hpp"
 #include "viewporter-client-protocol.h"
+#include "wayland_listener.hpp"
 #include "window_list.hpp"
 #include "window_screenshot.hpp"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
@@ -3244,6 +3245,52 @@ bool map_layer(Connection &connection, Client &client, Layer &layer, int width, 
     wl_surface_commit(layer.surface);
     return connection.wait(client, [&] { return layer.serial != 0; }) && layer.width == width &&
            layer.height == height && connection.attach_layer(client, layer, color);
+}
+
+// A monitor is unplugged while something covers the wallpaper: a window, or an
+// older surface that goes first. As in a session, the desktop only learns of it
+// when the output is being destroyed. The wallpaper must not enter it again.
+template <bool window> bool run_unplug_with_hidden_layer(const Fixture &fixture) {
+    struct Unplug {
+        seaside::Listener<Unplug> destroy;
+        seaside::Desktop *desktop;
+    } unplug{{}, &fixture.desktop};
+    auto output = fixture.output();
+    auto *handle = part3_output_handle(output.get());
+    REQUIRE(handle);
+    unplug.destroy.connect(handle->events.destroy, unplug, [](wl_listener *listener, void *data) {
+        auto &owner = seaside::Listener<Unplug>::from(listener);
+        wl_list_remove(&listener->link);
+        owner.desktop->remove_output(static_cast<wlr_output *>(data));
+    });
+    REQUIRE(fixture.desktop.add_output(handle, "main", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && client.layers && client.outputs[0]);
+    constexpr auto everywhere =
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    Layer cover, wallpaper;
+    if (window) {
+        REQUIRE(connection.open(client) && connection.attach(client, client.configured.width,
+                                                             client.configured.height, true, red));
+        REQUIRE(fixture.desktop.action(action(ActionKind::toggle_window_fullscreen)));
+        REQUIRE(connection.wait(client, [&] { return client.configured.width == 160; }));
+        REQUIRE(connection.attach_configured(client, red));
+    } else {
+        cover.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, everywhere, 0, 0,
+                     -1);
+        REQUIRE(map_layer(connection, client, cover, 160, 90, red));
+    }
+    REQUIRE(wait_pixel(connection, client, output.get(), 80, 45, red));
+    wallpaper.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, everywhere, 0,
+                     0, -1);
+    REQUIRE(map_layer(connection, client, wallpaper, 160, 90, green));
+    REQUIRE(connection.roundtrip(client));
+    output.reset();
+    REQUIRE(connection.roundtrip(client));
+    REQUIRE(!fixture.desktop.failed() && !fixture.scene.snapshot().failed);
+    return true;
 }
 
 bool run_layer_shell(const Fixture &fixture) {
@@ -9304,7 +9351,11 @@ int main(int argc, char **argv) {
         config.window.gaps_outer = 0;
         config.window.gaps_inner = 0;
         config.window.border_width = 0;
-        return run_fixture(config, run_layer_shell) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return run_fixture(config, run_unplug_with_hidden_layer<true>) &&
+                       run_fixture(config, run_unplug_with_hidden_layer<false>) &&
+                       run_fixture(config, run_layer_shell)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "overlays-over-fullscreen") {
         config.window.tiling = false;
