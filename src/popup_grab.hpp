@@ -9,6 +9,8 @@ struct wlr_xdg_shell;
 
 struct seaside_popup_focus {
     struct wlr_xdg_popup *role;
+    // Its owner never has the keyboard, so it does not hand it over.
+    bool from_unfocused;
     struct wl_listener map, unmap;
 };
 

@@ -65,6 +65,8 @@ struct layer_popup {
     struct layer_surface *layer;
     struct wlr_xdg_popup *role;
     struct seaside_popup_focus focus;
+    // A menu that closes with a click elsewhere, and has the keyboard until then.
+    bool menu;
     struct wlr_scene_tree *tree, *surface_tree;
     struct wl_listener commit, reposition, destroy, tree_destroy;
     struct wl_list link, owner_link;
@@ -94,6 +96,22 @@ static bool exclusive_keyboard(const struct layer_surface *surface) {
     return surface->role->current.layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP &&
            surface->role->current.keyboard_interactive ==
                ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
+}
+
+static bool takes_keyboard(const struct layer_surface *surface) {
+    return surface->role->current.keyboard_interactive !=
+           ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+}
+
+// Most bars never want the keyboard for themselves, but their menus do.
+static bool has_menu(const struct layer_surface *surface) {
+    const struct layer_popup *popup;
+    wl_list_for_each(popup, &surface->popups, owner_link) {
+        if (popup->menu) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void dismiss_popups(struct layer_surface *surface) {
@@ -132,13 +150,11 @@ static void set_visibility(struct layer_surface *surface) {
         hide_surface(surface);
     } else if (surface->role->current.committed &
                    WLR_LAYER_SURFACE_V1_STATE_KEYBOARD_INTERACTIVITY &&
-               surface->role->current.keyboard_interactive ==
-                   ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+               !takes_keyboard(surface)) {
         dismiss_popups(surface);
     }
     if (surface->owner->selected == surface &&
-        (!visible || surface->role->current.keyboard_interactive ==
-                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE)) {
+        (!visible || (!takes_keyboard(surface) && !has_menu(surface)))) {
         surface->owner->selected = nullptr;
     }
 }
@@ -684,12 +700,14 @@ static void popup_unconstrain(struct layer_popup *popup) {
 static void popup_commit(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct layer_popup *popup = wl_container_of(listener, popup, commit);
-    if (popup->role->seat && popup->layer->role->current.keyboard_interactive ==
-                                 ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
-        wlr_xdg_popup_destroy(popup->role);
-        return;
-    }
     if (popup->role->base->initial_commit) {
+        popup->menu = popup->role->seat;
+        if (popup->menu && !takes_keyboard(popup->layer)) {
+            // The click that opened it did not select the bar.
+            popup->focus.from_unfocused = true;
+            popup->layer->owner->selected = popup->layer;
+            mark_changed(popup->layer);
+        }
         popup_unconstrain(popup);
         wlr_xdg_surface_schedule_configure(popup->role->base);
     }
@@ -708,6 +726,9 @@ static void popup_tree_destroy(struct wl_listener *listener, void *data) noexcep
     (void)data;
     struct layer_popup *popup = wl_container_of(listener, popup, tree_destroy);
     seaside_popup_focus_finish(&popup->focus);
+    if (popup->focus.from_unfocused) {
+        mark_changed(popup->layer);
+    }
     wl_list_remove(&popup->commit.link);
     wl_list_remove(&popup->reposition.link);
     wl_list_remove(&popup->destroy.link);
@@ -821,11 +842,8 @@ bool seaside_layer_scene_position(struct seaside_layer_scene *layers, double x, 
 
 void seaside_layer_scene_select(struct seaside_layer_scene *layers, struct wlr_surface *surface) {
     struct layer_surface *layer = find_owner(layers, surface);
-    layers->selected = layer && layer->visible &&
-                               layer->role->current.keyboard_interactive !=
-                                   ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
-                           ? layer
-                           : nullptr;
+    layers->selected =
+        layer && layer->visible && (takes_keyboard(layer) || has_menu(layer)) ? layer : nullptr;
 }
 
 struct wlr_surface *seaside_layer_scene_keyboard_focus(struct seaside_layer_scene *layers,

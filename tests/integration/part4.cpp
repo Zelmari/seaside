@@ -3313,10 +3313,56 @@ bool run_layer_shell(const Fixture &fixture) {
     seat.click(4, 5);
     REQUIRE(connection.roundtrip(client));
     {
-        Popup denied;
-        REQUIRE(!connection.open_popup(client, denied, &panel, client.button_serial));
-        REQUIRE(denied.dismissed && client.keyboard_surface == client.surface);
+        // A menu has the keyboard until it closes, although its panel never does.
+        Popup menu;
+        REQUIRE(connection.open_popup(client, menu, &panel, client.button_serial));
+        REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == menu.surface; }));
+        REQUIRE(!desktop.keyboard_window());
+        seat.key(KEY_A);
+        REQUIRE(connection.wait(client, [&] { return client.keys == 1; }));
+        {
+            Popup submenu;
+            REQUIRE(
+                connection.open_popup(client, submenu, nullptr, client.button_serial, 0, &menu));
+            REQUIRE(client.keyboard_surface == submenu.surface);
+        }
+        REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == menu.surface; }));
+        // A click on the panel is still one of the same client.
+        seat.click(100, 5);
+        REQUIRE(connection.roundtrip(client) && !menu.dismissed &&
+                client.keyboard_surface == menu.surface);
     }
+    REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == client.surface; }));
+    REQUIRE(desktop.keyboard_window() == id);
+    {
+        // A click on something else closes it.
+        Client neighbor;
+        REQUIRE(connection.connect(neighbor) && neighbor.layers && neighbor.outputs[0]);
+        Layer strip;
+        strip.create(neighbor, neighbor.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, bottom, 40, 10,
+                     0);
+        REQUIRE(map_layer(connection, neighbor, strip, 40, 10, blue));
+        seat.click(4, 5);
+        REQUIRE(connection.roundtrip(client));
+        {
+            Popup menu;
+            REQUIRE(connection.open_popup(client, menu, &panel, client.button_serial));
+            seat.click(80, 85);
+            REQUIRE(connection.wait(client, [&] { return menu.dismissed; }));
+        }
+        REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == client.surface; }));
+        // So does a change of focus without a click.
+        seat.click(4, 5);
+        REQUIRE(connection.roundtrip(client));
+        Popup menu;
+        REQUIRE(connection.open_popup(client, menu, &panel, client.button_serial));
+        REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == menu.surface; }));
+        REQUIRE(desktop.focus_window(id).has_value());
+        REQUIRE(connection.wait(
+            client, [&] { return menu.dismissed && client.keyboard_surface == client.surface; }));
+    }
+    REQUIRE(connection.roundtrip(client));
+    client.keys = 0;
     zwlr_layer_surface_v1_set_keyboard_interactivity(
         panel.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
     wl_surface_commit(panel.surface);
