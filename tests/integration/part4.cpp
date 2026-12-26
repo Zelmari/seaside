@@ -4553,6 +4553,33 @@ bool run_native_crop_edges(const Fixture &fixture) {
     return true;
 }
 
+// The software renderer rounds a crop to whole pixels, here to one past the
+// buffer. The last pixel is repeated there, as OpenGL does.
+bool run_rounded_crop(const Fixture &fixture) {
+    auto output = fixture.output();
+    REQUIRE(output &&
+            fixture.desktop.add_output(part3_output_handle(output.get()), "crop", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
+    auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
+    wp_viewport_set_source(viewport, wl_fixed_from_double(10.5), 0, wl_fixed_from_double(9.5),
+                           wl_fixed_from_int(32));
+    wp_viewport_set_destination(viewport, 10, 32);
+    REQUIRE(connection.attach(client, 20, 32, true, green));
+    const auto id = fixture.desktop.windows().focused_window().value_or(0);
+    REQUIRE(id);
+    seaside_scene_window_placement placement{};
+    placement.geometry = {0, 10, 10, 32};
+    placement.output = placement.clip = {0, 0, 160, 90};
+    placement.visible = true;
+    fixture.scene.place_window(id, placement);
+    REQUIRE(wait_pixel(connection, client, output.get(), 8, 22, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), 9, 22, green));
+    wp_viewport_destroy(viewport);
+    return true;
+}
+
 enum class SyncCase { applied, cached, live_detach };
 
 bool run_projection_sync(const Fixture &fixture, SyncCase scenario) {
@@ -9332,6 +9359,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && scenario == "native-viewport") {
         config.window.tiling = false;
         return run_fixture(config, run_native_crop_edges, false, SceneSetup::tty_order) &&
+                       run_fixture(config, run_rounded_crop, false, SceneSetup::tty_order) &&
                        run_viewport_checks(config, false, SceneSetup::tty_order) &&
                        run_fixture(config, run_fractional_viewport<true>, false,
                                    SceneSetup::watch_after_map)

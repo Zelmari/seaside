@@ -362,3 +362,23 @@
  	}
  	return false;
  }
+--- a/render/pixman/pass.c
++++ b/render/pixman/pass.c
+@@ -75,6 +75,9 @@
+ 	wlr_box_transform(&src_box_transformed, &src_box, options->transform,
+ 		buffer->buffer->width, buffer->buffer->height);
+ 
++	// Rounding can move the source box a pixel past the image.
++	pixman_image_set_repeat(texture->image, PIXMAN_REPEAT_PAD);
++
+ 	if (options->transform != WL_OUTPUT_TRANSFORM_NORMAL ||
+ 			src_box_transformed.width != dst_box.width ||
+ 			src_box_transformed.height != dst_box.height) {
+@@ -159,7 +162,6 @@
+ 
+ 		switch (options->filter_mode) {
+ 		case WLR_SCALE_FILTER_BILINEAR:
+-			pixman_image_set_repeat(texture->image, PIXMAN_REPEAT_PAD);
+ 			pixman_image_set_filter(texture->image, PIXMAN_FILTER_BILINEAR, NULL, 0);
+ 			break;
+ 		case WLR_SCALE_FILTER_NEAREST:
