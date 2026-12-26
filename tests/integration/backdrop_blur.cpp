@@ -14,6 +14,7 @@
 extern "C" {
 #include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_output.h>
+#include <wlr/render/pixman.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/util/box.h>
 #include <wlr/util/transform.h>
@@ -153,11 +154,23 @@ class Screen {
 };
 
 // True if a screen still shows the same. Otherwise tells where it doesn't.
+// A graphics card may round the same pixel differently depending on how much is
+// redrawn around it, so there each color can be off by one. Software is exact.
 bool same_picture(const Screen &screen, const std::vector<std::uint32_t> &before,
                   const char *problem) {
     const auto &pixels = screen.pixels();
     REQUIRE(pixels.size() == before.size());
-    const auto at = std::ranges::mismatch(before, pixels).in1 - before.begin();
+    const int allowed = wlr_renderer_is_pixman(screen.output()->renderer) ? 0 : 1;
+    const auto same = [allowed](std::uint32_t a, std::uint32_t b) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            if (std::abs(static_cast<int>(a >> shift & 0xff) -
+                         static_cast<int>(b >> shift & 0xff)) > allowed) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto at = std::ranges::mismatch(before, pixels, same).in1 - before.begin();
     if (at == std::ssize(pixels)) {
         return true;
     }
