@@ -3313,7 +3313,11 @@ bool run_layer_shell(const Fixture &fixture) {
     seat.click(4, 5);
     REQUIRE(connection.roundtrip(client));
     {
-        // A menu has the keyboard until it closes, although its panel never does.
+        // A menu has the keyboard until it closes, although its panel never does
+        // and says so again just before.
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            panel.role, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        wl_surface_commit(panel.surface);
         Popup menu;
         REQUIRE(connection.open_popup(client, menu, &panel, client.button_serial));
         REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == menu.surface; }));
@@ -3360,6 +3364,17 @@ bool run_layer_shell(const Fixture &fixture) {
         REQUIRE(desktop.focus_window(id).has_value());
         REQUIRE(connection.wait(
             client, [&] { return menu.dismissed && client.keyboard_surface == client.surface; }));
+        // A panel that goes away takes its menu with it.
+        Layer brief;
+        brief.create(client, client.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_TOP, bottom | left, 40,
+                     10, 0);
+        REQUIRE(map_layer(connection, client, brief, 40, 10, blue));
+        Popup last;
+        REQUIRE(connection.open_popup(client, last, &brief, client.button_serial));
+        REQUIRE(connection.wait(client, [&] { return client.keyboard_surface == last.surface; }));
+        brief.destroy();
+        REQUIRE(connection.wait(
+            client, [&] { return last.dismissed && client.keyboard_surface == client.surface; }));
     }
     REQUIRE(connection.roundtrip(client));
     client.keys = 0;
@@ -6368,6 +6383,19 @@ bool run_background_automation(const Fixture &fixture) {
     sibling.destroy_window();
     REQUIRE(connection.roundtrip(sibling) && desktop.keyboard_window() == foreground_id &&
             status("ready"));
+    {
+        // A menu that automation opens on the app's own bar leaves the user's keyboard alone.
+        Layer bar;
+        bar.create(automated, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+                   ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM, 40, 10, 0);
+        REQUIRE(map_layer(connection, automated, bar, 40, 10, blue));
+        Popup menu;
+        (void)connection.open_popup(automated, menu, &bar, automated.button_serial);
+        REQUIRE(connection.roundtrip(automated) && connection.roundtrip(foreground));
+        REQUIRE(desktop.keyboard_window() == foreground_id &&
+                foreground.keyboard_surface == foreground.surface);
+    }
+    REQUIRE(connection.roundtrip(automated) && status("ready"));
 
     REQUIRE(connection.connect_sibling(dialog, background) && connection.open(dialog));
     xdg_toplevel_set_parent(dialog.toplevel, background.toplevel);

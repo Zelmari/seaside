@@ -1,4 +1,5 @@
 #include "layer_scene.hpp"
+#include "automation_seat_visibility.hpp"
 #include "popup_grab.hpp"
 #include "popup_scene.hpp"
 #include "scene_blur.hpp"
@@ -57,7 +58,7 @@ struct layer_surface {
     struct wl_list link, popups;
     uint32_t width, height;
     // reported is the visibility the desktop last saw.
-    bool configured, visible, mapped, dirty, reported;
+    bool configured, visible, mapped, dirty, reported, took_keyboard;
 };
 static_assert(std::is_standard_layout_v<layer_surface>);
 
@@ -114,6 +115,10 @@ static bool has_menu(const struct layer_surface *surface) {
     return false;
 }
 
+static bool can_select(const struct layer_surface *surface) {
+    return takes_keyboard(surface) || has_menu(surface);
+}
+
 static void dismiss_popups(struct layer_surface *surface) {
     /* Destroying an XDG popup also releases its protocol-owned seat grabs. */
     while (!wl_list_empty(&surface->role->popups)) {
@@ -148,13 +153,11 @@ static void set_visibility(struct layer_surface *surface) {
     surface->visible = visible;
     if (!visible && was_visible) {
         hide_surface(surface);
-    } else if (surface->role->current.committed &
-                   WLR_LAYER_SURFACE_V1_STATE_KEYBOARD_INTERACTIVITY &&
-               !takes_keyboard(surface)) {
+    } else if (surface->took_keyboard && !takes_keyboard(surface)) {
         dismiss_popups(surface);
     }
-    if (surface->owner->selected == surface &&
-        (!visible || (!takes_keyboard(surface) && !has_menu(surface)))) {
+    surface->took_keyboard = takes_keyboard(surface);
+    if (surface->owner->selected == surface && (!visible || !can_select(surface))) {
         surface->owner->selected = nullptr;
     }
 }
@@ -700,8 +703,10 @@ static void popup_unconstrain(struct layer_popup *popup) {
 static void popup_commit(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct layer_popup *popup = wl_container_of(listener, popup, commit);
+    const struct wlr_seat *seat = popup->role->seat;
     if (popup->role->base->initial_commit) {
-        popup->menu = popup->role->seat;
+        // Automation has a seat of its own and leaves the user's keyboard alone.
+        popup->menu = seat && !seaside::AutomationSeatVisibility::private_global(seat->global);
         if (popup->menu && !takes_keyboard(popup->layer)) {
             // The click that opened it did not select the bar.
             popup->focus.from_unfocused = true;
@@ -710,6 +715,10 @@ static void popup_commit(struct wl_listener *listener, void *data) noexcept {
         }
         popup_unconstrain(popup);
         wlr_xdg_surface_schedule_configure(popup->role->base);
+    } else if (seat && !popup->menu && !takes_keyboard(popup->layer)) {
+        // A grab without the keyboard would not end when the focus changes.
+        wlr_xdg_popup_destroy(popup->role);
+        return;
     }
     seaside::place_committed_popup(popup, popup->role, popup->layer->popups, [](layer_popup *item) {
         clip_tree(item->surface_tree, item->layer->output->bounds);
@@ -842,8 +851,7 @@ bool seaside_layer_scene_position(struct seaside_layer_scene *layers, double x, 
 
 void seaside_layer_scene_select(struct seaside_layer_scene *layers, struct wlr_surface *surface) {
     struct layer_surface *layer = find_owner(layers, surface);
-    layers->selected =
-        layer && layer->visible && (takes_keyboard(layer) || has_menu(layer)) ? layer : nullptr;
+    layers->selected = layer && layer->visible && can_select(layer) ? layer : nullptr;
 }
 
 struct wlr_surface *seaside_layer_scene_keyboard_focus(struct seaside_layer_scene *layers,
@@ -865,7 +873,8 @@ struct wlr_surface *seaside_layer_scene_keyboard_focus(struct seaside_layer_scen
             return candidate->role->surface;
         }
     }
-    if (layers->selected && layers->selected->output->output != focused_output) {
+    if (layers->selected &&
+        (layers->selected->output->output != focused_output || !can_select(layers->selected))) {
         layers->selected = nullptr;
     }
     return layers->selected ? layers->selected->role->surface : nullptr;
