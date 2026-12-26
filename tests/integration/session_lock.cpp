@@ -21,6 +21,12 @@ extern "C" {
 #include <wlr/config.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
+struct wlr_scene_output;
+struct wlr_scene_output_state_options;
+bool __wrap_wlr_scene_output_build_state(wlr_scene_output *output, wlr_output_state *state,
+                                         const wlr_scene_output_state_options *options);
+bool __real_wlr_scene_output_build_state(wlr_scene_output *output, wlr_output_state *state,
+                                         const wlr_scene_output_state_options *options);
 }
 
 bool finish_drawing(wlr_renderer *renderer) asm(
@@ -44,15 +50,27 @@ bool abandoned_color(std::uint32_t rgb) {
     return near(rgb >> 16, 64) && near(rgb >> 8, 13) && near(rgb, 13);
 }
 
-// Set when the compositor waits for its drawing, and cleared by the next frame.
-bool drawing_done = false;
+// Buffers whose drawing the compositor has waited for. Drawing into one again
+// takes it out.
+std::set<const wlr_buffer *> finished;
+const wlr_buffer *last_drawn = nullptr;
 
 } // namespace
 
 bool finish_drawing(wlr_renderer *) {
     // These tests draw without OpenGL, which is done at once.
-    drawing_done = true;
+    finished.insert(last_drawn);
     return true;
+}
+
+bool __wrap_wlr_scene_output_build_state(wlr_scene_output *output, wlr_output_state *state,
+                                         const wlr_scene_output_state_options *options) {
+    const bool built = __real_wlr_scene_output_build_state(output, state, options);
+    if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
+        last_drawn = state->buffer;
+        finished.erase(last_drawn);
+    }
+    return built;
 }
 
 namespace {
@@ -110,13 +128,19 @@ struct Watch {
         if (!client) {
             wlr_texture_destroy(texture);
         }
-        if (std::exchange(drawing_done, false)) {
-            finished = buffer;
-        }
         last.clear();
         for (const auto pixel : pixels) {
             last.insert(pixel & 0xffffff);
         }
+#if WLR_HAS_GLES2_RENDERER
+        // A finished picture may be shown again. wlroots clears the buffers of
+        // a monitor that is being switched on by itself.
+        if (!finished.contains(buffer) && !(event.state->committed & WLR_OUTPUT_STATE_ENABLED) &&
+            armed) {
+            ++leaks;
+            print("Frame shown before it was drawn");
+        }
+#endif
         if (!armed) {
             return;
         }
@@ -131,14 +155,6 @@ struct Watch {
             ++leaks;
             print("Frame shown while locked");
         }
-#if WLR_HAS_GLES2_RENDERER
-        // A finished picture may be shown again. wlroots clears the buffers of
-        // a monitor that is being switched on by itself.
-        if (buffer != finished && !(event.state->committed & WLR_OUTPUT_STATE_ENABLED)) {
-            ++leaks;
-            print("Frame shown before it was drawn");
-        }
-#endif
     }
     void print(const char *text) const {
         std::fprintf(stderr, "%s: %s:", text, output ? output->name : "gone");
@@ -152,7 +168,6 @@ struct Watch {
 
     wlr_output *output;
     std::set<std::uint32_t> last;
-    const wlr_buffer *finished = nullptr;
     std::uint32_t first = 0;
     unsigned frames = 0, shown = 0, leaks = 0;
     bool armed = false;
