@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 
 extern "C" {
+#include <wlr/config.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
 }
