@@ -165,7 +165,20 @@
  
  	// If the surface is no longer visible on any output in the scene, keep the
  	// last sent preferred configuration to avoid unnecessary redraws
-@@ -391,6 +422,9 @@
+@@ -264,8 +295,10 @@
+ 
+ 		src_box.x += (double)(clip->x * src_box.width) / state->width;
+ 		src_box.y += (double)(clip->y * src_box.height) / state->height;
+-		src_box.width *= (double)width / state->width;
+-		src_box.height *= (double)height / state->height;
++		// Multiply first. Otherwise a crop at whole pixels can end up just
++		// below them, and its last row or column gets lost in the damage.
++		src_box.width = src_box.width * width / state->width;
++		src_box.height = src_box.height * height / state->height;
+ 
+ 		wlr_fbox_transform(&src_box, &src_box, wlr_output_transform_invert(state->transform),
+ 			buffer_width, buffer_height);
+@@ -391,6 +424,9 @@
  
  static void surface_addon_destroy(struct wlr_addon *addon) {
  	struct wlr_scene_surface *surface = wl_container_of(addon, surface, addon);

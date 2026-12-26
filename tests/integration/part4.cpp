@@ -4491,17 +4491,20 @@ bool run_native_crop_edges(const Fixture &fixture) {
     struct Edge {
         int width, destination, visible, column;
         unsigned max_damage;
+        bool source = true;
     };
     // First damage a column just outside the crop, then the last column
-    // inside a crop. The final full-buffer source is an uncropped control.
-    for (auto [width, destination, visible, column, max_damage] :
-         {Edge{2, 160, 80, 1, 80 * 7}, Edge{300, 0, 79, 78, 3 * 7}, Edge{79, 0, 79, 78, 3}}) {
+    // inside a crop, also without any viewport. The final full-buffer source
+    // is an uncropped control.
+    for (auto [width, destination, visible, column, max_damage, source] :
+         {Edge{2, 160, 80, 1, 80 * 7}, Edge{300, 0, 79, 78, 3 * 7}, Edge{300, 0, 79, 78, 3, false},
+          Edge{79, 0, 79, 78, 3}}) {
         Client client;
         REQUIRE(connection.connect(client) && connection.open(client) && client.viewporter);
         auto *viewport = wp_viewporter_get_viewport(client.viewporter, client.surface);
         if (destination) {
             wp_viewport_set_destination(viewport, destination, 32);
-        } else {
+        } else if (source) {
             wp_viewport_set_source(viewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(32));
         }
         REQUIRE(connection.attach(client, width, 32, true, green));
