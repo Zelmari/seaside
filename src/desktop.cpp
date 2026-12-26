@@ -888,7 +888,7 @@ std::uint64_t Desktop::window_event(const seaside_scene_window_event &event) {
 }
 
 bool Desktop::begin_client_drag(const seaside_scene_window_event &event) {
-    if (!input_ || drag_ || !pointer_ || keyboard_window_ != event.id) {
+    if (locked_ || !input_ || drag_ || !pointer_ || keyboard_window_ != event.id) {
         return false;
     }
     const auto view = windows_.view(event.id);
@@ -952,6 +952,9 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
                                                           std::optional<WindowId> target) noexcept
     try {
     using Error = DesktopActionError;
+    if (locked_) {
+        return std::unexpected(Error::locked);
+    }
     const auto focused = windows_.focused_window();
     const auto focused_output = windows_.focused_output();
     const auto id = target.value_or(keyboard_window_.value_or(0));
@@ -1134,6 +1137,9 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
 }
 
 std::expected<bool, DesktopActionError> Desktop::focus_window(WindowId id) noexcept try {
+    if (locked_) {
+        return std::unexpected(DesktopActionError::locked);
+    }
     const auto *window = windows_.state().window(id);
     if (!window) {
         return std::unexpected(DesktopActionError::not_found);
@@ -1165,7 +1171,7 @@ std::expected<bool, DesktopActionError> Desktop::focus_window(WindowId id) noexc
 std::expected<bool, DesktopActionError> Desktop::set_window_maximized(WindowId id,
                                                                       bool on) noexcept {
     const auto *window = windows_.state().window(id);
-    if (window && window->mapped && windows_.window_flags(id).maximized == on) {
+    if (!locked_ && window && window->mapped && windows_.window_flags(id).maximized == on) {
         return false;
     }
     Action action{};
@@ -1176,7 +1182,7 @@ std::expected<bool, DesktopActionError> Desktop::set_window_maximized(WindowId i
 std::expected<bool, DesktopActionError> Desktop::set_window_fullscreen(WindowId id,
                                                                        bool on) noexcept {
     const auto *window = windows_.state().window(id);
-    if (window && window->mapped && windows_.window_flags(id).fullscreen == on) {
+    if (!locked_ && window && window->mapped && windows_.window_flags(id).fullscreen == on) {
         return false;
     }
     Action action{};
@@ -1186,6 +1192,9 @@ std::expected<bool, DesktopActionError> Desktop::set_window_fullscreen(WindowId 
 
 std::expected<bool, DesktopActionError>
 Desktop::move_background_window(WindowId id, WorkspaceId workspace) noexcept try {
+    if (locked_) {
+        return std::unexpected(DesktopActionError::locked);
+    }
     const auto *window = windows_.state().window(id);
     if (!window) {
         return std::unexpected(DesktopActionError::not_found);
@@ -1206,6 +1215,26 @@ Desktop::move_background_window(WindowId id, WorkspaceId workspace) noexcept try
 } catch (...) {
     fail();
     return std::unexpected(DesktopActionError::invalid_state);
+}
+
+void Desktop::set_locked(bool locked) noexcept try {
+    if (locked) {
+        cancel_drag();
+        finish_focus_cycle();
+    }
+    locked_ = locked;
+    // Menus close on both changes. An app can open one while it is hidden, and
+    // it would then stay open without the grab that closes it.
+    scene_.dismiss_unfocused_grabs(nullptr);
+    if (!locked) {
+        refresh_layer_focus();
+        if (input_) {
+            // A fullscreen game gets its locked pointer back.
+            input_->set_focus_cycle(false, true);
+        }
+    }
+} catch (...) {
+    failed_ = true;
 }
 
 void Desktop::modifiers_changed(std::uint8_t modifiers) noexcept {
@@ -1229,6 +1258,9 @@ bool Desktop::button(WindowId id, std::uint32_t button, bool pressed, std::uint8
                      double x, double y) noexcept try {
     if (std::isfinite(x) && std::isfinite(y)) {
         pointer_ = PointerPosition{x, y};
+    }
+    if (locked_) {
+        return false;
     }
     if (!pressed) {
         if (drag_ && drag_->button == button) {

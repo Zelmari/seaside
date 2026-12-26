@@ -32,6 +32,18 @@ class Scene final {
     // Stops drawing the output but keeps its global until remove_output.
     void detach_output(wlr_output *output) noexcept;
     void remove_output(wlr_output *output) noexcept;
+    // Replaces the desktop with a plain colour and the lock screen's surfaces.
+    bool lock(seaside_scene_lock_fn changed, void *data) noexcept;
+    void unlock() noexcept;
+    // Stays locked but stops calling back.
+    void lock_unwatch() noexcept;
+    // Whether no output still shows a frame from before the lock.
+    bool lock_covers() const noexcept;
+    void lock_retry() noexcept;
+    void lock_blank(bool (*blank)(wlr_output *output, void *data), void *data) noexcept;
+    void lock_abandoned(bool abandoned) noexcept;
+    bool add_lock_surface(wlr_session_lock_surface_v1 *surface) noexcept;
+    wlr_surface *lock_keyboard(double x, double y) const noexcept;
     // Attach once the compositor exists, before dispatching client surfaces.
     void watch_surfaces(wlr_compositor *compositor) noexcept;
     void set_linux_dmabuf(wlr_linux_dmabuf_v1 *dmabuf) noexcept;

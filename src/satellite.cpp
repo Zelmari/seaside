@@ -1,4 +1,5 @@
 #include "satellite.hpp"
+#include "file_limit.hpp"
 
 #include "bridge_paths.hpp"
 #include "cursor_environment.hpp"
@@ -427,6 +428,7 @@ struct Satellite::Impl {
                                    const_cast<char *>("tcp"),
                                    nullptr};
                 pid_t pid = 0;
+                const UsualFileLimit limit;
                 error = posix_spawn(&pid, executable.c_str(), &actions, &attr, args, envp.data());
                 if (!error) {
                     child = pid;

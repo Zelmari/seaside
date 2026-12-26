@@ -18,8 +18,8 @@ checks remain open. [Install prerequisites](user-guide.md#install) · [Native ha
 | Native Arch with AMD graphics | Test actions and the read-only display collector are available. | Real AMD renderer and cursor paths, DMA-BUF and explicit sync, scanout, VRR and tearing, night light, mixed outputs and hotplug, suspend/resume, physical audio and input, Steam/Proton, and OBS/Discord compatibility remain [open](#native-hardware-checks). |
 
 The installed session provides compositing, layouts, local control, Wayland
-layer-shell support, a window list for taskbars, workspace buttons for bars, and
-integrations for external clients. An optional panel or launcher can run separately. Seaside starts checking login services when the Wayland desktop becomes usable.
+layer-shell support, a window list for taskbars, workspace buttons for bars,
+standard session locking for lock screens, and integrations for external clients. An optional panel or launcher can run separately. Seaside starts checking login services when the Wayland desktop becomes usable.
 The session reports and retries portal, user bus and PipeWire failures at startup
 and during operation.
 [How to start and exit](user-guide.md#start-and-exit)
@@ -36,8 +36,13 @@ and during operation.
   selected application is deferred.
 - **Session and platform.** Seaside starts in the foreground on a local Arch
   TTY. The recovery and input behavior in other environments depends on their
-  seat, service manager and graphics stack. Display-manager integration and
-  secure session locking are outside the current release scope.
+  seat, service manager and graphics stack. Display-manager integration is
+  outside the current release scope.
+- **Locking.** Seaside hides the desktop and takes the password from lock
+  screens such as `swaylock`. It has no lock screen of its own. The lock keeps
+  out people at the computer, not other programs that run as your user. If
+  Seaside itself ends, the console it was started from is open unless you start
+  it with `exec seaside`. [How to lock the screen](user-guide.md#lock-the-screen)
 
 ## Native hardware checks
 

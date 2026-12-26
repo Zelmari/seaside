@@ -510,6 +510,12 @@ void Automation::disconnect(int owner) noexcept {
     connections_.erase(owner);
 }
 
+void Automation::release_all() noexcept {
+    for (const auto &[owner, connection] : connections_) {
+        connection->release();
+    }
+}
+
 void Automation::projection_changed() noexcept {
     for (const auto &[owner, connection] : connections_) {
         recheck(*connection);

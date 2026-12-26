@@ -22,6 +22,7 @@ struct wlr_output;
 struct wlr_renderer;
 struct wlr_seat;
 struct wlr_seat_client;
+struct wlr_session_lock_surface_v1;
 struct wlr_surface;
 struct seaside_scene_bridge;
 
@@ -230,6 +231,32 @@ bool seaside_scene_place_output(struct seaside_scene_bridge *scene, struct wlr_o
  * what leaves it. Follow with seaside_scene_remove_output. */
 void seaside_scene_detach_output(struct seaside_scene_bridge *scene, struct wlr_output *output);
 void seaside_scene_remove_output(struct seaside_scene_bridge *scene, struct wlr_output *output);
+
+/* While locked, every output shows a plain colour with the lock screen's
+ * surfaces on top, and nothing else can be drawn or hit. A new output starts
+ * that way. The callback runs when seaside_scene_lock_covers may have changed;
+ * it must not call back into the scene. False changes nothing. */
+typedef void (*seaside_scene_lock_fn)(void *data);
+bool seaside_scene_lock(struct seaside_scene_bridge *scene, seaside_scene_lock_fn changed,
+                        void *data);
+void seaside_scene_unlock(struct seaside_scene_bridge *scene);
+/* Stays locked but stops calling back. */
+void seaside_scene_lock_unwatch(struct seaside_scene_bridge *scene);
+/* Whether every output is dark or has shown a frame drawn after the lock. */
+bool seaside_scene_lock_covers(const struct seaside_scene_bridge *scene);
+/* Draws again where a frame was lost or refused. */
+void seaside_scene_lock_retry(struct seaside_scene_bridge *scene);
+/* For monitors that show the desktop and take no new frame. The function returns
+ * whether it made one dark, and must not remove it. */
+void seaside_scene_lock_blank(struct seaside_scene_bridge *scene,
+                              bool (*blank)(struct wlr_output *output, void *data), void *data);
+/* The lock screen has gone, so only the plain colour is left. */
+void seaside_scene_lock_abandoned(struct seaside_scene_bridge *scene, bool abandoned);
+bool seaside_scene_add_lock_surface(struct seaside_scene_bridge *scene,
+                                    struct wlr_session_lock_surface_v1 *surface);
+/* The lock surface that takes the keyboard, preferably the one at the point. */
+struct wlr_surface *seaside_scene_lock_keyboard(const struct seaside_scene_bridge *scene, double x,
+                                                double y);
 struct seaside_scene_snapshot seaside_scene_get_snapshot(const struct seaside_scene_bridge *scene);
 
 /* Successful creation holds the supplied pixel owner until the last scene

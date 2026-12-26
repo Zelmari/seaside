@@ -130,6 +130,8 @@ IpcResult desktop_action_result(std::expected<bool, DesktopActionError> result) 
         return std::unexpected(IpcError{"not_found", "The requested target is unavailable"});
     case DesktopActionError::invalid_state:
         return std::unexpected(IpcError{"invalid_state", "The target cannot perform this action"});
+    case DesktopActionError::locked:
+        return std::unexpected(ipc_locked_error());
     }
     return std::unexpected(IpcError{"internal_error", "Unknown desktop action result"});
 }

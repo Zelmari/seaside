@@ -118,6 +118,7 @@ foreach protocol : ['stable/presentation-time/presentation-time', 'staging/fract
                     'staging/security-context/security-context-v1',
                     'staging/ext-workspace/ext-workspace-v1',
                     'staging/ext-idle-notify/ext-idle-notify-v1',
+                    'staging/ext-session-lock/ext-session-lock-v1',
                     'staging/ext-background-effect/ext-background-effect-v1',
                     'staging/xdg-toplevel-icon/xdg-toplevel-icon-v1']
   name = protocol.split('/')[-1]
@@ -284,7 +285,7 @@ endif
 core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
-   'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/popup_grab.cpp', layer_server,
+   'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/lock_scene.cpp', 'src/popup_grab.cpp', layer_server,
    'src/background_effect.cpp', background_effect_server, display_protocols['ext-background-effect-v1'][1],
    'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'] + blur_gpu_sources,
   include_directories: include_directories('src'),
@@ -476,7 +477,7 @@ config_foundation = static_library(
 
 desktop_foundation = static_library(
   'seaside-desktop-foundation',
-  ['src/desktop.cpp', 'src/layout.cpp', 'src/update_limiter.cpp', 'src/window_list.cpp',
+  ['src/desktop.cpp', 'src/layout.cpp', 'src/session_lock.cpp', 'src/update_limiter.cpp', 'src/window_list.cpp',
    'src/window_manager.cpp', 'src/workspace_list.cpp'],
   include_directories: include_directories('src'), dependencies: [wlroots, wayland_server],
   install: false,
@@ -559,7 +560,7 @@ bridge_paths = configure_file(output: 'bridge_paths.hpp', configuration: bridge_
 
 session_foundation = static_library(
   'seaside-session-foundation',
-  ['src/deadline.cpp', 'src/media_playback.cpp', 'src/service_retry.cpp', 'src/session_activation.cpp',
+  ['src/deadline.cpp', 'src/file_limit.cpp', 'src/media_playback.cpp', 'src/service_retry.cpp', 'src/session_activation.cpp',
    'src/session_bus.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
    'src/session_commands.cpp', 'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
@@ -688,7 +689,7 @@ seasidectl = executable(
   dependencies: nlohmann_json, link_with: ipc_foundation, install: true,
 )
 ipc_tests = executable(
-  'seaside-ipc-tests', 'tests/unit/ipc_test.cpp',
+  'seaside-ipc-tests', ['tests/unit/ipc_test.cpp', 'tests/unit/lock_policy_test.cpp'],
   include_directories: include_directories('src', 'tests/unit'),
   dependencies: [gtest, nlohmann_json, wayland_server], link_with: ipc_foundation, install: false,
 )
@@ -1316,6 +1317,37 @@ wayland_input_client = executable('seaside-wayland-input-client',
   ['tests/integration/wayland_input_client.cpp', wayland_input_protocols],
   dependencies: [wayland_client], install: false,
 )
+# Reuses the headless desktop fixtures above, so it shares their sources and wraps.
+session_lock_test = executable(
+  'seaside-session-lock-test',
+  ['tests/integration/session_lock.cpp', 'tests/integration/part3_bridge.cpp', 'tests/integration/part8_frame_fault.cpp', 'src/window_screenshot.cpp',
+   'src/output_config.cpp', 'src/session_control.cpp', wayland_input_protocols,
+   capture_source_client, capture_copy_client, capture_copy_code, legacy_capture_client,
+   activation_client_header, activation_private_code,
+   layer_client, layer_client_code, display_protocols['xdg-decoration-unstable-v1'],
+   display_protocols['viewporter'], display_protocols['linux-drm-syncobj-v1'],
+   display_protocols['alpha-modifier-v1'], display_protocols['security-context-v1'],
+   display_protocols['ext-workspace-v1'], display_protocols['ext-session-lock-v1'],
+   display_protocols['ext-background-effect-v1'][0],
+   window_list_client, window_list_code, foreign_toplevel_client,
+   seat_protocol_code['pointer-constraints'], seat_protocol_code['relative-pointer']],
+  include_directories: include_directories('src', 'tests/integration', 'tests/unit'),
+  cpp_args: ['-Wno-unused-function'],
+  dependencies: [wlroots, wayland_server, wayland_client, pixman, libdrm, libpng, xkbcommon, threads, gtest, nlohmann_json],
+  link_args: ['-Wl,--wrap=wl_event_source_timer_update',
+              '-Wl,--wrap=wl_event_source_remove', '-Wl,--wrap=wlr_output_commit_state',
+              '-Wl,--wrap=wlr_scene_subsurface_tree_set_clip', '-Wl,--wrap=wlr_scene_rect_create',
+              '-Wl,--wrap=_Z24seaside_blur_finish_glesP12wlr_renderer',
+              '-Wl,--wrap=_Z26seaside_blur_uses_cpu_glesP12wlr_renderer',
+              '-Wl,--wrap=wlr_scene_output_build_state'],
+  link_with: [desktop_foundation, core, tty_foundation, config_foundation, capture_foundation,
+              automation_foundation, ipc_foundation, session_foundation, trace_foundation], install: false,
+)
+foreach scenario : ['unlock', 'confirmation', 'hotplug', 'crash', 'second-lock', 'held-input', 'grabs',
+                    'drag-and-menu', 'input-method', 'requests', 'capture', 'scanout', 'overlays', 'blur',
+                    'stuck-monitor', 'takeover', 'devices', 'teardown', 'random']
+  test('session-lock-' + scenario, session_lock_test, args: [scenario], suite: 'integration', timeout: 30)
+endforeach
 test('native-wayland-input', part4_fixture, args: ['wayland-input', wayland_input_client],
   suite: 'integration', timeout: 15,
 )

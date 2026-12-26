@@ -36,6 +36,8 @@ class Automation final {
     IpcResult request(int owner, std::string_view method, const IpcJson &params);
     void disconnect(int owner) noexcept;
     void projection_changed() noexcept;
+    // Lets go of every key and button that automation holds.
+    void release_all() noexcept;
 
   private:
     struct Connection;

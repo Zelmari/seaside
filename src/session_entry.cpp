@@ -2,8 +2,10 @@
 #include "background_effect.hpp"
 #include "build_info.hpp"
 #include "cursor_theme.hpp"
+#include "file_limit.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
+#include "lock_policy.hpp"
 #include "media_playback.hpp"
 #include "output_capture.hpp"
 #include "satellite.hpp"
@@ -15,6 +17,7 @@
 #include "session_commands.hpp"
 #include "session_control.hpp"
 #include "session_environment.hpp"
+#include "session_lock.hpp"
 #include "session_portal.hpp"
 #include "session_preferences.hpp"
 #include "session_services.hpp"
@@ -142,7 +145,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 return true;
             },
             [this](wlr_surface *surface) { return scene_.visible_output(surface); },
-            [this](wlr_output *output) { return desktop_.fullscreen_inhibits_idle(output); });
+            [this](wlr_output *output) {
+                // A hidden game must not keep a locked display on.
+                return !locked() && desktop_.fullscreen_inhibits_idle(output);
+            });
         if (!idle_) {
             return false;
         }
@@ -352,16 +358,36 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 2}); queue)
             browser_queue_ = std::move(*queue);
         outputs_.on_adaptive_sync_changed([this] { publish(); });
-        const auto accepts_requests = [this] { return ready_ && !stopping_ && !ipc_exiting_; };
+        const auto accepts_requests = [this] { return ready_ && !ending() && !locked(); };
         window_list_ = seaside::WindowList::create(server_.display(), desktop_, accepts_requests);
         workspace_list_ =
             seaside::WorkspaceList::create(server_.display(), desktop_, accepts_requests);
-        if (!window_list_ || !workspace_list_) {
+        lock_ = seaside::SessionLock::create(
+            server_.display(), scene_, *input_, desktop_,
+            {.available = [this] { return ready_ && !ending(); },
+             .others_dark = [this] { return drm_.darken_unused(); },
+             .blank =
+                 [this](wlr_output *output) {
+                     const bool dark = drm_.set_output_power(output, false);
+                     if (dark && !drm_.set_output_power(output, true)) {
+                         idle_->left_off(output);
+                     }
+                     return dark;
+                 },
+             .pointer =
+                 [this] {
+                     std::pair position{0.0, 0.0};
+                     (void)drm_.cursor_position(position.first, position.second);
+                     return position;
+                 },
+             .changed = [this](bool locked) { lock_changed(locked); },
+             .status_changed = [this] { report_lock(); }});
+        if (!window_list_ || !workspace_list_ || !lock_) {
             return false;
         }
         desktop_.on_metadata([this](seaside::WindowId id) {
             window_list_->update_metadata(id);
-            if (ipc_ && !stopping_) {
+            if (ipc_ && !stopping_ && !locked()) {
                 control_.publish_metadata(*ipc_, id);
             }
         });
@@ -427,6 +453,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         // Destroying the seat first would send data-control device events to
         // clients whose session is already ending.
         wl_display_destroy_clients(server_.display());
+        lock_.reset();
         drm_.set_observer(nullptr);
         desktop_.set_input(nullptr);
         commands_->reap();
@@ -613,11 +640,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (stopping_ || ipc_exiting_) {
             return false;
         }
-        if (keysym >= XKB_KEY_XF86Switch_VT_1 && keysym <= XKB_KEY_XF86Switch_VT_12) {
-            desktop_.cancel_drag();
-            if (!drm_.change_vt(keysym - XKB_KEY_XF86Switch_VT_1 + 1)) {
-                std::fprintf(stderr, "seaside: VT switch rejected\n");
-            }
+        if (switch_console(keysym)) {
             return true;
         }
         if (!ready_) {
@@ -632,12 +655,55 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         return true;
     }
 
+    bool locked_shortcut_pressed(uint32_t keysym) noexcept override {
+        return !ending() && switch_console(keysym);
+    }
+
   private:
     bool ending() const noexcept { return stopping_ || ipc_exiting_; }
+
+    bool switch_console(uint32_t keysym) noexcept {
+        if (keysym < XKB_KEY_XF86Switch_VT_1 || keysym > XKB_KEY_XF86Switch_VT_12) {
+            return false;
+        }
+        desktop_.cancel_drag();
+        if (!drm_.change_vt(keysym - XKB_KEY_XF86Switch_VT_1 + 1)) {
+            std::fprintf(stderr, "seaside: VT switch rejected\n");
+        }
+        return true;
+    }
+
+    // True as soon as the desktop is hidden. lock_status() says so only once
+    // every monitor has shown it.
+    bool locked() const noexcept { return lock_ && lock_->active(); }
+
+    IpcJson lock_status() const {
+        const auto status = lock_ ? lock_->status() : seaside::SessionLock::Status{};
+        return {{"locked", status.locked}, {"lock_screen", status.lock_screen}};
+    }
+
+    void lock_changed(bool locked) {
+        ipc_->set_locked(locked);
+        window_list_->set_paused(locked);
+        if (locked) {
+            automation_->release_all();
+            capture_->drop_pending();
+        }
+        idle_->visibility_changed();
+    }
+
+    void report_lock() {
+        ipc_->event("session.lock_changed", lock_status());
+        // The windows may have changed while nothing was sent about them.
+        publish();
+    }
 
     std::expected<bool, DesktopActionError>
     act(const Action &action, std::uint8_t modifiers = 0,
         std::optional<seaside::WindowId> window = {}) noexcept {
+        if (locked() && !seaside::action_works_while_locked(action.kind)) {
+            return std::unexpected(DesktopActionError::locked);
+        }
         switch (action.kind) {
         case ActionKind::media_play_pause:
             if (media_)
@@ -753,6 +819,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                     }
                 }
                 append_preferences_status(*result);
+                result->update(lock_status());
             }
             if (result && method == "query.settings") {
                 (*result)["power"] = power_status();
@@ -1142,7 +1209,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (!applying_config_ && !output_config_pending_ && ipc_ && !stopping_) {
             outputs_.sync_fullscreen(config_->transaction().active());
             outputs_.refresh();
-            control_.publish(*ipc_);
+            if (!locked()) {
+                control_.publish(*ipc_);
+            }
         }
     } catch (const std::exception &error) {
         std::fprintf(stderr, "seaside: could not publish control state: %s\n", error.what());
@@ -1151,7 +1220,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     // Unlike publish(), this also runs while monitors are away, such as on
     // another virtual terminal, because queries are answered then too.
     void publish_before(std::string_view query) noexcept try {
-        if (ipc_ && !stopping_) {
+        if (ipc_ && !stopping_ && !locked()) {
             control_.publish_before(query, *ipc_);
         }
     } catch (const std::exception &error) {
@@ -1630,6 +1699,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     // Null if Seaside doesn't draw with OpenGL ES.
     std::unique_ptr<seaside::BackgroundEffect> background_effect_;
     std::optional<seaside::Automation> automation_;
+    std::unique_ptr<seaside::SessionLock> lock_;
     seaside::OutputConfig outputs_;
     seaside::SessionControl control_;
     std::unique_ptr<LiveConfig> config_;
@@ -1776,6 +1846,7 @@ int main(int argc, char **argv) try {
         std::fputs("seaside FAIL: start on the active Linux console as a foreground job\n", stderr);
         return EXIT_FAILURE;
     }
+    seaside::raise_file_limit();
     if (setenv("XDG_CURRENT_DESKTOP", "Seaside", 1) != 0) {
         std::perror("seaside: could not set the current desktop");
         return EXIT_FAILURE;

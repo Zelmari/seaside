@@ -46,6 +46,7 @@ struct seaside_window_capture {
     struct wl_list painting;
     struct wl_listener request, new_session;
     uint64_t capture_generation;
+    bool paused;
 };
 static_assert(std::is_standard_layout_v<seaside_window_capture>);
 
@@ -131,7 +132,7 @@ static int capture_period_ms(const struct seaside_window_source *target) {
 /* Coalesce independent subsurface commits to one capture per refresh
  * period. The one-shot exists only during use. */
 static void schedule(struct seaside_window_source *target) {
-    if (target->timer && !target->scheduled) {
+    if (target->timer && !target->scheduled && !target->owner->paused) {
         target->scheduled =
             wl_event_source_timer_update(target->timer, capture_period_ms(target)) == 0;
     }
@@ -495,7 +496,7 @@ static void capture_render_ready(struct wlr_drm_syncobj_timeline_waiter *waiter)
     struct seaside_window_source *target = wl_container_of(waiter, target, waiter);
     wlr_drm_syncobj_timeline_waiter_finish(waiter);
     target->waiting_for_render = false;
-    if (deliver_rendered_buffer(target) && target->pending) {
+    if (!target->owner->paused && deliver_rendered_buffer(target) && target->pending) {
         schedule(target);
     }
 }
@@ -580,6 +581,9 @@ static void invalidate_source(struct seaside_window_source *target) {
 static int capture_tick(void *data) noexcept {
     struct seaside_window_source *target = static_cast<seaside_window_source *>(data);
     target->scheduled = false;
+    if (target->owner->paused) {
+        return 0;
+    }
     if (target->rendered_buffer &&
         (target->waiting_for_render || !deliver_rendered_buffer(target))) {
         return 0;
@@ -709,6 +713,11 @@ static void copy_frame(struct wlr_ext_image_capture_source_v1 *source,
                        struct wlr_ext_image_capture_source_v1_frame_event *data) noexcept {
     struct seaside_window_source *target = wl_container_of(source, target, source);
     struct window_frame *event = wl_container_of(data, event, base);
+    if (target->owner->paused) {
+        wlr_ext_image_copy_capture_frame_v1_fail(
+            frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+        return;
+    }
     struct wlr_buffer *buffer = event->buffer;
     struct painted_session *painting;
     wl_list_for_each(painting, &target->painted_sessions, link) {
@@ -777,8 +786,8 @@ static void source_request(struct wl_listener *listener, void *data) noexcept {
     struct wlr_ext_image_capture_source_v1 *source = nullptr;
     uid_t uid;
     wl_client_get_credentials(request->client, nullptr, &uid, nullptr);
-    if (uid == geteuid() && request->toplevel_handle->list == capture->list && target &&
-        valid_geometry(&target->toplevel->base->geometry)) {
+    if (!capture->paused && uid == geteuid() && request->toplevel_handle->list == capture->list &&
+        target && valid_geometry(&target->toplevel->base->geometry)) {
         source = &target->source;
     }
     wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(request, source);
@@ -864,9 +873,10 @@ void seaside_window_sanitize_text(char out[SEASIDE_WINDOW_TEXT_SIZE], const char
 }
 
 static struct wlr_ext_foreign_toplevel_handle_v1_state
-foreign_state(const struct wlr_xdg_toplevel *toplevel, struct foreign_metadata *metadata) {
-    seaside_window_sanitize_text(metadata->title, toplevel->title);
-    seaside_window_sanitize_text(metadata->app_id, toplevel->app_id);
+foreign_state(const struct seaside_window_source *target, struct foreign_metadata *metadata) {
+    const bool hidden = target->owner->paused;
+    seaside_window_sanitize_text(metadata->title, hidden ? nullptr : target->toplevel->title);
+    seaside_window_sanitize_text(metadata->app_id, hidden ? nullptr : target->toplevel->app_id);
     return wlr_ext_foreign_toplevel_handle_v1_state{
         .title = metadata->title,
         .app_id = metadata->app_id,
@@ -874,10 +884,9 @@ foreign_state(const struct wlr_xdg_toplevel *toplevel, struct foreign_metadata *
 }
 
 void seaside_window_capture_update_text(struct seaside_window_source *target) {
-    if (target) {
+    if (target && !target->owner->paused) {
         struct foreign_metadata metadata;
-        struct wlr_ext_foreign_toplevel_handle_v1_state state =
-            foreign_state(target->toplevel, &metadata);
+        struct wlr_ext_foreign_toplevel_handle_v1_state state = foreign_state(target, &metadata);
         wlr_ext_foreign_toplevel_handle_v1_update_state(target->handle, &state);
     }
 }
@@ -900,7 +909,7 @@ struct seaside_window_source *seaside_window_capture_map(struct seaside_window_c
     target->timer =
         wl_event_loop_add_timer(wl_display_get_event_loop(capture->display), capture_tick, target);
     struct foreign_metadata metadata;
-    struct wlr_ext_foreign_toplevel_handle_v1_state state = foreign_state(toplevel, &metadata);
+    struct wlr_ext_foreign_toplevel_handle_v1_state state = foreign_state(target, &metadata);
     target->handle =
         target->timer ? wlr_ext_foreign_toplevel_handle_v1_create(capture->list, &state) : nullptr;
     if (!target->handle) {
@@ -935,6 +944,19 @@ void seaside_window_capture_presented(struct seaside_window_source *target, bool
         if (target->active && !presented) {
             schedule(target);
         }
+    }
+}
+
+void seaside_window_capture_pause(struct seaside_window_capture *capture, bool paused) {
+    if (capture) {
+        capture->paused = paused;
+    }
+}
+
+void seaside_window_capture_resume(struct seaside_window_source *target) {
+    seaside_window_capture_update_text(target);
+    if (target && target->active) {
+        schedule(target);
     }
 }
 

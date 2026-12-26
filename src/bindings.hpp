@@ -6,6 +6,7 @@
 #include <expected>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -81,6 +82,12 @@ std::expected<Chord, Diagnostic> parse_chord(std::string_view value);
 std::expected<Action, Diagnostic> parse_action(std::string_view value, const Chord &chord);
 std::string format_chord(const Chord &chord);
 std::string format_action(const Action &action);
+// Every action with the name it has in the config.
+struct ActionName {
+    std::string_view name;
+    ActionKind kind;
+};
+std::span<const ActionName> action_names() noexcept;
 BindingMap legacy_default_bindings();
 const BindingMap &playback_bindings();
 BindingMap default_bindings();

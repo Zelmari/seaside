@@ -641,6 +641,40 @@ TEST_F(IdleTrial, ProgramsCanLockASessionLeftForAnotherTerminal) {
     EXPECT_EQ(program.events, "idle resumed ");
 }
 
+TEST_F(IdleTrial, WakesADisplayThatWasLeftOff) {
+    wlr_output unknown;
+    idle_->left_off(&unknown);
+    ASSERT_NO_FATAL_FAILURE(check());
+    EXPECT_TRUE(changes_.empty());
+
+    idle_->left_off(&left_);
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_EQ(changes_, (std::vector<PowerChange>{{&left_, true}}));
+
+    // It keeps refusing. After the second try, only input starts another.
+    rejection_target_ = &left_;
+    remaining_rejections_ = 2;
+    idle_->left_off(&left_);
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    ASSERT_NO_FATAL_FAILURE(advance(250ms));
+    ASSERT_NO_FATAL_FAILURE(advance(1min));
+    EXPECT_EQ(changes_.size(), 3u);
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_EQ(changes_.size(), 4u);
+    EXPECT_EQ(changes_.back(), (PowerChange{&left_, true}));
+
+    // While displays should sleep it stays off, and it wakes with the others.
+    ASSERT_NO_FATAL_FAILURE(advance(15min));
+    changes_.clear();
+    idle_->left_off(&left_);
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_TRUE(changes_.empty());
+    idle_->activity();
+    ASSERT_NO_FATAL_FAILURE(wait_for_check());
+    EXPECT_EQ(changes_.size(), 2u);
+}
+
 TEST_F(IdleTrial, RejectedPowerTransitionsRetryOnceAndRetainTheAppliedState) {
     rejection_target_ = &left_;
     remaining_rejections_ = 2;

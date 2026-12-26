@@ -1,6 +1,7 @@
 #include "ipc.hpp"
 
 #include "ipc_protocol.hpp"
+#include "lock_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -193,6 +194,7 @@ struct IpcServer::Impl {
     bool has_lock = false;
     bool exit_requested = false;
     bool exit_finished = false;
+    bool locked = false;
 };
 
 IpcServer::Impl::~Impl() noexcept {
@@ -527,6 +529,10 @@ bool IpcServer::Impl::Peer::request(std::string_view wire) {
     }
 
     const auto &method = record.object["method"].get_ref<const std::string &>();
+    if (server.locked && !method_works_while_locked(method)) {
+        respond(id, true, std::unexpected(ipc_locked_error()));
+        return true;
+    }
     if (method == "events.subscribe") {
         respond(id, true, IpcJson{{"subscribed", true}});
         events = closed ? 0 : *ipc::decode_event_choice(record.object["params"]);
@@ -805,7 +811,17 @@ const std::string &IpcServer::path() const noexcept {
 }
 
 void IpcServer::event(IpcEvent event, IpcJson data) noexcept {
-    impl_->publish(event, std::move(data));
+    if (!impl_->locked || event_works_while_locked(event.name())) {
+        impl_->publish(event, std::move(data));
+    }
+}
+
+void IpcServer::set_locked(bool locked) noexcept {
+    impl_->locked = locked;
+}
+
+IpcError ipc_locked_error() {
+    return {"locked", "The session is locked"};
 }
 
 void IpcServer::on_automation(PeerHandler handler, PeerClosed closed) {

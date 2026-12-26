@@ -1206,7 +1206,7 @@ static bool enable_output(struct tty_output *view, struct wlr_allocator *allocat
     wl_signal_add(&output->events.present, &view->present);
     if (drm->observer &&
         !drm->observer->output_added(output, view->x, view->y, view->width, view->height)) {
-        fail(drm, "could not attach an enabled DRM output");
+        reject_output(view, "it could not be added to the desktop");
         return false;
     }
     fprintf(stderr, "TTY DRM: enabled %s (%dx%d at %d mHz, connector %u)\n", output->name,
@@ -1518,6 +1518,18 @@ void TtyDrm::reconcile_cursor() noexcept {
     if (drm->evidence.active) {
         move_cursor(drm, drm->cursor_x, drm->cursor_y, false);
     }
+}
+
+bool TtyDrm::darken_unused() noexcept {
+    bool dark = true;
+    struct tty_output *view;
+    wl_list_for_each(view, &state_->outputs, link) {
+        if (view->output->enabled && !available(view)) {
+            // enable_pending() removes a rejected display from the session first.
+            dark &= !view->rejected && set_output_enabled(view->output, false, nullptr);
+        }
+    }
+    return dark;
 }
 
 void TtyDrm::reject_unpresented_cursors() noexcept {

@@ -256,6 +256,42 @@ wlr_output *Scene::visible_output(wlr_surface *surface) const noexcept {
     return seaside_scene_visible_output(bridge_.get(), surface);
 }
 
+bool Scene::lock(seaside_scene_lock_fn changed, void *data) noexcept {
+    return seaside_scene_lock(bridge_.get(), changed, data);
+}
+
+void Scene::unlock() noexcept {
+    seaside_scene_unlock(bridge_.get());
+}
+
+void Scene::lock_unwatch() noexcept {
+    seaside_scene_lock_unwatch(bridge_.get());
+}
+
+bool Scene::lock_covers() const noexcept {
+    return seaside_scene_lock_covers(bridge_.get());
+}
+
+void Scene::lock_retry() noexcept {
+    seaside_scene_lock_retry(bridge_.get());
+}
+
+void Scene::lock_blank(bool (*blank)(wlr_output *output, void *data), void *data) noexcept {
+    seaside_scene_lock_blank(bridge_.get(), blank, data);
+}
+
+void Scene::lock_abandoned(bool abandoned) noexcept {
+    seaside_scene_lock_abandoned(bridge_.get(), abandoned);
+}
+
+bool Scene::add_lock_surface(wlr_session_lock_surface_v1 *surface) noexcept {
+    return seaside_scene_add_lock_surface(bridge_.get(), surface);
+}
+
+wlr_surface *Scene::lock_keyboard(double x, double y) const noexcept {
+    return seaside_scene_lock_keyboard(bridge_.get(), x, y);
+}
+
 void Scene::watch_surfaces(wlr_compositor *compositor) noexcept {
     seaside_scene_watch_surfaces(bridge_.get(), compositor);
 }

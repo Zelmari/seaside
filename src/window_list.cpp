@@ -8,6 +8,7 @@
 
 #include <cstring>
 #include <new>
+#include <utility>
 
 extern "C" {
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
@@ -137,6 +138,7 @@ struct WindowListState {
     std::function<bool()> accepts_requests;
     wlr_foreign_toplevel_manager_v1 *manager;
     std::map<WindowId, ListedWindow> windows;
+    bool paused = false;
     Listener<WindowListState> manager_destroy;
 };
 
@@ -171,6 +173,9 @@ void WindowList::sync() noexcept try {
         const auto *window = windows.state().window(entry.first);
         return !window || !window->mapped;
     });
+    if (state_->paused) {
+        return;
+    }
     for (const auto &[id, window] : windows.state().windows()) {
         if (window.mapped && !listed.contains(id)) {
             listed.try_emplace(id, state_->desktop, state_->accepts_requests, id, state_->manager)
@@ -194,8 +199,18 @@ void WindowList::sync() noexcept try {
 }
 
 void WindowList::update_metadata(WindowId id) noexcept {
-    if (const auto window = state_->windows.find(id); window != state_->windows.end()) {
+    if (const auto window = state_->windows.find(id);
+        !state_->paused && window != state_->windows.end()) {
         window->second.send_metadata();
+    }
+}
+
+void WindowList::set_paused(bool paused) noexcept {
+    if (std::exchange(state_->paused, paused) && !paused) {
+        for (const auto &[id, window] : state_->windows) {
+            window.send_metadata();
+        }
+        sync();
     }
 }
 

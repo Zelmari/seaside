@@ -41,6 +41,10 @@ bool seaside_window_capture_get_info(const struct seaside_window_source *source,
                                      struct seaside_window_capture_info *info);
 void seaside_window_capture_presented(struct seaside_window_source *source, bool presented);
 void seaside_window_capture_cursor_changed(struct seaside_window_capture *capture);
+/* While paused, no window's pixels or titles leave: running captures get no
+ * frames and new ones are refused. Afterwards, resume every source. */
+void seaside_window_capture_pause(struct seaside_window_capture *capture, bool paused);
+void seaside_window_capture_resume(struct seaside_window_source *source);
 /* The source a capture session would drive. Benchmarks use it directly. */
 struct wlr_ext_image_capture_source_v1 *
 seaside_window_capture_source(struct seaside_window_source *source);

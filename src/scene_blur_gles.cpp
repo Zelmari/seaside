@@ -238,11 +238,23 @@ bool seaside_blur_waits_gles(wlr_renderer *renderer) {
     return wlr_renderer_is_gles2(renderer) && renderer->features.timeline;
 }
 
-void seaside_blur_finish_gles(wlr_renderer *renderer) {
-    if (wlr_renderer_is_gles2(renderer)) {
-        const CurrentContext context(renderer);
-        if (context.current) {
-            glFinish();
-        }
+bool seaside_blur_finish_gles(wlr_renderer *renderer) {
+    if (!wlr_renderer_is_gles2(renderer)) {
+        return true;
     }
+    const CurrentContext context(renderer);
+    if (context.current) {
+        glFinish();
+    }
+    return context.current;
+}
+
+bool seaside_blur_uses_cpu_gles(wlr_renderer *renderer) {
+    if (!wlr_renderer_is_gles2(renderer)) {
+        return false;
+    }
+    const CurrentContext context(renderer);
+    const auto *name =
+        context.current ? reinterpret_cast<const char *>(glGetString(GL_RENDERER)) : nullptr;
+    return name && (strstr(name, "llvmpipe") || strstr(name, "softpipe"));
 }

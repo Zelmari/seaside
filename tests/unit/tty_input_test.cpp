@@ -243,12 +243,18 @@ static void exercise_unusable_keyboard() noexcept {
     check(other && wlr_keyboard_group_add_keyboard(other, &keyboard),
           "cannot prepare the grouped keyboard");
     check(!input->snapshot().failed && observer.failures == 0, "input failed without a reason");
+    // Ending the session for it could leave a locked computer open.
     wl_signal_emit_mutable(&backend.events.new_input, &keyboard.base);
-    check(input->snapshot().failed && observer.failures == 1,
-          "an unusable keyboard was not reported");
+    check(keyboard.group == other && !input->snapshot().failed && observer.failures == 0,
+          "an unusable keyboard ended the session");
+    struct wlr_keyboard usable = {};
+    wlr_keyboard_init(&usable, &keyboard_impl, "second test keyboard");
+    wl_signal_emit_mutable(&backend.events.new_input, &usable.base);
+    check(usable.group && usable.group != other, "the next keyboard was not added");
 
     wlr_keyboard_group_destroy(other);
     input.reset();
+    wlr_keyboard_finish(&usable);
     wlr_keyboard_finish(&keyboard);
     wlr_backend_finish(&backend);
     wl_display_destroy(display);

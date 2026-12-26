@@ -30,6 +30,8 @@ class WindowList final {
     void sync() noexcept;
     // Sends the window's current title and app ID.
     void update_metadata(WindowId id) noexcept;
+    // While paused, only windows that close are sent. Resuming sends the rest.
+    void set_paused(bool paused) noexcept;
 
   private:
     explicit WindowList(std::unique_ptr<WindowListState> state) noexcept;

@@ -121,7 +121,8 @@ acceleration disabled, run `kmscon-launch-gui env WLR_RENDERER=pixman seaside`.
 
 At startup, expect a black desktop with no windows. A panel is optional. Press **Super+Enter** to open `foot`.
 In that terminal, run `seasidectl status` to confirm the session is ready or
-`seasidectl exit` to return to the same logged-in TTY. Close or save your work
+`seasidectl exit` to return to the same logged-in TTY. If you use a lock screen,
+[start Seaside with `exec seaside`](#lock-the-screen) instead. Close or save your work
 before ending the desktop session. Seaside checks PipeWire, the user service
 manager and portals in the background. The `integrations` field in
 `seasidectl status` shows which are checking, available or unavailable.
@@ -913,6 +914,66 @@ swayidle -w timeout 300 'brightnessctl --save set 10%' resume 'brightnessctl --r
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks).
 
+### Lock the screen
+
+Lock screens that use the standard lock protocol (`ext_session_lock_v1`) work in
+Seaside. `swaylock` is one. Install it, then add a shortcut to
+`~/.config/seaside/config.toml`:
+
+```toml
+[keybinds]
+"Super+Escape" = "exec swaylock -f"
+```
+
+To lock after five minutes and before the computer goes to sleep, run
+`swayidle`, for example as an autostart command:
+
+```toml
+[autostart]
+commands = ["swayidle -w timeout 300 'swaylock -f' before-sleep 'swaylock -f'"]
+```
+
+Keep both options. With `-f`, `swaylock` returns once every monitor has really
+hidden the desktop. With `-w`, `swayidle` waits for that before it lets the
+computer sleep. So the desktop is not on the screen when the computer wakes up.
+
+Start Seaside with `exec seaside` if you lock your screen. Otherwise the console
+is still logged in behind Seaside, and anyone can use it if Seaside ever crashes.
+With `exec`, the login ends together with Seaside. To start it like that at
+every login on the first console, add this line to the end of `~/.zprofile` or
+`~/.bash_profile`:
+
+```sh
+[ "$(tty)" = /dev/tty1 ] && exec seaside
+```
+
+Log out of other consoles before you leave the computer. The lock covers the
+desktop only.
+
+While the session is locked:
+
+- **Nothing shows the desktop.** Monitors that wake up or are plugged in start
+  black. Behind a see-through lock screen there is only black, and no blur.
+  Screenshots and screen sharing show the lock screen. Sharing a single window
+  pauses until you unlock.
+- **Input goes to the lock screen only.** The one shortcut that works is
+  **Ctrl+Alt+F1** to **F12** for another virtual terminal. Media keys and
+  on-screen keyboards do not work.
+- **Nothing controls the desktop.** Taskbars, workspace buttons and most
+  `seasidectl` commands are refused, also `seasidectl exit`. Apps keep running,
+  and new windows open behind the lock. [Details](ipc.md#while-the-session-is-locked)
+- **Displays still turn off** after `display_off_after_minutes`, also while a
+  game or a video is open behind the lock.
+
+If the lock screen crashes, the monitors turn dark red and the session stays
+locked. Switch to another virtual terminal, log in, run
+`systemd-run --user swaylock`, and switch back. Then type your password as
+usual.
+
+The lock keeps out people, not programs. Any program that runs as your user can
+start a lock screen, and a clipboard manager keeps recording what apps copy.
+[Sandboxed apps](#sandboxed-apps) cannot lock the session.
+
 ### Sandboxed apps
 
 Seaside recognises Flatpak apps, and any other sandbox that uses the Wayland
@@ -922,9 +983,10 @@ up.
 - **What they can do.** Show windows, take input, copy and paste, keep the
   screen awake and ask for focus, like any other app.
 - **What they cannot do.** Record the screen or other windows, list or control
-  windows, see or switch workspaces, see when you are away, read the clipboard in
-  the background, add panels or overlays, or type into other apps. Screen sharing goes through the
-  desktop portal instead, where you choose what to share.
+  windows, see or switch workspaces, see when you are away, lock the session, read
+  the clipboard in the background, add panels or overlays, or type into other
+  apps. Screen sharing goes through the desktop portal instead, where you choose
+  what to share.
 - **Limits.** Many Flatpak apps also have X11 access, which Seaside cannot
   restrict. Over X11 they can watch other X11 apps and use the clipboard in the
   background. `flatpak override --user --nosocket=x11 --nosocket=fallback-x11 APP`
