@@ -255,6 +255,21 @@ TEST_F(ConfigTest, OverlaysOverFullscreenIsWrittenNextToTheOtherRenderSettings) 
               Setting::overlays_over_fullscreen);
 }
 
+TEST_F(ConfigTest, FloatFixedSizeIsWrittenIntoTheWindowTable) {
+    using seaside::Setting;
+    const std::string before = "[window]\ntiling = true # tiles\n\n[idle]\n";
+    const auto active = seaside::parse_config(before);
+    ASSERT_TRUE(active);
+    const auto off = seaside::rewrite_setting(before, *active, {Setting::float_fixed_size, false});
+    ASSERT_TRUE(off) << off.error().message;
+    EXPECT_EQ(*off, "[window]\nfloat_fixed_size = false\ntiling = true # tiles\n\n[idle]\n");
+    EXPECT_FALSE(seaside::parse_config(*off)->window.float_fixed_size);
+    const auto on = seaside::rewrite_setting(*off, *active, {Setting::float_fixed_size, true});
+    ASSERT_TRUE(on) << on.error().message;
+    EXPECT_TRUE(seaside::parse_config(*on)->window.float_fixed_size);
+    EXPECT_EQ(seaside::parse_setting("window.float_fixed_size"), Setting::float_fixed_size);
+}
+
 TEST_F(ConfigTest, TearingAndOverlaysSkipTheOutputApply) {
     const auto active = seaside::default_config().render;
     auto candidate = active;

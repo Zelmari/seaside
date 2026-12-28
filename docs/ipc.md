@@ -468,7 +468,7 @@ No parameters. Command: `seasidectl settings`
 | `keybinds` | array | The same as `bindings` in [`query.bindings`](#querybindings) |
 | `night_light` | object | The same as the result of [`query.night_light`](#querynight_light) |
 | `idle` | object | `display_off_after_minutes`, from 0 (never) to 1440 |
-| `window` | object | `allow_edge_drag`, a boolean |
+| `window` | object | `allow_edge_drag` and `float_fixed_size`, booleans |
 | `clipboard` | object | `history`, a boolean |
 | `render` | object | `tearing` is the mode, as in [`query.tearing`](#querytearing). `overlays_over_fullscreen` is a boolean. `adaptive_sync` is the whole result of [`query.adaptive_sync`](#queryadaptive_sync). |
 | `power` | object | The power profile, see below |
@@ -511,7 +511,7 @@ for each configured file type, with the type as the key. Each has these fields:
   "night_light":{"configured_enabled":true,"enabled":true,"temperature_kelvin":4500,
     "outputs":[{"output_id":"out-1","supported":true,"applied":true,"reason":null}]},
   "idle":{"display_off_after_minutes":15},
-  "window":{"allow_edge_drag":true},
+  "window":{"allow_edge_drag":true,"float_fixed_size":true},
   "clipboard":{"history":false},
   "render":{"tearing":"client","overlays_over_fullscreen":false,
     "adaptive_sync":{"mode":"fullscreen","outputs":[{"output_id":"out-1","supported":true,
@@ -1381,6 +1381,7 @@ Command: `seasidectl settings set SETTING VALUE`, and for shortcuts
 | `power.profile` | `saver`, `balanced`, `performance`, or null to leave the profile alone |
 | `idle.display_off_after_minutes` | integer from 0 (never) to 1440 |
 | `window.allow_edge_drag` | boolean |
+| `window.float_fixed_size` | boolean: whether new windows that cannot change size open floating |
 | `clipboard.history` | boolean |
 | `render.adaptive_sync` | `off`, `fullscreen`, `always` or `toggle` |
 | `render.tearing` | `off`, `client`, `always` or `toggle` |
