@@ -529,7 +529,7 @@
              (SurfaceRole::Popup(Some(data)), false)
 --- /dev/null
 +++ b/src/server/overlay.rs
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,285 @@
 +//! X11 popups that belong to no window, such as notifications.
 +//!
 +//! They stay where the X11 client puts them. The window's surface becomes a subsurface of an
@@ -684,6 +684,14 @@
 +
 +    fn create_base(&self, entity: Entity, output: Entity) -> Option<Base> {
 +        let overlays = self.overlays.as_ref()?;
++        let output_proxy = self
++            .world
++            .get::<&client::wl_output::WlOutput>(output)
++            .ok()?;
++        let popup = self
++            .world
++            .get::<&client::wl_surface::WlSurface>(entity)
++            .ok()?;
 +        let surface = self
 +            .compositor
 +            .create_surface(&self.qh, decoration::DecorationMarker { parent: entity });
@@ -693,12 +701,7 @@
 +
 +        let layer = overlays.shell.get_layer_surface(
 +            &surface,
-+            Some(
-+                &*self
-+                    .world
-+                    .get::<&client::wl_output::WlOutput>(output)
-+                    .ok()?,
-+            ),
++            Some(&*output_proxy),
 +            Layer::Overlay,
 +            NAMESPACE.into(),
 +            &self.qh,
@@ -713,10 +716,6 @@
 +        layer.set_exclusive_zone(-1);
 +        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
 +
-+        let popup = self
-+            .world
-+            .get::<&client::wl_surface::WlSurface>(entity)
-+            .ok()?;
 +        let subsurface = self
 +            .subcompositor
 +            .get_subsurface(&popup, &surface, &self.qh, ());
@@ -743,6 +742,14 @@
 +
 +    /// Shows a popup at the position of its X11 window.
 +    pub(super) fn place_overlay(&mut self, entity: Entity) {
++        // Xwayland can destroy the surface before the bridge reads the window's unmap.
++        if !self
++            .world
++            .satisfies::<(&client::wl_surface::WlSurface, &SurfaceScaleFactor)>(entity)
++            .unwrap_or(false)
++        {
++            return;
++        }
 +        let dims = self.world.get::<&WindowData>(entity).unwrap().attrs.dims;
 +        let (has_base, current) = match &*self.world.get::<&SurfaceRole>(entity).unwrap() {
 +            SurfaceRole::Overlay(Some(overlay)) => {
@@ -810,7 +817,7 @@
 +}
 --- a/src/server/tests.rs
 +++ b/src/server/tests.rs
-@@ -3946,3 +3946,364 @@ fn private_seat_activates_hidden_window() {
+@@ -3946,3 +3946,394 @@ fn private_seat_activates_hidden_window() {
      assert_eq!(f.connection().active_windows[6..], [None]);
      assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
  }
@@ -1174,6 +1181,36 @@
 +    f.run();
 +    let (_, position, _) = overlay_of(&f, window);
 +    assert_eq!(position, testwl::Vec2 { x: 40, y: 10 });
++}
++
++#[test]
++fn overlay_without_surface_survives_output_changes() {
++    use crate::xstate::WindowRole;
++    let (mut f, comp) = new_overlay_fixture();
++    let (_, output) = f.new_output(0, 0);
++    f.run();
++    let window = Window::new(1);
++    let (surface, _) = map_unparented(
++        &mut f,
++        &comp,
++        window,
++        WindowRole::Utility,
++        dims(10, 10, 30, 30),
++    );
++    let (base, _, _) = overlay_of(&f, window);
++    // Xwayland can destroy the surface before the bridge reads the window's unmap.
++    surface.obj.destroy();
++    f.run();
++    assert!(f.testwl.get_surface_data(base).is_none());
++    let surfaces = f.testwl.created_surfaces().len();
++
++    f.new_output(1000, 0);
++    f.remove_output(output);
++    f.run();
++    assert_eq!(f.testwl.created_surfaces().len(), surfaces);
++
++    f.satellite.unmap_window(window);
++    f.run();
 +}
 --- a/src/xstate/mod.rs
 +++ b/src/xstate/mod.rs
