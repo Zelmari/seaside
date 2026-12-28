@@ -1,0 +1,1449 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -870,6 +870,7 @@ dependencies = [
+  "rustix",
+  "rustversion",
+  "wayland-protocols",
++ "wayland-protocols-wlr",
+  "wayland-server",
+  "wl_drm",
+ ]
+@@ -1141,6 +1142,7 @@ dependencies = [
+  "wayland-client",
+  "wayland-protocols",
+  "wayland-scanner",
++ "wayland-server",
+ ]
+ 
+ [[package]]
+--- a/src/server/automation.rs
++++ b/src/server/automation.rs
+@@ -171,7 +171,7 @@ fn center(pixel: i32) -> f64 {
+ }
+ 
+ impl Automation {
+-    fn same_client(&self, a: x::Window, b: x::Window) -> bool {
++    pub fn same_client(&self, a: x::Window, b: x::Window) -> bool {
+         a.resource_id() & !self.resource_mask == b.resource_id() & !self.resource_mask
+     }
+ 
+--- a/src/server/clientside.rs
++++ b/src/server/clientside.rs
+@@ -1,4 +1,5 @@
+ use super::decoration::DecorationMarker;
++use super::overlay::{BaseData, TransparentBuffer};
+ 
+ use super::{GlobalName, ObjectEvent};
+ use hecs::{Entity, World};
+@@ -15,6 +16,9 @@ use smithay_client_toolkit::{
+         offer::PrimarySelectionOffer,
+         selection::PrimarySelectionSourceHandler,
+     },
++    reexports::protocols_wlr::layer_shell::v1::client::{
++        zwlr_layer_shell_v1::ZwlrLayerShellV1, zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
++    },
+ };
+ use std::rc::Rc;
+ use std::sync::{Mutex, OnceLock, mpsc};
+@@ -249,6 +253,7 @@ pub type Event<T> = <T as Proxy>::Event;
+ delegate_noop!(MyWorld: WlCompositor);
+ delegate_noop!(MyWorld: WlSubcompositor);
+ delegate_noop!(MyWorld: WlRegion);
++delegate_noop!(MyWorld: ZwlrLayerShellV1);
+ delegate_noop!(MyWorld: ignore WlShm);
+ delegate_noop!(MyWorld: ignore ZwpLinuxDmabufV1);
+ delegate_noop!(MyWorld: ZwpRelativePointerManagerV1);
+@@ -342,6 +347,41 @@ impl Dispatch<WlSurface, DecorationMarker> for MyWorld {
+     }
+ }
+ 
++impl Dispatch<WlBuffer, TransparentBuffer> for MyWorld {
++    fn event(
++        _: &mut Self,
++        _: &WlBuffer,
++        _: <WlBuffer as Proxy>::Event,
++        _: &TransparentBuffer,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<ZwlrLayerSurfaceV1, BaseData> for MyWorld {
++    fn event(
++        state: &mut Self,
++        layer: &ZwlrLayerSurfaceV1,
++        event: <ZwlrLayerSurfaceV1 as Proxy>::Event,
++        base: &BaseData,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            Event::<ZwlrLayerSurfaceV1>::Configure { serial, .. } => {
++                layer.ack_configure(serial);
++                base.surface.attach(Some(&base.buffer), 0, 0);
++                base.surface.commit();
++            }
++            Event::<ZwlrLayerSurfaceV1>::Closed => {
++                state.events.push((base.entity, layer.clone().into()));
++            }
++            _ => {}
++        }
++    }
++}
++
+ macro_rules! push_events {
+     ($type:ident) => {
+         impl Dispatch<$type, Entity> for MyWorld {
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -4,6 +4,7 @@ use super::*;
+ use hecs::{CommandBuffer, World};
+ use log::{debug, error, trace, warn};
+ use macros::simple_event_shunt;
++use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
+ use std::os::fd::AsFd;
+ use wayland_client::{Proxy, protocol as client};
+ use wayland_protocols::{
+@@ -67,6 +68,7 @@ pub(crate) enum SurfaceEvents {
+     Popup(xdg_popup::Event),
+     FractionalScale(wp_fractional_scale_v1::Event),
+     DecorationEvent(zxdg_toplevel_decoration_v1::Event),
++    OverlayClosed(ZwlrLayerSurfaceV1),
+ }
+ macro_rules! impl_from {
+     ($type:ty, $variant:ident) => {
+@@ -83,6 +85,7 @@ impl_from!(xdg_toplevel::Event, Toplevel);
+ impl_from!(xdg_popup::Event, Popup);
+ impl_from!(wp_fractional_scale_v1::Event, FractionalScale);
+ impl_from!(zxdg_toplevel_decoration_v1::Event, DecorationEvent);
++impl_from!(ZwlrLayerSurfaceV1, OverlayClosed);
+ 
+ impl Event for SurfaceEvents {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+@@ -91,6 +94,13 @@ impl Event for SurfaceEvents {
+             SurfaceEvents::XdgSurface(event) => Self::xdg_event(event, target, state),
+             SurfaceEvents::Toplevel(event) => Self::toplevel_event(event, target, state),
+             SurfaceEvents::Popup(event) => Self::popup_event(event, target, state),
++            SurfaceEvents::OverlayClosed(layer) => {
++                if let Ok(mut role) = state.world.get::<&mut SurfaceRole>(target) {
++                    if let SurfaceRole::Overlay(Some(overlay)) = &mut *role {
++                        overlay.closed(&layer);
++                    }
++                }
++            }
+             SurfaceEvents::FractionalScale(event) => match event {
+                 wp_fractional_scale_v1::Event::PreferredScale { scale } => {
+                     let state = state.deref_mut();
+@@ -118,6 +128,16 @@ impl Event for SurfaceEvents {
+                             state.world.query_one(target).unwrap(),
+                         );
+                     }
++                    // Overlays get no configure event that would commit the new size.
++                    if matches!(
++                        entity.get::<&SurfaceRole>().as_deref(),
++                        Some(SurfaceRole::Overlay(_))
++                    ) {
++                        entity
++                            .get::<&client::wl_surface::WlSurface>()
++                            .unwrap()
++                            .commit();
++                    }
+                 }
+                 _ => unreachable!(),
+             },
+@@ -206,6 +226,13 @@ impl SurfaceEvents {
+                 };
+ 
+                 surface.enter(&output);
++                if matches!(
++                    data.get::<&SurfaceRole>().as_deref(),
++                    Some(SurfaceRole::Overlay(_))
++                ) {
++                    // The X11 window decides on the output, not the other way around.
++                    return;
++                }
+                 let on_output = OnOutput(output_entity);
+ 
+                 debug!("{} entered {}", surface.id(), output.id());
+@@ -255,9 +282,14 @@ impl SurfaceEvents {
+                     return;
+                 };
+                 surface.leave(&output);
+-                if data
+-                    .get::<&OnOutput>()
+-                    .is_some_and(|o| o.0 == output_entity)
++                let overlay = matches!(
++                    data.get::<&SurfaceRole>().as_deref(),
++                    Some(SurfaceRole::Overlay(_))
++                );
++                if !overlay
++                    && data
++                        .get::<&OnOutput>()
++                        .is_some_and(|o| o.0 == output_entity)
+                 {
+                     cmd.remove_one::<OnOutput>(target);
+                 }
+@@ -345,27 +377,7 @@ impl SurfaceEvents {
+             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
+         }
+ 
+-        let (surface, attach, callback) = state
+-            .world
+-            .query_one_mut::<(
+-                &client::wl_surface::WlSurface,
+-                Option<&SurfaceAttach>,
+-                Option<&WlCallback>,
+-            )>(target)
+-            .unwrap();
+-
+-        let mut cmd = CommandBuffer::new();
+-
+-        if let Some(SurfaceAttach { buffer, x, y }) = attach {
+-            surface.attach(buffer.as_ref(), *x, *y);
+-            cmd.remove_one::<SurfaceAttach>(target);
+-        }
+-        if let Some(cb) = callback {
+-            surface.frame(&state.qh, cb.clone());
+-            cmd.remove_one::<client::wl_callback::WlCallback>(target);
+-        }
+-        surface.commit();
+-        cmd.run_on(&mut state.world);
++        commit_attached(state, target);
+     }
+ 
+     fn toplevel_event<C: XConnection>(
+@@ -472,6 +484,34 @@ impl SurfaceEvents {
+     }
+ }
+ 
++/// Commits what Xwayland attached to a surface before it had a role.
++pub(super) fn commit_attached(
++    state: &mut InnerServerState<impl X11Selection + 'static>,
++    target: Entity,
++) {
++    let (surface, attach, callback) = state
++        .world
++        .query_one_mut::<(
++            &client::wl_surface::WlSurface,
++            Option<&SurfaceAttach>,
++            Option<&WlCallback>,
++        )>(target)
++        .unwrap();
++
++    let mut cmd = CommandBuffer::new();
++
++    if let Some(SurfaceAttach { buffer, x, y }) = attach {
++        surface.attach(buffer.as_ref(), *x, *y);
++        cmd.remove_one::<SurfaceAttach>(target);
++    }
++    if let Some(cb) = callback {
++        surface.frame(&state.qh, cb.clone());
++        cmd.remove_one::<client::wl_callback::WlCallback>(target);
++    }
++    surface.commit();
++    cmd.run_on(&mut state.world);
++}
++
+ pub(super) fn update_surface_viewport(
+     world: &World,
+     mut surface_query: hecs::QueryOne<(
+@@ -492,6 +532,14 @@ pub(super) fn update_surface_viewport(
+         viewport.set_destination(width, height);
+     }
+ 
++    if let Some(SurfaceRole::Overlay(Some(overlay))) = role.as_deref() {
++        let offset = &window_data.output_offset;
++        overlay.set_position(
++            f64::from(i32::from(dims.x) - offset.x) / scale_factor.0,
++            f64::from(i32::from(dims.y) - offset.y) / scale_factor.0,
++        );
++    }
++
+     let mut toplevel_data = match &mut role {
+         Some(SurfaceRole::Toplevel(Some(data))) => Some(data),
+         _ => None,
+@@ -732,7 +780,7 @@ impl Event for client::wl_pointer::Event {
+                 let server = state.world.get::<&WlPointer>(target).unwrap();
+                 cmd.insert(target, (*scale,));
+ 
+-                let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
++                let surface_is_popup = !matches!(role, SurfaceRole::Toplevel(_));
+                 let mut do_enter = || {
+                     debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
+                     server.enter(serial, surface, x, y);
+@@ -1135,6 +1183,17 @@ pub(super) struct OutputDimensions {
+     rotated_90: bool,
+ }
+ 
++impl OutputDimensions {
++    /// The size as it appears on the output.
++    pub fn size(&self) -> (i32, i32) {
++        if self.rotated_90 {
++            (self.height, self.width)
++        } else {
++            (self.width, self.height)
++        }
++    }
++}
++
+ impl Default for OutputDimensions {
+     fn default() -> Self {
+         Self {
+@@ -1402,6 +1461,7 @@ impl OutputEvent {
+                     debug!("{} dimensions: {width}x{height}", output.id());
+                 }
+                 output.mode(convert_wenum(flags), width, height, refresh);
++                state.outputs_changed = true;
+             }
+             Event::Scale { factor } => {
+                 debug!(
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -3,6 +3,7 @@ mod clientside;
+ mod decoration;
+ mod dispatch;
+ mod event;
++mod overlay;
+ pub(crate) mod selection;
+ #[cfg(test)]
+ mod tests;
+@@ -18,6 +19,7 @@ use clientside::MyWorld;
+ use decoration::{DecorationsData, DecorationsDataSatellite};
+ use hecs::{DynamicBundle, Entity};
+ use log::{debug, error, warn};
++use overlay::{OverlayData, Overlays};
+ use rustix::event::{PollFd, PollFlags, poll};
+ use rustix::fs::Timespec;
+ use smithay_client_toolkit::activation::ActivationState;
+@@ -196,6 +198,8 @@ struct SurfaceSerial([u32; 2]);
+ enum SurfaceRole {
+     Toplevel(Option<ToplevelData>),
+     Popup(Option<PopupData>),
++    /// A popup that belongs to no window.
++    Overlay(Option<OverlayData>),
+ }
+ 
+ impl SurfaceRole {
+@@ -203,6 +207,7 @@ impl SurfaceRole {
+         match self {
+             SurfaceRole::Toplevel(t) => t.as_ref().map(|t| &t.xdg),
+             SurfaceRole::Popup(p) => p.as_ref().map(|p| &p.xdg),
++            SurfaceRole::Overlay(_) => None,
+         }
+     }
+ 
+@@ -210,6 +215,7 @@ impl SurfaceRole {
+         match self {
+             SurfaceRole::Toplevel(t) => t.as_mut().map(|t| &mut t.xdg),
+             SurfaceRole::Popup(p) => p.as_mut().map(|p| &mut p.xdg),
++            SurfaceRole::Overlay(_) => None,
+         }
+     }
+ 
+@@ -227,6 +233,7 @@ impl SurfaceRole {
+                 p.popup.destroy();
+                 p.xdg.surface.destroy();
+             }
++            SurfaceRole::Overlay(Some(o)) => o.destroy(),
+             _ => {}
+         }
+     }
+@@ -502,12 +509,15 @@ pub struct InnerServerState<S: X11Selection> {
+     viewporter: WpViewporter,
+     fractional_scale: Option<WpFractionalScaleManagerV1>,
+     decoration_manager: Option<ZxdgDecorationManagerV1>,
++    overlays: Option<Overlays>,
+     selection_states: selection::SelectionStates<S>,
+     last_kb_serial: Option<(client::wl_seat::WlSeat, u32)>,
+     activation_state: Option<ActivationState>,
+     global_output_offset: GlobalOutputOffset,
+     global_offset_updated: bool,
+     updated_outputs: Vec<Entity>,
++    /// An output is gone or has a new size.
++    outputs_changed: bool,
+     new_scale: Option<f64>,
+     current_scale: f64,
+     automation: Automation,
+@@ -573,6 +583,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
+             .ok();
+ 
++        let overlays = Overlays::new(&global_list, &shm, &qh);
++
+         let selection_states = selection::SelectionStates::new(&global_list, &qh);
+ 
+         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
+@@ -606,6 +618,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+             shm,
+             viewporter,
+             fractional_scale,
++            overlays,
+             selection_states,
+             last_kb_serial: None,
+             activation_state,
+@@ -621,6 +634,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+             },
+             global_offset_updated: false,
+             updated_outputs: Vec::new(),
++            outputs_changed: false,
+             new_scale: None,
+             current_scale: 1.0,
+             automation: Automation::default(),
+@@ -780,6 +794,10 @@ impl<C: XConnection> ServerState<C> {
+             }
+         }
+ 
++        if std::mem::take(&mut self.outputs_changed) {
++            self.restore_overlays();
++        }
++
+         {
+             if let Some(FocusData {
+                 window,
+@@ -910,6 +928,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             .is_some_and(|role| matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.suspended))
+     }
+ 
++    fn is_fullscreen(&self, window: x::Window) -> bool {
++        self.windows
++            .get(&window)
++            .and_then(|entity| self.world.get::<&SurfaceRole>(*entity).ok())
++            .is_some_and(|role| matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.fullscreen))
++    }
++
+     fn handle_globals(&mut self) {
+         let globals = std::mem::take(&mut self.world.new_globals);
+         handle_new_globals::<S>(&mut self.globals_map, &self.dh, &globals);
+@@ -935,6 +960,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+     }
+ 
+     fn remove_output(&mut self, global: GlobalName) {
++        self.outputs_changed = true;
+         let query = self
+             .world
+             .query_mut::<(&WlOutput, &GlobalName)>()
+@@ -1264,6 +1290,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+                 );
+                 popup.popup.reposition(&popup.positioner, 0);
+             }
++            SurfaceRole::Overlay(Some(_)) => {
++                drop(query);
++                drop(win);
++                let entity = data.entity();
++                self.place_overlay(entity);
++            }
+             SurfaceRole::Toplevel(Some(_)) => {
+                 win.attrs.dims.width = dims.width;
+                 win.attrs.dims.height = dims.height;
+@@ -1320,6 +1352,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+         }
+ 
+         if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
++            if matches!(role, SurfaceRole::Overlay(_)) {
++                let _ = self.world.remove_one::<OnOutput>(entity.unwrap());
++            }
+             role.destroy();
+         }
+     }
+@@ -1548,11 +1583,37 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+         }
+     }
+ 
+-    /// Creates the appropriate xdg role (toplevel or popup) for the given window.
+-    /// Returns `true` if the created window is a toplevel.
++    /// Finds the window that a popup opens next to. X11 clients rarely name it.
++    fn popup_parent(&self, popup: x::Window, attrs: &WindowAttributes) -> Option<x::Window> {
++        let driven = self.automation.popup_parent(popup);
++        let parent = driven.or(self.last_hovered).or(self.last_focused_toplevel);
++        if driven.is_some() || !attrs.override_redirect || self.overlays.is_none() {
++            return parent;
++        }
++
++        let same_client = |w: &x::Window| self.automation.same_client(*w, popup);
++        let parent = parent.filter(|w| !self.is_suspended(*w)).or_else(|| {
++            // The pointer was last in a window that is hidden now, so this popup came from
++            // elsewhere, such as a tray icon or a keyboard shortcut.
++            self.last_focused_toplevel
++                .filter(|w| !self.is_suspended(*w) && same_client(w))
++        });
++        parent.filter(|w| match attrs.role {
++            // Steam's notifications are utility windows. Their client often has a window under the
++            // pointer, but they belong to none, except a fullscreen one that hides all others.
++            WindowRole::Utility | WindowRole::Notification => {
++                same_client(w) && self.is_fullscreen(*w)
++            }
++            _ => true,
++        })
++    }
++
++    /// Gives a window the role of a toplevel, a popup, or an overlay if it is a popup without a
++    /// parent. Returns `true` if the created window is a toplevel.
+     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
+         let xdg_surface;
+         let mut popup_for = None;
++        let mut overlay = false;
+         let mut fullscreen = false;
+         let splash;
+ 
+@@ -1562,15 +1623,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+             surface.attach(None, 0, 0);
+             surface.commit();
+ 
+-            xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
+-
+             let window_data = data.get::<&WindowData>().unwrap();
+             if window_data.attrs.role.is_popup() {
+-                popup_for = self
+-                    .automation
+-                    .popup_parent(window)
+-                    .or(self.last_hovered)
+-                    .or(self.last_focused_toplevel);
++                popup_for = self.popup_parent(window, &window_data.attrs);
++                overlay = popup_for.is_none()
++                    && window_data.attrs.override_redirect
++                    && self.overlays.is_some();
+             }
+             splash = window_data.attrs.role == WindowRole::Splash;
+ 
+@@ -1579,11 +1637,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+                 if dimensions.width == width as i32 && dimensions.height == height as i32 {
+                     fullscreen = true;
+                     popup_for = None;
++                    overlay = false;
+                     break;
+                 }
+             }
++
++            xdg_surface =
++                (!overlay).then(|| self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity));
+         }
+ 
++        let Some(xdg_surface) = xdg_surface else {
++            self.create_overlay(window, entity);
++            return false;
++        };
++
+         let (role, is_toplevel) = if let Some(parent) = popup_for {
+             let data = self.create_popup(entity, xdg_surface, parent);
+             (SurfaceRole::Popup(Some(data)), false)
+--- /dev/null
++++ b/src/server/overlay.rs
+@@ -0,0 +1,278 @@
++//! X11 popups that belong to no window, such as notifications.
++//!
++//! They stay where the X11 client puts them. The window's surface becomes a subsurface of an
++//! invisible layer surface in the corner of a monitor, the base. This keeps them out of the
++//! compositor's window management, and lets them move, also to another monitor, without touching
++//! what Xwayland does with its surface.
++
++use super::*;
++use smithay_client_toolkit::{
++    reexports::protocols_wlr::layer_shell::v1::client::{
++        zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
++        zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
++    },
++    registry::SimpleGlobal,
++    shm::raw::RawPool,
++};
++use wayland_client::globals::GlobalList;
++
++pub(super) const NAMESPACE: &str = "seaside-x11-popup";
++
++/// Marks a buffer that is never written to again.
++pub(super) struct TransparentBuffer;
++
++/// What a base needs to answer the compositor.
++pub(super) struct BaseData {
++    pub entity: Entity,
++    pub surface: client::wl_surface::WlSurface,
++    pub buffer: client::wl_buffer::WlBuffer,
++}
++
++pub(super) struct Overlays {
++    shell: ZwlrLayerShellV1,
++    buffer: client::wl_buffer::WlBuffer,
++}
++
++impl Overlays {
++    pub fn new(
++        globals: &GlobalList,
++        shm: &client::wl_shm::WlShm,
++        qh: &QueueHandle<MyWorld>,
++    ) -> Option<Self> {
++        let shell = globals
++            .bind::<ZwlrLayerShellV1, _, _>(qh, 1..=4, ())
++            .inspect_err(|e| warn!("Popups without a window will become windows: {e}"))
++            .ok()?;
++        let mut pool = RawPool::new(4, &SimpleGlobal::<_, 1>::from_bound(shm.clone()))
++            .inspect_err(|e| warn!("Couldn't create a buffer for popups: {e}"))
++            .ok()?;
++        let format = client::wl_shm::Format::Argb8888;
++        let buffer = pool.create_buffer(0, 1, 1, 4, format, TransparentBuffer, qh);
++        Some(Self { shell, buffer })
++    }
++}
++
++#[derive(Debug)]
++struct Base {
++    output: Entity,
++    surface: client::wl_surface::WlSurface,
++    layer: ZwlrLayerSurfaceV1,
++    subsurface: client::wl_subsurface::WlSubsurface,
++}
++
++impl Drop for Base {
++    fn drop(&mut self) {
++        self.subsurface.destroy();
++        self.layer.destroy();
++        self.surface.destroy();
++    }
++}
++
++#[derive(Debug, Default)]
++pub(super) struct OverlayData {
++    /// Missing while there is no monitor to show it on.
++    base: Option<Base>,
++}
++
++impl OverlayData {
++    pub fn destroy(&mut self) {
++        self.base = None;
++    }
++
++    pub fn closed(&mut self, layer: &ZwlrLayerSurfaceV1) {
++        self.base.take_if(|base| base.layer == *layer);
++    }
++
++    /// Moves the popup to a position on its monitor.
++    pub fn set_position(&self, x: f64, y: f64) {
++        if let Some(base) = &self.base {
++            base.subsurface
++                .set_position(x.floor() as i32, y.floor() as i32);
++            base.surface.commit();
++        }
++    }
++}
++
++/// Where an output is for X11 clients.
++struct OutputRect {
++    x: i32,
++    y: i32,
++    width: i32,
++    height: i32,
++}
++
++impl OutputRect {
++    fn distance(&self, x: i32, y: i32) -> i64 {
++        let outside = |position: i32, start: i32, size: i32| {
++            i64::from((start - position).max(position - (start + size - 1)).max(0))
++        };
++        outside(x, self.x, self.width) + outside(y, self.y, self.height)
++    }
++
++    fn area(&self) -> i64 {
++        i64::from(self.width) * i64::from(self.height)
++    }
++}
++
++impl<S: X11Selection + 'static> InnerServerState<S> {
++    /// Finds the output that shows a window. It can still be outside of all of them, for example
++    /// to slide in from an edge.
++    fn overlay_output(
++        &self,
++        dims: &WindowDims,
++        current: Option<Entity>,
++    ) -> Option<(Entity, WindowOutputOffset)> {
++        let x = i32::from(dims.x) + i32::from(dims.width) / 2;
++        let y = i32::from(dims.y) + i32::from(dims.height) / 2;
++        let mut query = self
++            .world
++            .query::<(&OutputDimensions, &client::wl_output::WlOutput)>();
++        query
++            .iter()
++            .filter(|(_, (dimensions, _))| dimensions.width > 0 && dimensions.height > 0)
++            .map(|(entity, (dimensions, _))| {
++                let (width, height) = dimensions.size();
++                let rect = OutputRect {
++                    x: dimensions.x - self.global_output_offset.x.value,
++                    y: dimensions.y - self.global_output_offset.y.value,
++                    width,
++                    height,
++                };
++                // Outputs with a scale can overlap for X11 clients.
++                let order = (rect.distance(x, y), current != Some(entity), rect.area());
++                let offset = WindowOutputOffset {
++                    x: rect.x,
++                    y: rect.y,
++                };
++                (order, entity, offset)
++            })
++            .min_by_key(|(order, entity, _)| (*order, entity.id()))
++            .map(|(_, entity, offset)| (entity, offset))
++    }
++
++    fn create_base(&self, entity: Entity, output: Entity) -> Option<Base> {
++        let overlays = self.overlays.as_ref()?;
++        let surface = self
++            .compositor
++            .create_surface(&self.qh, decoration::DecorationMarker { parent: entity });
++        let region = self.compositor.create_region(&self.qh, ());
++        surface.set_input_region(Some(&region));
++        region.destroy();
++
++        let layer = overlays.shell.get_layer_surface(
++            &surface,
++            Some(
++                &*self
++                    .world
++                    .get::<&client::wl_output::WlOutput>(output)
++                    .ok()?,
++            ),
++            Layer::Overlay,
++            NAMESPACE.into(),
++            &self.qh,
++            BaseData {
++                entity,
++                surface: surface.clone(),
++                buffer: overlays.buffer.clone(),
++            },
++        );
++        layer.set_size(1, 1);
++        layer.set_anchor(Anchor::Top | Anchor::Left);
++        layer.set_exclusive_zone(-1);
++        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
++
++        let popup = self
++            .world
++            .get::<&client::wl_surface::WlSurface>(entity)
++            .ok()?;
++        let subsurface = self
++            .subcompositor
++            .get_subsurface(&popup, &surface, &self.qh, ());
++        subsurface.set_desync();
++        Some(Base {
++            output,
++            surface,
++            layer,
++            subsurface,
++        })
++    }
++
++    pub(super) fn create_overlay(&mut self, window: x::Window, entity: Entity) {
++        debug!("creating overlay for {window:?}");
++        let role = SurfaceRole::Overlay(Some(OverlayData::default()));
++        self.world.insert_one(entity, role).unwrap();
++        self.place_overlay(entity);
++        if self.automation.is_isolated(window) {
++            let surface = self.world.get::<&client::wl_surface::WlSurface>(entity);
++            surface.unwrap().set_input_region(None);
++        }
++        event::commit_attached(self, entity);
++    }
++
++    /// Shows a popup at the position of its X11 window.
++    pub(super) fn place_overlay(&mut self, entity: Entity) {
++        let dims = self.world.get::<&WindowData>(entity).unwrap().attrs.dims;
++        let (has_base, current) = match &*self.world.get::<&SurfaceRole>(entity).unwrap() {
++            SurfaceRole::Overlay(Some(overlay)) => {
++                let current = overlay.base.as_ref().map(|base| base.output);
++                (current.is_some(), current)
++            }
++            _ => return,
++        };
++        let output = self.overlay_output(&dims, current);
++        if !has_base || output.map(|(output, _)| output) != current {
++            // The old base has to give up the surface first.
++            self.set_base(entity, None);
++            if let Some((output, _)) = output {
++                self.set_base(entity, self.create_base(entity, output));
++                self.world.insert_one(entity, OnOutput(output)).unwrap();
++                // Without this, a fractional scale is only known once the surface is shown.
++                let scale = self
++                    .world
++                    .get::<&OutputScaleFactor>(output)
++                    .ok()
++                    .filter(|scale| {
++                        matches!(**scale, OutputScaleFactor::Fractional(_))
++                            || self.fractional_scale.is_none()
++                    })
++                    .map(|scale| scale.get());
++                if let Some(scale) = scale {
++                    self.world.get::<&mut SurfaceScaleFactor>(entity).unwrap().0 = scale;
++                }
++            }
++        }
++        if let Some((_, offset)) = output {
++            let mut data = self.world.get::<&mut WindowData>(entity).unwrap();
++            data.output_offset = offset;
++        }
++        update_surface_viewport(&self.world, self.world.query_one(entity).unwrap());
++    }
++
++    fn set_base(&self, entity: Entity, base: Option<Base>) {
++        if let SurfaceRole::Overlay(Some(overlay)) =
++            &mut *self.world.get::<&mut SurfaceRole>(entity).unwrap()
++        {
++            overlay.base = base;
++        }
++    }
++
++    /// Finds a new place for the popups that were on an output that is gone.
++    pub(super) fn restore_overlays(&mut self) {
++        let lost: Vec<_> = self
++            .world
++            .query::<&SurfaceRole>()
++            .iter()
++            .filter(|(_, role)| {
++                matches!(role, SurfaceRole::Overlay(Some(overlay)) if overlay
++                    .base
++                    .as_ref()
++                    .is_none_or(|base| !self.world.contains(base.output)
++                        || self.world.get::<&OutputDimensions>(base.output).is_err()))
++            })
++            .map(|(entity, _)| entity)
++            .collect();
++        for entity in lost {
++            self.place_overlay(entity);
++        }
++    }
++}
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -3946,3 +3946,364 @@ fn private_seat_activates_hidden_window() {
+     assert_eq!(f.connection().active_windows[6..], [None]);
+     assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
+ }
++
++fn new_overlay_fixture() -> (TestFixture<FakeXConnection>, Compositor) {
++    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_layer_shell());
++    let comp = f.compositor();
++    (f, comp)
++}
++
++/// Maps an override-redirect window like Steam's notifications and returns its surface.
++fn map_unparented(
++    f: &mut TestFixture<FakeXConnection>,
++    comp: &Compositor,
++    window: Window,
++    role: crate::xstate::WindowRole,
++    dims: WindowDims,
++) -> (TestObject<WlSurface>, testwl::SurfaceId) {
++    let (buffer, surface) = comp.create_surface();
++    let data = WindowData {
++        mapped: true,
++        dims,
++        fullscreen: false,
++    };
++    f.new_window(window, true, data);
++    f.satellite.set_window_role(window, role);
++    f.map_window(comp, window, &surface.obj, &buffer);
++    f.run();
++    let id = surface_of(f, window);
++    (surface, id)
++}
++
++/// Returns the compositor's surface for an X11 window.
++#[track_caller]
++fn surface_of(f: &TestFixture<FakeXConnection>, window: Window) -> testwl::SurfaceId {
++    let entity = f.satellite.windows[&window];
++    let surface = f
++        .satellite
++        .world
++        .get::<&wayland_client::protocol::wl_surface::WlSurface>(entity)
++        .unwrap()
++        .id()
++        .protocol_id();
++    *f.testwl
++        .created_surfaces()
++        .iter()
++        .find(|id| {
++            f.testwl
++                .get_surface_data(**id)
++                .is_some_and(|data| data.surface.id().protocol_id() == surface)
++        })
++        .unwrap()
++}
++
++/// Returns the surface that shows an overlay, its position and its layer surface.
++#[track_caller]
++fn overlay_of(
++    f: &TestFixture<FakeXConnection>,
++    window: Window,
++) -> (testwl::SurfaceId, testwl::Vec2, &testwl::LayerSurface) {
++    let id = surface_of(f, window);
++    let data = f.testwl.get_surface_data(id).unwrap();
++    let Some(SurfaceRole::Subsurface(subsurface)) = &data.role else {
++        panic!("{window:?} is not shown as an overlay: {:?}", data.role);
++    };
++    let base = f.testwl.get_surface_data(subsurface.parent).unwrap();
++    let Some(SurfaceRole::Layer(layer)) = &base.role else {
++        panic!("overlay base has the wrong role: {:?}", base.role);
++    };
++    (subsurface.parent, subsurface.position, layer)
++}
++
++#[track_caller]
++fn assert_popup_of(
++    f: &TestFixture<FakeXConnection>,
++    popup: testwl::SurfaceId,
++    parent: testwl::SurfaceId,
++) {
++    let data = f.testwl.get_surface_data(popup).unwrap();
++    let Some(SurfaceRole::Popup(_)) = &data.role else {
++        panic!("not a popup: {:?}", data.role);
++    };
++    let parent_xdg = &f.testwl.get_surface_data(parent).unwrap().xdg().surface;
++    assert_eq!(&data.popup().parent, parent_xdg);
++}
++
++fn dims(x: i16, y: i16, width: u16, height: u16) -> WindowDims {
++    WindowDims {
++        x,
++        y,
++        width,
++        height,
++    }
++}
++
++#[test]
++fn unparented_notification_becomes_overlay() {
++    use crate::xstate::WindowRole;
++    use testwl::layer_shell::{
++        zwlr_layer_shell_v1::Layer,
++        zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
++    };
++    let (mut f, comp) = new_overlay_fixture();
++    TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++    let (_, output) = f.new_output(0, 0);
++    // The pointer is on a window of the same client, as it often is with Steam.
++    let steam = Window::new(1);
++    let (_, steam_id) = f.create_toplevel(&comp, steam);
++    f.testwl.move_pointer_to(steam_id, 0.0, 0.0);
++    f.run();
++    assert_eq!(f.satellite.last_hovered, Some(steam));
++
++    let notification = Window::new(2);
++    let (_, id) = map_unparented(
++        &mut f,
++        &comp,
++        notification,
++        WindowRole::Utility,
++        dims(700, 900, 283, 70),
++    );
++    let (base, position, layer) = overlay_of(&f, notification);
++    assert_eq!(position, testwl::Vec2 { x: 700, y: 900 });
++    assert_eq!(layer.layer, Layer::Overlay);
++    assert_eq!(layer.output.as_ref(), Some(&output));
++    assert_eq!(layer.size, (1, 1));
++    assert_eq!(layer.anchor, Anchor::Top | Anchor::Left);
++    assert_eq!(layer.exclusive_zone, -1);
++    assert_eq!(layer.keyboard, KeyboardInteractivity::None);
++    assert!(f.testwl.get_surface_data(id).unwrap().buffer.is_some());
++    assert!(f.testwl.get_surface_data(base).unwrap().buffer.is_none());
++    f.testwl.configure_layer_surface(base);
++    f.run();
++    assert!(f.testwl.get_surface_data(base).unwrap().buffer.is_some());
++    assert_eq!(f.connection().focused_window, Some(steam));
++
++    // It follows the X11 window.
++    f.reconfigure_window(notification, dims(10, 20, 283, 140), true);
++    f.run();
++    let (same_base, position, _) = overlay_of(&f, notification);
++    assert_eq!(same_base, base);
++    assert_eq!(position, testwl::Vec2 { x: 10, y: 20 });
++    let viewport = f
++        .testwl
++        .get_surface_data(id)
++        .unwrap()
++        .viewport
++        .as_ref()
++        .unwrap();
++    assert_eq!((viewport.width, viewport.height), (283, 140));
++
++    f.satellite.unmap_window(notification);
++    f.run();
++    assert!(f.testwl.get_surface_data(base).is_none());
++    assert!(f.testwl.get_surface_data(id).unwrap().role.is_none());
++}
++
++#[test]
++fn notification_types_without_parent() {
++    use crate::xstate::WindowRole;
++    for role in [
++        WindowRole::Utility,
++        WindowRole::Notification,
++        WindowRole::Popup,
++    ] {
++        let (mut f, comp) = new_overlay_fixture();
++        f.new_output(0, 0);
++        let window = Window::new(1);
++        map_unparented(&mut f, &comp, window, role, dims(5, 5, 50, 50));
++        let (_, position, _) = overlay_of(&f, window);
++        assert_eq!(position, testwl::Vec2 { x: 5, y: 5 }, "{role:?}");
++    }
++}
++
++#[test]
++fn menus_keep_their_parent_with_layer_shell() {
++    use crate::xstate::WindowRole;
++    use xdg_toplevel::State::Suspended;
++    let (mut f, comp) = new_overlay_fixture();
++    TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++    f.new_output(0, 0);
++    let [app, other] = [Window::new(1), Window::new(0x20_0001)];
++    let (_, app_id) = f.create_toplevel(&comp, app);
++    let (_, other_id) = f.create_toplevel(&comp, other);
++    f.testwl.move_pointer_to(app_id, 0.0, 0.0);
++    f.run();
++
++    let menu = Window::new(2);
++    let (_, menu_id) = map_unparented(&mut f, &comp, menu, WindowRole::Popup, dims(10, 10, 30, 30));
++    assert_popup_of(&f, menu_id, app_id);
++    f.satellite.unmap_window(menu);
++    f.run();
++
++    // The hovered window is hidden now: the focused one only counts if it is the same client.
++    f.testwl
++        .configure_toplevel(app_id, 100, 100, vec![Suspended]);
++    f.run();
++    let (_, menu_id) = map_unparented(&mut f, &comp, menu, WindowRole::Popup, dims(10, 10, 30, 30));
++    let data = f.testwl.get_surface_data(menu_id).unwrap();
++    assert!(
++        matches!(data.role, Some(SurfaceRole::Subsurface(_))),
++        "{:?}",
++        data.role
++    );
++    f.satellite.unmap_window(menu);
++    f.run();
++
++    let own_menu = Window::new(0x20_0002);
++    let (_, own_id) = map_unparented(
++        &mut f,
++        &comp,
++        own_menu,
++        WindowRole::Popup,
++        dims(10, 10, 30, 30),
++    );
++    assert_popup_of(&f, own_id, other_id);
++}
++
++#[test]
++fn utility_popup_stays_with_its_fullscreen_window() {
++    use crate::xstate::WindowRole;
++    use xdg_toplevel::State::{Activated, Fullscreen};
++    let (mut f, comp) = new_overlay_fixture();
++    TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++    f.new_output(0, 0);
++    let game = Window::new(1);
++    let (_, game_id) = f.create_toplevel(&comp, game);
++    f.testwl
++        .configure_toplevel(game_id, 1000, 1000, vec![Activated, Fullscreen]);
++    f.testwl.move_pointer_to(game_id, 0.0, 0.0);
++    f.run();
++
++    let own = Window::new(2);
++    let (_, own_id) = map_unparented(
++        &mut f,
++        &comp,
++        own,
++        WindowRole::Utility,
++        dims(10, 10, 30, 30),
++    );
++    assert_popup_of(&f, own_id, game_id);
++
++    // Another client's notification belongs to no window and stays hidden under fullscreen.
++    let foreign = Window::new(0x20_0001);
++    map_unparented(
++        &mut f,
++        &comp,
++        foreign,
++        WindowRole::Utility,
++        dims(10, 10, 30, 30),
++    );
++    overlay_of(&f, foreign);
++}
++
++#[test]
++fn overlay_moves_between_outputs() {
++    use crate::xstate::WindowRole;
++    let (mut f, comp) = new_overlay_fixture();
++    let (_, left) = f.new_output(0, 0);
++    let (_, right) = f.new_output(1000, 0);
++    right.scale(2);
++    right.done();
++    f.run();
++    f.run();
++
++    let window = Window::new(1);
++    map_unparented(
++        &mut f,
++        &comp,
++        window,
++        WindowRole::Utility,
++        dims(1200, 100, 200, 60),
++    );
++    let (_, position, layer) = overlay_of(&f, window);
++    assert_eq!(layer.output.as_ref(), Some(&right));
++    assert_eq!(position, testwl::Vec2 { x: 100, y: 50 });
++    let id = surface_of(&f, window);
++    let viewport = f
++        .testwl
++        .get_surface_data(id)
++        .unwrap()
++        .viewport
++        .as_ref()
++        .unwrap();
++    assert_eq!((viewport.width, viewport.height), (100, 30));
++
++    // Mostly on the left output.
++    f.reconfigure_window(window, dims(850, 100, 200, 60), true);
++    f.run();
++    let (base, position, layer) = overlay_of(&f, window);
++    assert_eq!(layer.output.as_ref(), Some(&left));
++    assert_eq!(position, testwl::Vec2 { x: 850, y: 100 });
++    let viewport = f
++        .testwl
++        .get_surface_data(id)
++        .unwrap()
++        .viewport
++        .as_ref()
++        .unwrap();
++    assert_eq!((viewport.width, viewport.height), (200, 60));
++
++    // Outside of all outputs, it stays on the closest one.
++    f.reconfigure_window(window, dims(-300, 100, 200, 60), true);
++    f.run();
++    let (same_base, position, layer) = overlay_of(&f, window);
++    assert_eq!(same_base, base);
++    assert_eq!(layer.output.as_ref(), Some(&left));
++    assert_eq!(position, testwl::Vec2 { x: -300, y: 100 });
++
++    f.remove_output(left);
++    f.run();
++    let (_, _, layer) = overlay_of(&f, window);
++    assert_eq!(layer.output.as_ref(), Some(&right));
++}
++
++#[test]
++fn overlay_waits_for_an_output() {
++    use crate::xstate::WindowRole;
++    let (mut f, comp) = new_overlay_fixture();
++    let (_, output) = f.new_output(0, 0);
++    let window = Window::new(1);
++    let (_, id) = map_unparented(
++        &mut f,
++        &comp,
++        window,
++        WindowRole::Utility,
++        dims(10, 10, 30, 30),
++    );
++    overlay_of(&f, window);
++
++    f.remove_output(output);
++    f.run();
++    assert!(f.testwl.get_surface_data(id).unwrap().role.is_none());
++
++    let (_, output) = f.new_output(0, 0);
++    f.run();
++    let (_, position, layer) = overlay_of(&f, window);
++    assert_eq!(layer.output.as_ref(), Some(&output));
++    assert_eq!(position, testwl::Vec2 { x: 10, y: 10 });
++}
++
++#[test]
++fn closed_overlay_returns_when_it_moves() {
++    use crate::xstate::WindowRole;
++    let (mut f, comp) = new_overlay_fixture();
++    f.new_output(0, 0);
++    let window = Window::new(1);
++    let (_, id) = map_unparented(
++        &mut f,
++        &comp,
++        window,
++        WindowRole::Utility,
++        dims(10, 10, 30, 30),
++    );
++    let (base, _, _) = overlay_of(&f, window);
++    f.testwl.close_layer_surface(base);
++    f.run();
++    assert!(f.testwl.get_surface_data(base).is_none());
++    assert!(f.testwl.get_surface_data(id).unwrap().role.is_none());
++
++    f.reconfigure_window(window, dims(40, 10, 30, 30), true);
++    f.run();
++    let (_, position, _) = overlay_of(&f, window);
++    assert_eq!(position, testwl::Vec2 { x: 40, y: 10 });
++}
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -705,7 +705,9 @@ impl XState {
+ 
+         let heuristics = WindowRoleHeuristics {
+             override_redirect,
+-            has_transient_for: transient_for.is_some(),
++            // A popup can name the root window, which says nothing about where it belongs.
++            has_transient_for: transient_for
++                .is_some_and(|w| !override_redirect || (w != self.root && w != x::WINDOW_NONE)),
+             window_types,
+             motif_wm_hints,
+             wm_class,
+@@ -981,6 +983,7 @@ xcb::atoms_struct! {
+         popup_menu => b"_NET_WM_WINDOW_TYPE_POPUP_MENU" only_if_exists = false,
+         dropdown_menu => b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU" only_if_exists = false,
+         utility => b"_NET_WM_WINDOW_TYPE_UTILITY" only_if_exists = false,
++        notification => b"_NET_WM_WINDOW_TYPE_NOTIFICATION" only_if_exists = false,
+         tooltip => b"_NET_WM_WINDOW_TYPE_TOOLTIP" only_if_exists = false,
+         combo => b"_NET_WM_WINDOW_TYPE_COMBO" only_if_exists = false,
+     }
+@@ -1168,6 +1171,10 @@ pub enum WindowRole {
+     #[default]
+     Toplevel,
+     Popup,
++    /// A popup that shows a notification.
++    Notification,
++    /// A popup that is a small window of its own, and not a menu or the like.
++    Utility,
+     /// A special type of toplevel which is constrained to a fixed size
+     /// Commonly the window which displays while the main application is starting up
+     Splash,
+@@ -1178,7 +1185,7 @@ impl WindowRole {
+         if popup { Self::Popup } else { Self::Toplevel }
+     }
+     pub fn is_popup(&self) -> bool {
+-        *self == Self::Popup
++        matches!(self, Self::Popup | Self::Notification | Self::Utility)
+     }
+ }
+ 
+@@ -1199,7 +1206,12 @@ struct WindowRoleHeuristics {
+ impl WindowRoleHeuristics {
+     fn guess_window_role(&self, window_atoms: &WindowTypes) -> WindowRole {
+         if self.override_redirect {
+-            return WindowRole::Popup;
++            return match self.window_types.first() {
++                Some(_) if self.has_transient_for => WindowRole::Popup,
++                Some(ty) if *ty == window_atoms.notification => WindowRole::Notification,
++                Some(ty) if *ty == window_atoms.utility => WindowRole::Utility,
++                _ => WindowRole::Popup,
++            };
+         }
+ 
+         let mut motif_no_decor = false;
+--- a/src/xstate/tests.rs
++++ b/src/xstate/tests.rs
+@@ -12,9 +12,10 @@ impl WindowTypes {
+             menu: Atom::new(0x105),
+             popup_menu: Atom::new(0x106),
+             dropdown_menu: Atom::new(0x107),
+-            utility: Atom::new(0x109),
++            utility: Atom::new(0x108),
+             tooltip: Atom::new(0x109),
+             combo: Atom::new(0x10a),
++            notification: Atom::new(0x10b),
+         }
+     }
+ }
+--- a/testwl/Cargo.toml
++++ b/testwl/Cargo.toml
+@@ -8,6 +8,7 @@ workspace = true
+ 
+ [dependencies]
+ wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }
++wayland-protocols-wlr = { version = "0.3.9", features = ["server"] }
+ wayland-server.workspace = true
+ wl_drm = { path = "../wl_drm" }
+ rustix = { workspace = true, features = ["pipe"] }
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -64,9 +64,15 @@ use wayland_protocols::{
+         },
+     },
+ };
++pub use wayland_protocols_wlr::layer_shell::v1::server as layer_shell;
++use wayland_protocols_wlr::layer_shell::v1::server::{
++    zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
++    zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
++};
+ use wayland_server::backend::GlobalId;
+ use wayland_server::protocol::wl_subcompositor::WlSubcompositor;
+ use wayland_server::protocol::wl_subsurface::WlSubsurface;
++use wayland_server::protocol::wl_region::WlRegion;
+ use wayland_server::{
+     backend::{
+         protocol::{Interface, ProtocolError},
+@@ -132,6 +138,7 @@ impl SurfaceData {
+             SurfaceRole::Popup(p) => &p.xdg,
+             SurfaceRole::Subsurface(_) => panic!("subsurface doesn't have an XdgSurface"),
+             SurfaceRole::Cursor => panic!("cursor surface doesn't have an XdgSurface"),
++            SurfaceRole::Layer(_) => panic!("layer surface doesn't have an XdgSurface"),
+         }
+     }
+ 
+@@ -155,6 +162,7 @@ pub enum SurfaceRole {
+     Popup(Popup),
+     Cursor,
+     Subsurface(Subsurface),
++    Layer(LayerSurface),
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -189,6 +197,17 @@ pub struct Subsurface {
+     pub parent: SurfaceId,
+ }
+ 
++#[derive(Debug, PartialEq, Eq)]
++pub struct LayerSurface {
++    pub layer_surface: ZwlrLayerSurfaceV1,
++    pub layer: zwlr_layer_shell_v1::Layer,
++    pub output: Option<WlOutput>,
++    pub size: (u32, u32),
++    pub anchor: zwlr_layer_surface_v1::Anchor,
++    pub exclusive_zone: i32,
++    pub keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
++}
++
+ #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+ pub struct Vec2 {
+     pub x: i32,
+@@ -457,6 +476,31 @@ impl Server {
+         self.display.flush_clients().unwrap();
+     }
+ 
++    pub fn enable_layer_shell(&mut self) {
++        self.dh.create_global::<State, ZwlrLayerShellV1, _>(4, ());
++        self.display.flush_clients().unwrap();
++    }
++
++    #[track_caller]
++    pub fn configure_layer_surface(&mut self, surface_id: SurfaceId) {
++        self.layer_surface(surface_id).configure(1, 1, 1);
++        self.display.flush_clients().unwrap();
++    }
++
++    #[track_caller]
++    pub fn close_layer_surface(&mut self, surface_id: SurfaceId) {
++        self.layer_surface(surface_id).closed();
++        self.display.flush_clients().unwrap();
++    }
++
++    #[track_caller]
++    fn layer_surface(&self, surface_id: SurfaceId) -> &ZwlrLayerSurfaceV1 {
++        match &self.state.surfaces[&surface_id].role {
++            Some(SurfaceRole::Layer(layer)) => &layer.layer_surface,
++            other => panic!("Surface role was not layer: {other:?}"),
++        }
++    }
++
+     pub fn new(noops: bool) -> Self {
+         let display = Display::new().unwrap();
+         let dh = display.handle();
+@@ -2055,6 +2099,9 @@ impl Dispatch<WlCompositor, ()> for State {
+                 state.last_surface_id = Some(SurfaceId(id));
+                 state.created_surfaces.push(SurfaceId(id));
+             }
++            proto::wl_compositor::Request::CreateRegion { id } => {
++                data_init.init(id, ());
++            }
+             _ => unreachable!(),
+         }
+     }
+@@ -2221,12 +2268,97 @@ impl Dispatch<WlSubsurface, SurfaceId> for State {
+ 
+                 subsurface.position = Vec2 { x, y };
+             }
+-            SetDesync | Destroy => {}
++            Destroy => {
++                if let Some(data) = state.surfaces.get_mut(surface_id) {
++                    data.role = None;
++                }
++            }
++            SetDesync => {}
+             other => todo!("unhandled wl_subsurface request: {other:?}"),
+         }
+     }
+ }
+ 
++simple_global_dispatch!(ZwlrLayerShellV1);
++
++impl Dispatch<WlRegion, ()> for State {
++    fn request(
++        _: &mut Self,
++        _: &Client,
++        _: &WlRegion,
++        _: <WlRegion as Resource>::Request,
++        _: &(),
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++    }
++}
++
++impl Dispatch<ZwlrLayerShellV1, ()> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &ZwlrLayerShellV1,
++        request: <ZwlrLayerShellV1 as Resource>::Request,
++        _: &(),
++        _: &DisplayHandle,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        let zwlr_layer_shell_v1::Request::GetLayerSurface {
++            id,
++            surface,
++            output,
++            layer,
++            ..
++        } = request
++        else {
++            return;
++        };
++        let surface_id = SurfaceId::from(&surface);
++        let data = state.surfaces.get_mut(&surface_id).unwrap();
++        data.role = Some(SurfaceRole::Layer(LayerSurface {
++            layer_surface: data_init.init(id, surface_id),
++            layer: layer.into_result().unwrap(),
++            output,
++            size: (0, 0),
++            anchor: zwlr_layer_surface_v1::Anchor::empty(),
++            exclusive_zone: 0,
++            keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
++        }));
++    }
++}
++
++impl Dispatch<ZwlrLayerSurfaceV1, SurfaceId> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &ZwlrLayerSurfaceV1,
++        request: <ZwlrLayerSurfaceV1 as Resource>::Request,
++        surface_id: &SurfaceId,
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        use zwlr_layer_surface_v1::Request::*;
++        let Some(SurfaceRole::Layer(layer)) = state
++            .surfaces
++            .get_mut(surface_id)
++            .and_then(|data| data.role.as_mut())
++        else {
++            return;
++        };
++        match request {
++            SetSize { width, height } => layer.size = (width, height),
++            SetAnchor { anchor } => layer.anchor = anchor.into_result().unwrap(),
++            SetExclusiveZone { zone } => layer.exclusive_zone = zone,
++            SetKeyboardInteractivity {
++                keyboard_interactivity,
++            } => layer.keyboard = keyboard_interactivity.into_result().unwrap(),
++            AckConfigure { .. } | Destroy => {}
++            other => todo!("unhandled layer surface request: {other:?}"),
++        }
++    }
++}
++
+ impl Dispatch<WlCallback, ()> for State {
+     fn request(
+         _: &mut Self,
