@@ -44,6 +44,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.window.border_width, 2);
     EXPECT_TRUE(value.window.titlebars);
     EXPECT_FALSE(value.window.allow_edge_drag);
+    EXPECT_TRUE(value.window.float_fixed_size);
     EXPECT_FALSE(value.monitors.primary);
     EXPECT_FALSE(value.monitors.left_to_right);
     EXPECT_FALSE(value.monitors.defaults.resolution);
@@ -376,6 +377,7 @@ path='/tmp/壁紙.webp'
 tiling=false
 titlebars=false
 allow_edge_drag=true
+float_fixed_size=false
 layout='scrolling'
 gaps_outer=21
 gaps_inner=22
@@ -433,6 +435,7 @@ temperature_kelvin=6000
     EXPECT_FALSE(c.window.tiling);
     EXPECT_FALSE(c.window.titlebars);
     EXPECT_TRUE(c.window.allow_edge_drag);
+    EXPECT_FALSE(c.window.float_fixed_size);
     EXPECT_EQ(c.window.layout, seaside::Layout::scrolling);
     EXPECT_EQ(c.window.gaps_outer, 21);
     EXPECT_EQ(c.window.gaps_inner, 22);
@@ -542,6 +545,7 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[wallpaper]\nfit='contain'",
         "[window]\ntiling=1",
         "[window]\ntitlebars='false'",
+        "[window]\nfloat_fixed_size=0",
         "[window]\ngaps_outer=true",
         "[window]\ngaps_inner=1.0",
         "[window]\nborder_width='2'",
