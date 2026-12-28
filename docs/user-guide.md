@@ -536,7 +536,9 @@ notification popups in games and films, run this, or set
 seasidectl settings set render.overlays_over_fullscreen true
 ```
 
-The change applies at once, even to a popup that is already open.
+The change applies at once, even to a popup that is already open. It also
+covers notifications of X11 apps such as Steam. Popups of a fullscreen X11 app
+itself always show.
 
 - **Which popups show.** Only those on the layer called `overlay`. Bars
   normally use `top`, so they stay hidden. If your notifications do not show,
@@ -749,6 +751,13 @@ asked for exclusive keyboard use.
   Seaside terminal. The first X11 client starts Seaside’s packaged copy of
   `xwayland-satellite` on demand.
   If that service exits, a subsequent X11 connection can start it again.
+- **X11 popups.** Menus and tooltips of X11 apps open next to their window. A
+  popup that belongs to no window, such as a Steam notification, appears where
+  the app puts it, above all windows. It takes no tile and no keyboard focus,
+  and a click goes to the app. Under a fullscreen app it stays hidden, like
+  other [popups over fullscreen apps](#popups-over-fullscreen-apps). Such a
+  popup gets keys only while an X11 window has the keyboard, so an X11 launcher
+  like dmenu cannot be typed into while a Wayland window is active.
 - **Input methods.** Native Wayland apps can compose text through a Wayland
   input method running in your session. Seaside accepts one input method per
   seat and withholds surrounding text in password, PIN, and sensitive fields.
