@@ -1,6 +1,7 @@
 #include "config_transaction.hpp"
 #include "window_manager.hpp"
 
+#include <array>
 #include <gtest/gtest.h>
 
 namespace seaside {
@@ -440,6 +441,211 @@ TEST(Part5WindowManager, RestoringAParentRevealsItsFocusedDialog) {
     EXPECT_EQ(windows.focused_window(), dialog);
     EXPECT_EQ(windows.view(first).geometry.x, 0);
     EXPECT_GE(windows.view(*dialog).geometry.x, 0);
+}
+
+// Opens a window whose size limits pin it to width x height, as a dialog or
+// splash screen that cannot be resized does before its first commit.
+std::optional<WindowId> open_fixed(WindowManager &windows, int width, int height) {
+    const auto id = windows.create_window();
+    if (!id) {
+        return {};
+    }
+    EXPECT_TRUE(windows.set_size_limits(*id, width, height, width, height));
+    EXPECT_TRUE(windows.initialize_window(*id));
+    EXPECT_TRUE(windows.map_window(*id, {0, 0, width, height}));
+    return id;
+}
+
+TEST(FixedSizeWindows, OpenFloatingAtTheirOwnSizeCenteredOnTheMonitor) {
+    WindowManager windows(layout_config());
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const auto tile = open(windows);
+    const auto pending = windows.create_window();
+    ASSERT_TRUE(pending);
+    ASSERT_TRUE(windows.set_size_limits(*pending, 283, 70, 283, 70));
+    ASSERT_TRUE(windows.initialize_window(*pending));
+    EXPECT_FALSE(windows.initial_tile_geometry(*pending));
+    ASSERT_TRUE(windows.map_window(*pending, {0, 0, 283, 70}));
+    const auto view = windows.view(*pending);
+    EXPECT_FALSE(view.tiled);
+    EXPECT_FALSE(view.tile_layout);
+    EXPECT_FALSE(windows.window_flags(*pending).tiled);
+    // The second window opened is offset by one cascade step.
+    EXPECT_EQ(view.geometry, (WindowRect{(1000 - 283) / 2 + 32, (600 - 70) / 2 + 32, 283, 70}));
+    EXPECT_EQ(windows.view(tile).geometry, output);
+    EXPECT_EQ(windows.focused_window(), pending);
+}
+
+TEST(FixedSizeWindows, OnlyBothDimensionsFixedAndNonZeroFloat) {
+    WindowManager windows(layout_config());
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const std::array<std::array<int, 4>, 5> limits{{
+        {300, 0, 300, 0},
+        {300, 100, 300, 0},
+        {300, 100, 400, 100},
+        {0, 0, 0, 0},
+        {300, 100, 0, 0},
+    }};
+    for (const auto &[min_width, min_height, max_width, max_height] : limits) {
+        const auto id = windows.create_window();
+        ASSERT_TRUE(id);
+        windows.set_size_limits(*id, min_width, min_height, max_width, max_height);
+        ASSERT_TRUE(windows.initialize_window(*id));
+        EXPECT_TRUE(windows.initial_tile_geometry(*id)) << min_width << 'x' << min_height;
+        ASSERT_TRUE(windows.map_window(*id, client));
+        EXPECT_TRUE(windows.view(*id).tile_layout) << min_width << 'x' << min_height;
+    }
+}
+
+TEST(FixedSizeWindows, ASizeThatDoesNotFitBesideTheBorderKeepsItsTile) {
+    auto config = layout_config();
+    config.window.border_width = 2;
+    WindowManager windows(config);
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const auto full = open_fixed(windows, 1000, 600);
+    ASSERT_TRUE(full);
+    EXPECT_TRUE(windows.view(*full).tile_layout);
+    const auto wide = open_fixed(windows, 997, 100);
+    ASSERT_TRUE(wide);
+    EXPECT_TRUE(windows.view(*wide).tile_layout);
+    const auto fits = open_fixed(windows, 996, 596);
+    ASSERT_TRUE(fits);
+    const auto view = windows.view(*fits);
+    EXPECT_FALSE(view.tiled);
+    EXPECT_EQ(view.geometry.width, 996);
+    EXPECT_EQ(view.geometry.height, 596);
+    EXPECT_GE(view.geometry.x, 0);
+    EXPECT_LE(view.geometry.x + view.geometry.width, output.width);
+    EXPECT_GE(view.geometry.y, 0);
+    EXPECT_LE(view.geometry.y + view.geometry.height, output.height);
+}
+
+TEST(FixedSizeWindows, LaterLimitChangesNeitherLeaveNorEnterATile) {
+    WindowManager windows(layout_config());
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const auto tiled = open(windows);
+    const auto floating = open_fixed(windows, 300, 100);
+    ASSERT_TRUE(floating);
+
+    windows.set_size_limits(tiled, 400, 200, 400, 200);
+    EXPECT_TRUE(windows.view(tiled).tile_layout);
+    windows.set_size_limits(*floating, 0, 0, 0, 0);
+    EXPECT_FALSE(windows.view(*floating).tiled);
+    windows.set_size_limits(*floating, 500, 300, 500, 300);
+    EXPECT_FALSE(windows.view(*floating).tiled);
+
+    // The decision is made again when a window maps again.
+    ASSERT_TRUE(windows.unmap_window(tiled));
+    ASSERT_TRUE(windows.map_window(tiled, {0, 0, 400, 200}));
+    EXPECT_FALSE(windows.view(tiled).tiled);
+}
+
+TEST(FixedSizeWindows, AWindowTiledByHandStaysTiled) {
+    WindowManager windows(layout_config());
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const auto id = open_fixed(windows, 300, 100);
+    ASSERT_TRUE(id);
+    ASSERT_TRUE(windows.toggle_tiling(*id));
+    EXPECT_TRUE(windows.view(*id).tile_layout);
+    windows.set_size_limits(*id, 320, 120, 320, 120);
+    EXPECT_TRUE(windows.view(*id).tile_layout);
+
+    auto off = layout_config();
+    off.window.float_fixed_size = false;
+    windows.apply_layout_config(off);
+    EXPECT_TRUE(windows.view(*id).tile_layout);
+    windows.apply_layout_config(layout_config());
+    EXPECT_TRUE(windows.view(*id).tile_layout);
+    ASSERT_TRUE(windows.toggle_tiling(*id));
+    EXPECT_FALSE(windows.view(*id).tiled);
+}
+
+TEST(FixedSizeWindows, TheSettingChangesOpenWindowsLive) {
+    WindowManager windows(layout_config());
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const auto tile = open(windows);
+    const auto id = open_fixed(windows, 300, 100);
+    ASSERT_TRUE(id);
+    const auto floating = windows.view(*id).geometry;
+    EXPECT_EQ(windows.view(tile).geometry, output);
+
+    auto off = layout_config();
+    off.window.float_fixed_size = false;
+    EXPECT_TRUE(windows.apply_layout_config(off));
+    EXPECT_TRUE(windows.view(*id).tile_layout);
+    EXPECT_EQ(windows.view(tile).geometry, (WindowRect{0, 0, 500, 600}));
+    const auto later = open_fixed(windows, 200, 100);
+    ASSERT_TRUE(later);
+    EXPECT_TRUE(windows.view(*later).tile_layout);
+
+    EXPECT_TRUE(windows.apply_layout_config(layout_config()));
+    EXPECT_FALSE(windows.view(*id).tiled);
+    EXPECT_FALSE(windows.view(*later).tiled);
+    EXPECT_EQ(windows.view(*id).geometry, floating);
+    EXPECT_EQ(windows.view(tile).geometry, output);
+    EXPECT_FALSE(windows.apply_layout_config(layout_config()));
+}
+
+TEST(FixedSizeWindows, FullscreenAndMaximizedGamesFillTheMonitor) {
+    WindowManager windows(layout_config());
+    ASSERT_TRUE(windows.add_output("main", output, output));
+    const auto game = open_fixed(windows, 640, 480);
+    ASSERT_TRUE(game);
+    const auto floating = windows.view(*game).geometry;
+    ASSERT_TRUE(windows.set_fullscreen(*game, true));
+    EXPECT_EQ(windows.view(*game).geometry, output);
+    EXPECT_TRUE(windows.view(*game).visible);
+    // Games often fix the limits to the new mode while fullscreen.
+    windows.set_size_limits(*game, 1000, 600, 1000, 600);
+    EXPECT_EQ(windows.view(*game).geometry, output);
+    ASSERT_TRUE(windows.set_fullscreen(*game, false));
+    EXPECT_EQ(windows.view(*game).geometry, floating);
+    ASSERT_TRUE(windows.set_maximized(*game, true));
+    EXPECT_EQ(windows.view(*game).geometry, output);
+    ASSERT_TRUE(windows.set_maximized(*game, false));
+    EXPECT_EQ(windows.view(*game).geometry, floating);
+
+    // One that asks for fullscreen before it maps fills the monitor too.
+    const auto early = windows.create_window();
+    ASSERT_TRUE(early);
+    ASSERT_TRUE(windows.set_size_limits(*early, 1000, 600, 1000, 600));
+    ASSERT_TRUE(windows.initialize_window(*early));
+    ASSERT_TRUE(windows.set_fullscreen(*early, true));
+    ASSERT_TRUE(windows.map_window(*early, output));
+    EXPECT_EQ(windows.view(*early).geometry, output);
+    EXPECT_TRUE(windows.view(*early).visible);
+}
+
+TEST(FixedSizeWindows, DialogsPinnedWindowsAndFloatingModeAreUnchanged) {
+    auto off = layout_config();
+    off.window.float_fixed_size = false;
+    for (const bool setting : {true, false}) {
+        auto config = setting ? layout_config() : off;
+        WindowManager windows(config);
+        ASSERT_TRUE(windows.add_output("main", output, output));
+        const auto parent = open(windows);
+        const auto dialog = windows.create_window(parent);
+        ASSERT_TRUE(dialog);
+        ASSERT_TRUE(windows.set_size_limits(*dialog, 300, 100, 300, 100));
+        ASSERT_TRUE(windows.initialize_window(*dialog));
+        ASSERT_TRUE(windows.map_window(*dialog, {0, 0, 300, 100}));
+        EXPECT_FALSE(windows.view(*dialog).tiled);
+        EXPECT_EQ(windows.view(*dialog).geometry, (WindowRect{350, 250, 300, 100}));
+
+        const auto pinned = open_fixed(windows, 300, 100);
+        ASSERT_TRUE(pinned);
+        ASSERT_TRUE(windows.toggle_pin(*pinned));
+        EXPECT_FALSE(windows.view(*pinned).tiled);
+        ASSERT_TRUE(windows.toggle_pin(*pinned));
+        EXPECT_EQ(windows.view(*pinned).tiled, !setting);
+
+        config.window.tiling = false;
+        windows.apply_layout_config(config);
+        const auto free = open_fixed(windows, 300, 100);
+        ASSERT_TRUE(free);
+        EXPECT_FALSE(windows.view(*free).tiled);
+        EXPECT_FALSE(windows.view(parent).tiled);
+    }
 }
 
 } // namespace

@@ -1206,6 +1206,10 @@ test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
 test('part5-headless-dwindle', part4_fixture, args: ['dwindle'], suite: ['integration', 'part5'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.1,4.2,4.5,6.2,12.2b'},
 )
+test('part5-fixed-size-windows', part4_fixture, args: ['fixed-size'],
+  suite: ['integration', 'part5'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.1,4.5'},
+)
 test('part5-paused-client-resize', part4_fixture, args: ['paused-resize'],
   suite: ['integration', 'part5'], timeout: 30,
   env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.1,4.2,4.5,6.2'},
