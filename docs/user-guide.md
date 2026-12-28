@@ -755,7 +755,10 @@ asked for exclusive keyboard use.
   popup that belongs to no window, such as a Steam notification, appears where
   the app puts it, above all windows. It takes no tile and no keyboard focus,
   and a click goes to the app. Under a fullscreen app it stays hidden, like
-  other [popups over fullscreen apps](#popups-over-fullscreen-apps). Such a
+  other [popups over fullscreen apps](#popups-over-fullscreen-apps). It may
+  cover at most half of its monitor, so that no app can hide the desktop behind
+  it: a larger one opens as an ordinary window, and one that grows larger stays
+  hidden until it is smaller again. Such a
   popup gets keys only while an X11 window has the keyboard, so an X11 launcher
   like dmenu cannot be typed into while a Wayland window is active.
 - **Input methods.** Native Wayland apps can compose text through a Wayland

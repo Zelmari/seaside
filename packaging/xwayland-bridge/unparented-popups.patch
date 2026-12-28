@@ -486,7 +486,7 @@
          let mut fullscreen = false;
          let splash;
  
-@@ -1562,15 +1623,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1562,15 +1623,14 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              surface.attach(None, 0, 0);
              surface.commit();
  
@@ -500,13 +500,15 @@
 -                    .or(self.last_hovered)
 -                    .or(self.last_focused_toplevel);
 +                popup_for = self.popup_parent(window, &window_data.attrs);
++                // A larger one becomes a window that the user can move away.
 +                overlay = popup_for.is_none()
 +                    && window_data.attrs.override_redirect
-+                    && self.overlays.is_some();
++                    && self.overlays.is_some()
++                    && self.fits_overlay(&window_data.attrs.dims);
              }
              splash = window_data.attrs.role == WindowRole::Splash;
  
-@@ -1579,11 +1637,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1579,11 +1639,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                  if dimensions.width == width as i32 && dimensions.height == height as i32 {
                      fullscreen = true;
                      popup_for = None;
@@ -529,7 +531,7 @@
              (SurfaceRole::Popup(Some(data)), false)
 --- /dev/null
 +++ b/src/server/overlay.rs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,308 @@
 +//! X11 popups that belong to no window, such as notifications.
 +//!
 +//! They stay where the X11 client puts them. The window's surface becomes a subsurface of an
@@ -646,6 +648,16 @@
 +    }
 +}
 +
++/// An overlay is above all windows and takes their clicks, so it may cover at most this part of
++/// its monitor. Notifications and menus are far smaller.
++const MAX_COVER: (i64, i64) = (1, 2);
++
++fn covers_too_much(dims: &WindowDims, output: &OutputDimensions) -> bool {
++    let (width, height) = output.size();
++    let area = i64::from(dims.width) * i64::from(dims.height);
++    area * MAX_COVER.1 > i64::from(width) * i64::from(height) * MAX_COVER.0
++}
++
 +impl<S: X11Selection + 'static> InnerServerState<S> {
 +    /// Finds the output that shows a window. It can still be outside of all of them, for example
 +    /// to slide in from an edge.
@@ -680,6 +692,14 @@
 +            })
 +            .min_by_key(|(order, entity, _)| (*order, entity.id()))
 +            .map(|(_, entity, offset)| (entity, offset))
++    }
++
++    /// Whether a popup of this size can be shown as an overlay on the monitor it would be on, or
++    /// waits for a monitor.
++    pub(super) fn fits_overlay(&self, dims: &WindowDims) -> bool {
++        self.overlay_output(dims, None)
++            .and_then(|(output, _)| self.world.get::<&OutputDimensions>(output).ok())
++            .is_none_or(|output| !covers_too_much(dims, &output))
 +    }
 +
 +    fn create_base(&self, entity: Entity, output: Entity) -> Option<Base> {
@@ -758,7 +778,12 @@
 +            }
 +            _ => return,
 +        };
-+        let output = self.overlay_output(&dims, current);
++        // A popup that grows too large is hidden until it is small again.
++        let output = self.overlay_output(&dims, current).filter(|(output, _)| {
++            self.world
++                .get::<&OutputDimensions>(*output)
++                .is_ok_and(|output| !covers_too_much(&dims, &output))
++        });
 +        if !has_base || output.map(|(output, _)| output) != current {
 +            // The old base has to give up the surface first.
 +            self.set_base(entity, None);
@@ -817,7 +842,7 @@
 +}
 --- a/src/server/tests.rs
 +++ b/src/server/tests.rs
-@@ -3946,3 +3946,394 @@ fn private_seat_activates_hidden_window() {
+@@ -3946,3 +3946,453 @@ fn private_seat_activates_hidden_window() {
      assert_eq!(f.connection().active_windows[6..], [None]);
      assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
  }
@@ -1181,6 +1206,65 @@
 +    f.run();
 +    let (_, position, _) = overlay_of(&f, window);
 +    assert_eq!(position, testwl::Vec2 { x: 40, y: 10 });
++}
++
++#[test]
++fn large_unparented_popup_becomes_window() {
++    use crate::xstate::WindowRole;
++    let (mut f, comp) = new_overlay_fixture();
++    f.new_output(0, 0);
++    f.run();
++    // Nearly the whole monitor, just short of the size that would make it fullscreen.
++    let window = Window::new(1);
++    let (_, id) = map_unparented(
++        &mut f,
++        &comp,
++        window,
++        WindowRole::Utility,
++        dims(0, 0, 999, 999),
++    );
++    let data = f.testwl.get_surface_data(id).unwrap();
++    assert!(
++        matches!(data.role, Some(SurfaceRole::Toplevel(_))),
++        "{:?}",
++        data.role
++    );
++
++    // Half of it still is a popup.
++    let half = Window::new(2);
++    map_unparented(
++        &mut f,
++        &comp,
++        half,
++        WindowRole::Utility,
++        dims(0, 0, 500, 1000),
++    );
++    overlay_of(&f, half);
++}
++
++#[test]
++fn overlay_hides_while_too_large() {
++    use crate::xstate::WindowRole;
++    let (mut f, comp) = new_overlay_fixture();
++    f.new_output(0, 0);
++    let window = Window::new(1);
++    let (_, id) = map_unparented(
++        &mut f,
++        &comp,
++        window,
++        WindowRole::Utility,
++        dims(10, 10, 30, 30),
++    );
++    overlay_of(&f, window);
++
++    f.reconfigure_window(window, dims(0, 0, 990, 990), true);
++    f.run();
++    assert!(f.testwl.get_surface_data(id).unwrap().role.is_none());
++
++    f.reconfigure_window(window, dims(20, 10, 30, 30), true);
++    f.run();
++    let (_, position, _) = overlay_of(&f, window);
++    assert_eq!(position, testwl::Vec2 { x: 20, y: 10 });
 +}
 +
 +#[test]
