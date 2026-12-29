@@ -30,6 +30,9 @@ inactive_border_color = "#595959"
 titlebars = true
 # Allow move gestures to cross display edges or drop onto the other monitor.
 allow_edge_drag = false
+# Open new windows that cannot change size (dialogs, splash screens) floating
+# at their own size instead of in a tile.
+float_fixed_size = true
 
 [appearance]
 # Global color preference for Seaside and compatible apps. "dark" or "light".

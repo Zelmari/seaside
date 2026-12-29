@@ -76,6 +76,7 @@ struct Config {
         bool tiling = true;
         bool titlebars = true;
         bool allow_edge_drag = false;
+        bool float_fixed_size = true;
         Layout layout = Layout::dwindle;
         std::int32_t gaps_outer = 10;
         std::int32_t gaps_inner = 5;

@@ -148,6 +148,9 @@ class WindowManager final {
         bool pinned = false;
         bool always_on_top = false;
         bool attention = false;
+        // Whether the size limits fixed both dimensions to a size that fit
+        // the monitor when the window mapped. Later limit changes leave it.
+        bool fixed_size = false;
     };
 
     struct FocusCycle {
@@ -189,6 +192,7 @@ class WindowManager final {
     bool is_pinned(WindowId id) const;
     bool is_always_on_top(WindowId id) const;
     bool is_tiled(WindowId id, const Window &window) const;
+    bool has_fixed_size(WindowId id, const Window &window) const;
     bool has_tile_ancestor(WindowId id) const;
     bool unclipped_move(WindowId id) const;
     std::optional<WindowId> local_focus(std::string_view output, WorkspaceId workspace) const;
@@ -210,6 +214,7 @@ class WindowManager final {
 
     State state_;
     bool tiling_;
+    bool float_fixed_size_ = true;
     bool track_keyboard_focus_ = false;
     bool allow_edge_drag_ = false;
     LayoutSettings layout_settings_;
