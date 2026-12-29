@@ -701,13 +701,16 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         }
         if (auto *table = v.table(parsed, "window", "window")) {
             v.keys(*table,
-                   {"tiling", "titlebars", "allow_edge_drag", "layout", "gaps_outer", "gaps_inner",
-                    "border_width", "active_border_color", "inactive_border_color"},
+                   {"tiling", "titlebars", "allow_edge_drag", "float_fixed_size", "layout",
+                    "gaps_outer", "gaps_inner", "border_width", "active_border_color",
+                    "inactive_border_color"},
                    "window");
             v.boolean(*table, "tiling", "window.tiling", config.window.tiling);
             v.boolean(*table, "titlebars", "window.titlebars", config.window.titlebars);
             v.boolean(*table, "allow_edge_drag", "window.allow_edge_drag",
                       config.window.allow_edge_drag);
+            v.boolean(*table, "float_fixed_size", "window.float_fixed_size",
+                      config.window.float_fixed_size);
             v.enumeration<Layout>(*table, "layout", "window.layout", config.window.layout,
                                   {{"dwindle", Layout::dwindle}, {"scrolling", Layout::scrolling}});
             v.integer(*table, "gaps_outer", "window.gaps_outer", config.window.gaps_outer, 0, 512);

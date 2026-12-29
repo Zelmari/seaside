@@ -424,6 +424,7 @@ std::expected<SettingEdit, IpcError> decode_setting_edit(const IpcJson &params) 
         break;
     case Setting::night_light_enabled:
     case Setting::allow_edge_drag:
+    case Setting::float_fixed_size:
     case Setting::clipboard_history:
     case Setting::overlays_over_fullscreen:
         if (value.is_boolean())

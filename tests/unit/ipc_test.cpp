@@ -710,6 +710,19 @@ TEST(IpcSettings, TearingModeAcceptsOnlyTheThreeModes) {
         ipc::parse_record(R"({"v":1,"id":1,"method":"query.tearing","params":{}})")));
 }
 
+TEST(IpcSettings, FloatFixedSizeAcceptsOnlyABoolean) {
+    const auto decode = [](const IpcJson &value) {
+        return ipc::decode_setting_edit({{"setting", "window.float_fixed_size"}, {"value", value}});
+    };
+    const auto edit = decode(false);
+    ASSERT_TRUE(edit);
+    EXPECT_EQ(edit->setting, Setting::float_fixed_size);
+    EXPECT_FALSE(std::get<bool>(edit->value));
+    for (const auto &value : {IpcJson("false"), IpcJson("toggle"), IpcJson(0), IpcJson(nullptr)}) {
+        EXPECT_FALSE(decode(value)) << value.dump();
+    }
+}
+
 TEST(IpcSettings, OverlaysOverFullscreenAcceptsOnlyABoolean) {
     const auto decode = [](const IpcJson &value) {
         return ipc::decode_setting_edit(

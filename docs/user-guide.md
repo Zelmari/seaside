@@ -401,6 +401,17 @@ To move or resize a floating
 window, drag its title bar or resize handles where the app provides them.
 Set `allow_edge_drag = true` in `[window]` to move floating windows partly
 past the edge and drop windows onto the other monitor's visible workspace.
+
+New windows that cannot change size, because their smallest and largest size
+are the same, open floating at their own size, centered on their monitor. Such
+windows are often dialogs, splash screens or small tools. Press Super+D to put
+one into a tile, and again to float it. A window keeps its place when it
+changes its size limits later, so it never leaves or enters a tile on its own.
+A window that would not fit on its monitor opens in a tile as before.
+Set `float_fixed_size = false` in `[window]` to tile these windows too, or run
+`seasidectl settings set window.float_fixed_size false`. The change applies to
+open windows at once, except those you moved in or out of a tile by hand.
+
 During a resize, Seaside can briefly scale the app's last drawn frame to keep
 the window aligned with the pointer while the app redraws.
 
@@ -588,6 +599,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl settings set power.profile balanced` | Save and apply a power profile. Use `system` to follow system policy. |
 | `seasidectl settings set cursor.theme Adwaita` | Save and apply a pointer theme. Use `cursor.size` for the size and `auto` to follow the environment. |
 | `seasidectl settings set clipboard.history true` | Turn the clipboard history on or off and save it |
+| `seasidectl settings set window.float_fixed_size false` | Tile or float new windows that cannot change size, and save it |
 | `seasidectl settings set render.overlays_over_fullscreen true` | Show or hide [popups over fullscreen apps](#popups-over-fullscreen-apps) and save it |
 | `seasidectl settings set idle.display_off_after_minutes 15` | Set the shared display idle timeout |
 | `seasidectl keybind set Super+N 'night_light toggle'` | Save and apply a shortcut. Use `keybind unset CHORD` to remove it or `keybind reset` for defaults. |

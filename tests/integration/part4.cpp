@@ -776,6 +776,19 @@ class Connection {
         return wait(client, [&] { return client.configures > 0; });
     }
 
+    // Opens a toplevel whose smallest and largest sizes are the same.
+    bool open_fixed(Client &client, int width, int height) {
+        client.surface = wl_compositor_create_surface(client.compositor);
+        client.xdg = xdg_wm_base_get_xdg_surface(client.shell, client.surface);
+        xdg_surface_add_listener(client.xdg, &surface_listener, &client);
+        client.toplevel = xdg_surface_get_toplevel(client.xdg);
+        xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
+        xdg_toplevel_set_min_size(client.toplevel, width, height);
+        xdg_toplevel_set_max_size(client.toplevel, width, height);
+        wl_surface_commit(client.surface);
+        return wait(client, [&] { return client.configures > 0; });
+    }
+
     bool attach(Client &client, int width, int height, bool ack = true, std::uint32_t rgb = 0) {
         return attach(client, client.surface, client.xdg, ack ? client.serial : 0, width, height,
                       rgb);
@@ -2064,6 +2077,95 @@ bool run_remote_workspace_during_opening(const Fixture &fixture, seaside::Config
     REQUIRE(!desktop.keyboard_window() && deadline.timers.empty());
     desktop.remove_output(right_handle);
     desktop.remove_output(part3_output_handle(left.get()));
+    return true;
+}
+
+bool run_fixed_size_windows(const Fixture &fixture, seaside::Config config) {
+    auto &desktop = fixture.desktop;
+    auto output = fixture.output();
+    REQUIRE(output && desktop.add_output(part3_output_handle(output.get()), "main", output_bounds));
+    Connection connection(fixture.display);
+    Client tile, fixed;
+    WindowId tile_id{};
+    REQUIRE(map_tiled(fixture, connection, tile, tile_id, 160, 90, 0, red));
+
+    // The first configure leaves the size to the client instead of a tile.
+    REQUIRE(connection.connect(fixed) && connection.open_fixed(fixed, 60, 30));
+    REQUIRE(fixed.configured.width == 0 && fixed.configured.height == 0 &&
+            fixed.configured.tiled_edges == 0);
+    REQUIRE(connection.attach(fixed, 60, 30, true, green));
+    const auto fixed_id = desktop.windows().focused_window().value_or(0);
+    REQUIRE(fixed_id && fixed_id != tile_id);
+    const auto floating = desktop.windows().view(fixed_id);
+    REQUIRE(!floating.tiled && !floating.tile_layout);
+    REQUIRE(floating.geometry.width == 60 && floating.geometry.height == 30);
+    REQUIRE(floating.geometry.x >= 0 && floating.geometry.x + 60 <= output_bounds.width);
+    REQUIRE(floating.geometry.y >= 0 && floating.geometry.y + 30 <= output_bounds.height);
+    REQUIRE(wait_pixel(connection, fixed, output.get(), floating.geometry.x + 30,
+                       floating.geometry.y + 15, green));
+    REQUIRE(connection.roundtrip(tile) && tile.configured.width == 160 &&
+            tile.configured.height == 90);
+    REQUIRE(desktop.windows().view(tile_id).geometry == output_bounds);
+
+    // Turning the setting off puts it into a tile at once, and on again floats it.
+    config.window.float_fixed_size = false;
+    desktop.apply_config(config);
+    REQUIRE(desktop.windows().view(fixed_id).tile_layout);
+    REQUIRE(
+        connection.wait(fixed, [&] { return fixed.configured.tiled_edges == all_tiled_edges; }));
+    REQUIRE(connection.attach_configured(fixed, green));
+    REQUIRE(wait_tiled(connection, tile, 80, 90) && connection.attach_configured(tile, red));
+    config.window.float_fixed_size = true;
+    desktop.apply_config(config);
+    REQUIRE(!desktop.windows().view(fixed_id).tiled);
+    REQUIRE(connection.wait(fixed, [&] { return fixed.configured.tiled_edges == 0; }));
+    REQUIRE(connection.attach(fixed, 60, 30, true, green));
+    REQUIRE(wait_tiled(connection, tile, 160, 90) && connection.attach_configured(tile, red));
+    REQUIRE(desktop.windows().view(fixed_id).geometry == floating.geometry);
+
+    // Limits that change while the windows are open move neither of them.
+    xdg_toplevel_set_min_size(fixed.toplevel, 0, 0);
+    xdg_toplevel_set_max_size(fixed.toplevel, 0, 0);
+    wl_surface_commit(fixed.surface);
+    xdg_toplevel_set_min_size(tile.toplevel, 50, 40);
+    xdg_toplevel_set_max_size(tile.toplevel, 50, 40);
+    wl_surface_commit(tile.surface);
+    REQUIRE(connection.roundtrip(fixed) && connection.roundtrip(tile));
+    REQUIRE(!desktop.windows().view(fixed_id).tiled);
+    REQUIRE(desktop.windows().view(tile_id).tile_layout);
+    xdg_toplevel_set_min_size(fixed.toplevel, 60, 30);
+    xdg_toplevel_set_max_size(fixed.toplevel, 60, 30);
+    wl_surface_commit(fixed.surface);
+    REQUIRE(connection.roundtrip(fixed) && !desktop.windows().view(fixed_id).tiled);
+
+    // A window tiled by hand keeps its tile when the setting changes.
+    REQUIRE(
+        desktop.dispatch(action(ActionKind::toggle_window_tiling), 0, fixed_id).value_or(false));
+    REQUIRE(desktop.windows().view(fixed_id).tile_layout);
+    config.window.float_fixed_size = false;
+    desktop.apply_config(config);
+    config.window.float_fixed_size = true;
+    desktop.apply_config(config);
+    REQUIRE(desktop.windows().view(fixed_id).tile_layout);
+    REQUIRE(
+        connection.wait(fixed, [&] { return fixed.configured.tiled_edges == all_tiled_edges; }));
+    REQUIRE(connection.attach_configured(fixed, green));
+
+    // A fixed-size game that asks for fullscreen still fills the monitor.
+    Client game;
+    REQUIRE(connection.connect(game) && connection.open_fixed(game, 40, 20));
+    REQUIRE(connection.attach(game, 40, 20, true, blue));
+    const auto game_id = desktop.windows().focused_window().value_or(0);
+    REQUIRE(game_id && !desktop.windows().view(game_id).tiled);
+    xdg_toplevel_set_fullscreen(game.toplevel, nullptr);
+    REQUIRE(connection.wait(game, [&] {
+        return game.configured.fullscreen && game.configured.width == output_bounds.width &&
+               game.configured.height == output_bounds.height;
+    }));
+    REQUIRE(connection.attach_configured(game, blue));
+    REQUIRE(desktop.windows().view(game_id).geometry == output_bounds);
+    REQUIRE(wait_pixel(connection, game, output.get(), 5, 5, blue));
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
     return true;
 }
 
@@ -9641,6 +9743,16 @@ int main(int argc, char **argv) {
                        run_fixture(transaction,
                                    run_overlapping_openings<OpeningFinish::close_focused>) &&
                        run_fixture(transaction, run_overlapping_openings<OpeningFinish::timeout>)
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "fixed-size") {
+        config.window.gaps_outer = 0;
+        config.window.gaps_inner = 0;
+        config.window.border_width = 0;
+        return run_fixture(
+                   config,
+                   [&](const Fixture &fixture) { return run_fixed_size_windows(fixture, config); })
                    ? EXIT_SUCCESS
                    : EXIT_FAILURE;
     }
