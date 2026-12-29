@@ -75,8 +75,9 @@ endless row of columns instead of splitting the screen.
   while your own keyboard and mouse stay with you.
 - Its own cursor set, drawn sharply at every display scale, or any XCursor
   theme you prefer.
-- Works with your own Wayland panel, taskbar, workspace buttons, launcher and
-  notifications, or none at all.
+- Works with your own Wayland panel, taskbar, workspace buttons, launcher,
+  notifications, lock screen and idle tools such as `swaylock` and `swayidle`,
+  or none at all.
 
 ![The Wofi launcher over tiled windows](docs/assets/launcher.png)
 
@@ -105,6 +106,8 @@ Windows key.
 | Super+Shift+E | Exit to the console |
 
 Run `seasidectl exit` or press **Super+Shift+E** to return to the console.
+If you use a lock screen, start it with `exec seaside` instead, so the console
+logs out when Seaside ends. [Lock the screen](docs/user-guide.md#lock-the-screen)
 In VirtualBox with 3D acceleration off, start it with
 `WLR_RENDERER=pixman seaside`. [All shortcuts](docs/user-guide.md#default-shortcuts) ·
 [Starting and exiting](docs/user-guide.md#start-and-exit)
