@@ -57,6 +57,7 @@ Priority: optional
 Installed-Size: $installed_size
 Homepage: https://github.com/Zelmari/seaside
 Depends: $dependencies, dbus-user-session, fonts-dejavu-mono, foot, grim (>= 1.5.0), libgl1-mesa-dri, pipewire-audio, polkitd, procps, rtkit, slurp, wireplumber, wl-clipboard, wofi, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-desktop-portal-wlr (>= 0.8.4), xdg-utils, xwayland
+Suggests: swayidle, swaylock
 Description: TTY-launched Wayland compositor
  Seaside provides tiling and floating windows, workspaces, live TOML
  configuration and the seasidectl command-line client.

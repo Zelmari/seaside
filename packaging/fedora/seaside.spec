@@ -24,6 +24,8 @@ Requires: xdg-desktop-portal-gtk
 Requires: xdg-desktop-portal-wlr >= 0.8.4
 Requires: xdg-utils
 Requires: xorg-x11-server-Xwayland
+Suggests: swayidle
+Suggests: swaylock
 
 %global debug_package %{nil}
 
