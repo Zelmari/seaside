@@ -536,7 +536,8 @@ bridge_program = find_program(bridge_path)
 bridge_version = run_command(bridge_program, '-version', check: false)
 bridge_patches = files('packaging/xwayland-bridge/data-control.patch',
   'packaging/xwayland-bridge/tearing-control.patch', 'packaging/xwayland-bridge/background-input.patch',
-  'packaging/xwayland-bridge/active-window.patch')
+  'packaging/xwayland-bridge/active-window.patch',
+  'packaging/xwayland-bridge/unparented-popups.patch')
 # Track each input so Meson rechecks even a user-supplied helper when a patch changes.
 patch_hashes = []
 foreach patch : bridge_patches
@@ -1205,6 +1206,10 @@ test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
 )
 test('part5-headless-dwindle', part4_fixture, args: ['dwindle'], suite: ['integration', 'part5'],
   timeout: 30, env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.1,4.2,4.5,6.2,12.2b'},
+)
+test('part5-fixed-size-windows', part4_fixture, args: ['fixed-size'],
+  suite: ['integration', 'part5'], timeout: 30,
+  env: {'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.1,4.5'},
 )
 test('part5-paused-client-resize', part4_fixture, args: ['paused-resize'],
   suite: ['integration', 'part5'], timeout: 30,

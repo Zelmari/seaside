@@ -184,6 +184,8 @@ def main():
          {"setting": "window.allow_edge_drag", "value": True}),
         (["settings", "set", "clipboard.history", "true"], "action.settings_update",
          {"setting": "clipboard.history", "value": True}),
+        (["settings", "set", "window.float_fixed_size", "false"], "action.settings_update",
+         {"setting": "window.float_fixed_size", "value": False}),
         (["settings", "set", "render.overlays_over_fullscreen", "true"], "action.settings_update",
          {"setting": "render.overlays_over_fullscreen", "value": True}),
         (["settings", "set", "idle.display_off_after_minutes", "15"], "action.settings_update",

@@ -401,6 +401,17 @@ To move or resize a floating
 window, drag its title bar or resize handles where the app provides them.
 Set `allow_edge_drag = true` in `[window]` to move floating windows partly
 past the edge and drop windows onto the other monitor's visible workspace.
+
+New windows that cannot change size, because their smallest and largest size
+are the same, open floating at their own size, centered on their monitor. Such
+windows are often dialogs, splash screens or small tools. Press Super+D to put
+one into a tile, and again to float it. A window keeps its place when it
+changes its size limits later, so it never leaves or enters a tile on its own.
+A window that would not fit on its monitor opens in a tile as before.
+Set `float_fixed_size = false` in `[window]` to tile these windows too, or run
+`seasidectl settings set window.float_fixed_size false`. The change applies to
+open windows at once, except those you moved in or out of a tile by hand.
+
 During a resize, Seaside can briefly scale the app's last drawn frame to keep
 the window aligned with the pointer while the app redraws.
 
@@ -536,7 +547,9 @@ notification popups in games and films, run this, or set
 seasidectl settings set render.overlays_over_fullscreen true
 ```
 
-The change applies at once, even to a popup that is already open.
+The change applies at once, even to a popup that is already open. It also
+covers notifications of X11 apps such as Steam. Popups of a fullscreen X11 app
+itself always show.
 
 - **Which popups show.** Only those on the layer called `overlay`. Bars
   normally use `top`, so they stay hidden. If your notifications do not show,
@@ -586,6 +599,7 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl settings set power.profile balanced` | Save and apply a power profile. Use `system` to follow system policy. |
 | `seasidectl settings set cursor.theme Adwaita` | Save and apply a pointer theme. Use `cursor.size` for the size and `auto` to follow the environment. |
 | `seasidectl settings set clipboard.history true` | Turn the clipboard history on or off and save it |
+| `seasidectl settings set window.float_fixed_size false` | Tile or float new windows that cannot change size, and save it |
 | `seasidectl settings set render.overlays_over_fullscreen true` | Show or hide [popups over fullscreen apps](#popups-over-fullscreen-apps) and save it |
 | `seasidectl settings set idle.display_off_after_minutes 15` | Set the shared display idle timeout |
 | `seasidectl keybind set Super+N 'night_light toggle'` | Save and apply a shortcut. Use `keybind unset CHORD` to remove it or `keybind reset` for defaults. |
@@ -749,6 +763,18 @@ asked for exclusive keyboard use.
   Seaside terminal. The first X11 client starts Seaside’s packaged copy of
   `xwayland-satellite` on demand.
   If that service exits, a subsequent X11 connection can start it again.
+- **X11 popups.** Menus and tooltips of X11 apps open next to their window. A
+  popup that belongs to no window, such as a Steam notification, appears where
+  the app puts it, above all windows. It takes no tile and no keyboard focus,
+  and a click goes to the app. Under a fullscreen app it stays hidden, like
+  other [popups over fullscreen apps](#popups-over-fullscreen-apps). It may
+  cover at most half of its monitor, so that no app can hide the desktop behind
+  it: a larger one opens as an ordinary window, and one that grows larger stays
+  hidden until it is smaller again. Such a
+  popup gets keys only while an X11 window has the keyboard, so an X11 launcher
+  like dmenu cannot be typed into while a Wayland window is active.
+  Popups of [sandboxed apps](#sandboxed-apps) never show above all windows:
+  they open as ordinary windows, because sandboxed apps cannot add overlays.
 - **Input methods.** Native Wayland apps can compose text through a Wayland
   input method running in your session. Seaside accepts one input method per
   seat and withholds surrounding text in password, PIN, and sensitive fields.
@@ -990,7 +1016,11 @@ up.
 - **Limits.** Many Flatpak apps also have X11 access, which Seaside cannot
   restrict. Over X11 they can watch other X11 apps and use the clipboard in the
   background. `flatpak override --user --nosocket=x11 --nosocket=fallback-x11 APP`
-  turns that off for one app. A sandbox that hands the normal Wayland socket to its
+  turns that off for one app. Their X11 popups that belong to no window open as
+  ordinary windows instead of above all windows. Seaside recognises Flatpak X11
+  apps by the `.flatpak-info` file at the root of their sandbox, so other
+  sandboxes that hand over the X11 socket look like any other X11 app.
+  A sandbox that hands the normal Wayland socket to its
   app, such as a plain `bwrap` command, looks like any other program.
 
 ## Troubleshoot

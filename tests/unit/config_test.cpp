@@ -44,6 +44,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.window.border_width, 2);
     EXPECT_TRUE(value.window.titlebars);
     EXPECT_FALSE(value.window.allow_edge_drag);
+    EXPECT_TRUE(value.window.float_fixed_size);
     EXPECT_FALSE(value.monitors.primary);
     EXPECT_FALSE(value.monitors.left_to_right);
     EXPECT_FALSE(value.monitors.defaults.resolution);
@@ -254,6 +255,21 @@ TEST_F(ConfigTest, OverlaysOverFullscreenIsWrittenNextToTheOtherRenderSettings) 
               Setting::overlays_over_fullscreen);
 }
 
+TEST_F(ConfigTest, FloatFixedSizeIsWrittenIntoTheWindowTable) {
+    using seaside::Setting;
+    const std::string before = "[window]\ntiling = true # tiles\n\n[idle]\n";
+    const auto active = seaside::parse_config(before);
+    ASSERT_TRUE(active);
+    const auto off = seaside::rewrite_setting(before, *active, {Setting::float_fixed_size, false});
+    ASSERT_TRUE(off) << off.error().message;
+    EXPECT_EQ(*off, "[window]\nfloat_fixed_size = false\ntiling = true # tiles\n\n[idle]\n");
+    EXPECT_FALSE(seaside::parse_config(*off)->window.float_fixed_size);
+    const auto on = seaside::rewrite_setting(*off, *active, {Setting::float_fixed_size, true});
+    ASSERT_TRUE(on) << on.error().message;
+    EXPECT_TRUE(seaside::parse_config(*on)->window.float_fixed_size);
+    EXPECT_EQ(seaside::parse_setting("window.float_fixed_size"), Setting::float_fixed_size);
+}
+
 TEST_F(ConfigTest, TearingAndOverlaysSkipTheOutputApply) {
     const auto active = seaside::default_config().render;
     auto candidate = active;
@@ -376,6 +392,7 @@ path='/tmp/壁紙.webp'
 tiling=false
 titlebars=false
 allow_edge_drag=true
+float_fixed_size=false
 layout='scrolling'
 gaps_outer=21
 gaps_inner=22
@@ -433,6 +450,7 @@ temperature_kelvin=6000
     EXPECT_FALSE(c.window.tiling);
     EXPECT_FALSE(c.window.titlebars);
     EXPECT_TRUE(c.window.allow_edge_drag);
+    EXPECT_FALSE(c.window.float_fixed_size);
     EXPECT_EQ(c.window.layout, seaside::Layout::scrolling);
     EXPECT_EQ(c.window.gaps_outer, 21);
     EXPECT_EQ(c.window.gaps_inner, 22);
@@ -542,6 +560,7 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[wallpaper]\nfit='contain'",
         "[window]\ntiling=1",
         "[window]\ntitlebars='false'",
+        "[window]\nfloat_fixed_size=0",
         "[window]\ngaps_outer=true",
         "[window]\ngaps_inner=1.0",
         "[window]\nborder_width='2'",

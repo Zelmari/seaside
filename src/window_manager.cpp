@@ -99,6 +99,7 @@ WindowManager::WindowManager(const Config &config, bool track_keyboard_focus)
     : WindowManager(config.window.tiling) {
     track_keyboard_focus_ = track_keyboard_focus;
     allow_edge_drag_ = config.window.allow_edge_drag;
+    float_fixed_size_ = config.window.float_fixed_size;
     layout_settings_ = layout_settings(config);
     for (auto &[id, workspace] : workspaces_) {
         workspace.layout.set_settings(layout_settings_);
@@ -578,6 +579,7 @@ bool WindowManager::map_window(WindowId id, WindowRect committed, bool ordinary_
         return false;
     }
     auto &window = windows_.at(id);
+    window.fixed_size = has_fixed_size(id, window);
     raise_subtree(id);
     // A buffer drawn for the initial tile does not establish a floating size.
     if (ordinary_buffer && !window.fullscreen && !window.maximized &&
@@ -974,7 +976,29 @@ bool WindowManager::is_visible(WindowId id) const {
 }
 
 bool WindowManager::is_tiled(WindowId id, const Window &window) const {
-    return !window.parent && !window.pinned && state_.window(id)->tiling_override.value_or(tiling_);
+    if (window.parent || window.pinned) {
+        return false;
+    }
+    const auto *entry = state_.window(id);
+    const bool fixed =
+        float_fixed_size_ && (entry->mapped ? window.fixed_size : has_fixed_size(id, window));
+    return entry->tiling_override.value_or(tiling_ && !fixed);
+}
+
+bool WindowManager::has_fixed_size(WindowId id, const Window &window) const {
+    const auto &limits = window.limits;
+    if (limits.min_width <= 0 || limits.min_height <= 0 || limits.min_width != limits.max_width ||
+        limits.min_height != limits.max_height) {
+        return false;
+    }
+    // A fixed size that does not fit beside the border keeps its tile.
+    const auto output = window_output(id);
+    if (!output) {
+        return true;
+    }
+    const auto &usable = outputs_.find(*output)->second.usable;
+    const auto border = std::int64_t{layout_settings_.border_width} * 2;
+    return limits.min_width + border <= usable.width && limits.min_height + border <= usable.height;
 }
 
 bool WindowManager::has_tile_ancestor(WindowId id) const {
@@ -1571,7 +1595,9 @@ bool WindowManager::apply_layout_config(const Config &config) {
     const auto settings = layout_settings(config);
     const bool rebuild = settings.kind != layout_settings_.kind;
     const bool changed_tiling = config.window.tiling != tiling_;
-    if (settings == layout_settings_ && !changed_tiling) {
+    // Windows toggled by hand keep their choice when only this changes.
+    const bool changed_fixed = config.window.float_fixed_size != float_fixed_size_;
+    if (settings == layout_settings_ && !changed_tiling && !changed_fixed) {
         return false;
     }
     cancel_active_move();
@@ -1579,10 +1605,11 @@ bool WindowManager::apply_layout_config(const Config &config) {
         state_.clear_tiling_overrides();
     }
     tiling_ = config.window.tiling;
+    float_fixed_size_ = config.window.float_fixed_size;
     layout_settings_ = settings;
     for (auto &[workspace_id, workspace] : workspaces_) {
         workspace.layout.set_settings(settings);
-        if (!rebuild && !changed_tiling) {
+        if (!rebuild && !changed_tiling && !changed_fixed) {
             continue;
         }
         std::vector<WindowId> participants;
