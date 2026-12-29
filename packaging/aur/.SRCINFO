@@ -23,7 +23,7 @@ pkgbase = seaside
 	makedepends = python
 	makedepends = rust
 	makedepends = vulkan-headers
-	makedepends = wayland-protocols
+	makedepends = wayland-protocols>=1.45
 	makedepends = wlr-protocols
 	depends = bash
 	depends = cairo
@@ -72,6 +72,8 @@ pkgbase = seaside
 	depends = xorg-xwayland
 	optdepends = firefox: default browser
 	optdepends = perl-file-mimeinfo: recognize more file types in xdg-open
+	optdepends = swayidle: lock or dim the screen when you are away
+	optdepends = swaylock: lock screen
 	optdepends = wf-recorder: command-line recording of an output
 	noextract = xwayland-satellite-b83eab900644e4c7c77982ce3d44cb490f0c5e1d.tar.gz
 	backup = etc/xdg/xdg-desktop-portal-wlr/Seaside
