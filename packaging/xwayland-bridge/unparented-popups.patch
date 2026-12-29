@@ -316,7 +316,63 @@
  use rustix::event::{PollFd, PollFlags, poll};
  use rustix::fs::Timespec;
  use smithay_client_toolkit::activation::ActivationState;
-@@ -196,6 +198,8 @@ struct SurfaceSerial([u32; 2]);
+@@ -25,6 +27,7 @@ use std::collections::{HashMap, HashSet};
+ use std::ops::{Deref, DerefMut};
+ use std::os::fd::{AsFd, BorrowedFd};
+ use std::os::unix::net::UnixStream;
++use std::path::{Path, PathBuf};
+ use std::time::Duration;
+ use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+ use wayland_client::{
+@@ -93,6 +96,20 @@ impl From<&x::CreateNotifyEvent> for WindowDims {
+ 
+ type Request<T> = <T as Resource>::Request;
+ 
++/// Tells whether an X11 client runs in a Flatpak sandbox, which keeps `.flatpak-info` at its root.
++/// A client whose process is unknown, gone or hidden counts as sandboxed.
++fn sandboxed(proc_dir: &Path, pid: Option<u32>) -> bool {
++    let Some(pid) = pid else {
++        return true;
++    };
++    let root = proc_dir.join(format!("{pid}/root"));
++    match std::fs::symlink_metadata(root.join(".flatpak-info")) {
++        Ok(_) => true,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::metadata(&root).is_err(),
++        Err(_) => true,
++    }
++}
++
+ /// Converts a WEnum from its client side version to its server side version
+ fn convert_wenum<Client, Server>(wenum: WEnum<Client>) -> Server
+ where
+@@ -136,10 +153,17 @@ struct WindowData {
+     attrs: WindowAttributes,
+     output_offset: WindowOutputOffset,
+     activation_token: Option<String>,
++    /// Its client runs in a sandbox, or nothing shows that it does not.
++    sandboxed: bool,
+ }
+ 
+ impl WindowData {
+-    fn new(override_redirect: bool, dims: WindowDims, activation_token: Option<String>) -> Self {
++    fn new(
++        override_redirect: bool,
++        dims: WindowDims,
++        activation_token: Option<String>,
++        sandboxed: bool,
++    ) -> Self {
+         Self {
+             mapped: false,
+             attrs: WindowAttributes {
+@@ -150,6 +174,7 @@ impl WindowData {
+             },
+             output_offset: WindowOutputOffset::default(),
+             activation_token,
++            sandboxed,
+         }
+     }
+ 
+@@ -196,6 +221,8 @@ struct SurfaceSerial([u32; 2]);
  enum SurfaceRole {
      Toplevel(Option<ToplevelData>),
      Popup(Option<PopupData>),
@@ -325,7 +381,7 @@
  }
  
  impl SurfaceRole {
-@@ -203,6 +207,7 @@ impl SurfaceRole {
+@@ -203,6 +230,7 @@ impl SurfaceRole {
          match self {
              SurfaceRole::Toplevel(t) => t.as_ref().map(|t| &t.xdg),
              SurfaceRole::Popup(p) => p.as_ref().map(|p| &p.xdg),
@@ -333,7 +389,7 @@
          }
      }
  
-@@ -210,6 +215,7 @@ impl SurfaceRole {
+@@ -210,6 +238,7 @@ impl SurfaceRole {
          match self {
              SurfaceRole::Toplevel(t) => t.as_mut().map(|t| &mut t.xdg),
              SurfaceRole::Popup(p) => p.as_mut().map(|p| &mut p.xdg),
@@ -341,7 +397,7 @@
          }
      }
  
-@@ -227,6 +233,7 @@ impl SurfaceRole {
+@@ -227,6 +256,7 @@ impl SurfaceRole {
                  p.popup.destroy();
                  p.xdg.surface.destroy();
              }
@@ -349,7 +405,16 @@
              _ => {}
          }
      }
-@@ -502,12 +509,15 @@ pub struct InnerServerState<S: X11Selection> {
+@@ -478,6 +508,8 @@ pub struct InnerServerState<S: X11Selection> {
+     dh: DisplayHandle,
+     windows: HashMap<x::Window, Entity>,
+     pids: HashSet<u32>,
++    /// `/proc`, or a stand-in in tests.
++    proc_dir: PathBuf,
+ 
+     world: MyWorld,
+     queue: EventQueue<MyWorld>,
+@@ -502,12 +534,15 @@ pub struct InnerServerState<S: X11Selection> {
      viewporter: WpViewporter,
      fractional_scale: Option<WpFractionalScaleManagerV1>,
      decoration_manager: Option<ZxdgDecorationManagerV1>,
@@ -365,7 +430,7 @@
      new_scale: Option<f64>,
      current_scale: f64,
      automation: Automation,
-@@ -573,6 +583,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -573,6 +608,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
              .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
              .ok();
  
@@ -374,7 +439,15 @@
          let selection_states = selection::SelectionStates::new(&global_list, &qh);
  
          dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
-@@ -606,6 +618,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -588,6 +625,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+         let inner = InnerServerState {
+             windows: HashMap::new(),
+             pids: HashSet::new(),
++            proc_dir: PathBuf::from("/proc"),
+             client,
+             queue,
+             qh,
+@@ -606,6 +644,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
              shm,
              viewporter,
              fractional_scale,
@@ -382,7 +455,7 @@
              selection_states,
              last_kb_serial: None,
              activation_state,
-@@ -621,6 +634,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -621,6 +660,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
              },
              global_offset_updated: false,
              updated_outputs: Vec::new(),
@@ -390,7 +463,7 @@
              new_scale: None,
              current_scale: 1.0,
              automation: Automation::default(),
-@@ -780,6 +794,10 @@ impl<C: XConnection> ServerState<C> {
+@@ -780,6 +820,10 @@ impl<C: XConnection> ServerState<C> {
              }
          }
  
@@ -401,7 +474,7 @@
          {
              if let Some(FocusData {
                  window,
-@@ -910,6 +928,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -910,6 +954,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              .is_some_and(|role| matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.suspended))
      }
  
@@ -415,7 +488,7 @@
      fn handle_globals(&mut self) {
          let globals = std::mem::take(&mut self.world.new_globals);
          handle_new_globals::<S>(&mut self.globals_map, &self.dh, &globals);
-@@ -935,6 +960,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -935,6 +986,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
      }
  
      fn remove_output(&mut self, global: GlobalName) {
@@ -423,7 +496,30 @@
          let query = self
              .world
              .query_mut::<(&WlOutput, &GlobalName)>()
-@@ -1264,6 +1290,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -980,7 +1032,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+     ) {
+         let activation_token = pid
+             .filter(|pid| self.pids.insert(*pid))
+-            .and_then(|pid| std::fs::read(format!("/proc/{pid}/environ")).ok())
++            .and_then(|pid| std::fs::read(self.proc_dir.join(format!("{pid}/environ"))).ok())
+             .and_then(|environ| {
+                 environ
+                     .split(|byte| *byte == 0)
+@@ -990,7 +1042,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+ 
+         let id = self.world.spawn((
+             window,
+-            WindowData::new(override_redirect, dims, activation_token),
++            WindowData::new(
++                override_redirect,
++                dims,
++                activation_token,
++                sandboxed(&self.proc_dir, pid),
++            ),
+         ));
+ 
+         self.windows.insert(window, id);
+@@ -1264,6 +1321,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                  );
                  popup.popup.reposition(&popup.positioner, 0);
              }
@@ -436,7 +532,7 @@
              SurfaceRole::Toplevel(Some(_)) => {
                  win.attrs.dims.width = dims.width;
                  win.attrs.dims.height = dims.height;
-@@ -1320,6 +1352,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1320,6 +1383,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
          }
  
          if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
@@ -446,7 +542,7 @@
              role.destroy();
          }
      }
-@@ -1548,11 +1583,37 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1548,11 +1614,37 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
          }
      }
  
@@ -486,7 +582,7 @@
          let mut fullscreen = false;
          let splash;
  
-@@ -1562,15 +1623,14 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1562,15 +1654,15 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
              surface.attach(None, 0, 0);
              surface.commit();
  
@@ -504,11 +600,12 @@
 +                overlay = popup_for.is_none()
 +                    && window_data.attrs.override_redirect
 +                    && self.overlays.is_some()
++                    && !window_data.sandboxed
 +                    && self.fits_overlay(&window_data.attrs.dims);
              }
              splash = window_data.attrs.role == WindowRole::Splash;
  
-@@ -1579,11 +1639,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
+@@ -1579,11 +1671,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                  if dimensions.width == width as i32 && dimensions.height == height as i32 {
                      fullscreen = true;
                      popup_for = None;
@@ -842,10 +939,36 @@
 +}
 --- a/src/server/tests.rs
 +++ b/src/server/tests.rs
-@@ -3946,3 +3946,453 @@ fn private_seat_activates_hidden_window() {
+@@ -615,8 +615,10 @@ impl<C: XConnection> TestFixture<C> {
+ 
+ impl TestFixture<FakeXConnection> {
+     fn new_with_options<F: PreConnectFn>(options: SetupOptions<F>) -> Self {
+-        EarlyTestFixture::new_early_with_options(options)
+-            .upgrade_connection(FakeXConnection::default())
++        let mut f = EarlyTestFixture::new_early_with_options(options)
++            .upgrade_connection(FakeXConnection::default());
++        f.satellite.proc_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/proc").into();
++        f
+     }
+ 
+     fn new() -> Self {
+@@ -704,7 +706,7 @@ impl TestFixture<FakeXConnection> {
+         let dims = data.dims;
+         self.register_window(window, data);
+         self.satellite
+-            .new_window(window, override_redirect, dims, None);
++            .new_window(window, override_redirect, dims, Some(HOST_PID));
+     }
+ 
+     fn map_window(
+@@ -3946,3 +3948,504 @@ fn private_seat_activates_hidden_window() {
      assert_eq!(f.connection().active_windows[6..], [None]);
      assert_eq!(f.connection().focused_window, Some(x::WINDOW_NONE));
  }
++
++/// Processes in `tests/proc`.
++const HOST_PID: u32 = 1;
++const FLATPAK_PID: u32 = 2;
 +
 +fn new_overlay_fixture() -> (TestFixture<FakeXConnection>, Compositor) {
 +    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_layer_shell());
@@ -861,13 +984,25 @@
 +    role: crate::xstate::WindowRole,
 +    dims: WindowDims,
 +) -> (TestObject<WlSurface>, testwl::SurfaceId) {
++    map_unparented_from(f, comp, window, role, dims, Some(HOST_PID))
++}
++
++fn map_unparented_from(
++    f: &mut TestFixture<FakeXConnection>,
++    comp: &Compositor,
++    window: Window,
++    role: crate::xstate::WindowRole,
++    dims: WindowDims,
++    pid: Option<u32>,
++) -> (TestObject<WlSurface>, testwl::SurfaceId) {
 +    let (buffer, surface) = comp.create_surface();
 +    let data = WindowData {
 +        mapped: true,
 +        dims,
 +        fullscreen: false,
 +    };
-+    f.new_window(window, true, data);
++    f.register_window(window, data);
++    f.satellite.new_window(window, true, dims, pid);
 +    f.satellite.set_window_role(window, role);
 +    f.map_window(comp, window, &surface.obj, &buffer);
 +    f.run();
@@ -1206,6 +1341,41 @@
 +    f.run();
 +    let (_, position, _) = overlay_of(&f, window);
 +    assert_eq!(position, testwl::Vec2 { x: 40, y: 10 });
++}
++
++#[test]
++fn sandboxed_unparented_popup_becomes_window() {
++    use crate::xstate::WindowRole;
++    let (mut f, comp) = new_overlay_fixture();
++    f.new_output(0, 0);
++    f.run();
++    // In Flatpak, without a known process, and with a process that is gone.
++    for (window, pid) in [(1, Some(FLATPAK_PID)), (2, None), (3, Some(3))] {
++        let (_, id) = map_unparented_from(
++            &mut f,
++            &comp,
++            Window::new(window),
++            WindowRole::Utility,
++            dims(10, 10, 50, 20),
++            pid,
++        );
++        let data = f.testwl.get_surface_data(id).unwrap();
++        assert!(
++            matches!(data.role, Some(SurfaceRole::Toplevel(_))),
++            "{pid:?}: {:?}",
++            data.role
++        );
++    }
++    let host = Window::new(4);
++    map_unparented_from(
++        &mut f,
++        &comp,
++        host,
++        WindowRole::Utility,
++        dims(10, 10, 50, 20),
++        Some(HOST_PID),
++    );
++    overlay_of(&f, host);
 +}
 +
 +#[test]
@@ -1568,3 +1738,12 @@
  impl Dispatch<WlCallback, ()> for State {
      fn request(
          _: &mut Self,
+--- /dev/null
++++ b/tests/proc/1/root/README
+@@ -0,0 +1 @@
++Stand-ins for /proc/PID/root in the library tests: 1 runs on the host, 2 in Flatpak.
+--- /dev/null
++++ b/tests/proc/2/root/.flatpak-info
+@@ -0,0 +1,2 @@
++[Application]
++name=org.example.App

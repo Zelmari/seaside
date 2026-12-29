@@ -773,6 +773,8 @@ asked for exclusive keyboard use.
   hidden until it is smaller again. Such a
   popup gets keys only while an X11 window has the keyboard, so an X11 launcher
   like dmenu cannot be typed into while a Wayland window is active.
+  Popups of [sandboxed apps](#sandboxed-apps) never show above all windows:
+  they open as ordinary windows, because sandboxed apps cannot add overlays.
 - **Input methods.** Native Wayland apps can compose text through a Wayland
   input method running in your session. Seaside accepts one input method per
   seat and withholds surrounding text in password, PIN, and sensitive fields.
@@ -1014,7 +1016,11 @@ up.
 - **Limits.** Many Flatpak apps also have X11 access, which Seaside cannot
   restrict. Over X11 they can watch other X11 apps and use the clipboard in the
   background. `flatpak override --user --nosocket=x11 --nosocket=fallback-x11 APP`
-  turns that off for one app. A sandbox that hands the normal Wayland socket to its
+  turns that off for one app. Their X11 popups that belong to no window open as
+  ordinary windows instead of above all windows. Seaside recognises Flatpak X11
+  apps by the `.flatpak-info` file at the root of their sandbox, so other
+  sandboxes that hand over the X11 socket look like any other X11 app.
+  A sandbox that hands the normal Wayland socket to its
   app, such as a plain `bwrap` command, looks like any other program.
 
 ## Troubleshoot
