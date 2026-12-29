@@ -10,10 +10,13 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <spawn.h>
-#include <sys/pidfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+
+extern "C" {
+#include <sys/pidfd.h>
+}
 
 extern char **environ;
 
