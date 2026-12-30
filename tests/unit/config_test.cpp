@@ -42,6 +42,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.window.gaps_outer, 10);
     EXPECT_EQ(value.window.gaps_inner, 5);
     EXPECT_EQ(value.window.border_width, 2);
+    EXPECT_EQ(value.window.corner_radius, 0);
     EXPECT_TRUE(value.window.titlebars);
     EXPECT_FALSE(value.window.allow_edge_drag);
     EXPECT_TRUE(value.window.float_fixed_size);
@@ -442,6 +443,7 @@ layout='scrolling'
 gaps_outer=21
 gaps_inner=22
 border_width=23
+corner_radius=14
 active_border_color='#00d0Ef'
 inactive_border_color='#123456'
 [appearance]
@@ -505,6 +507,7 @@ temperature_kelvin=6000
     EXPECT_EQ(c.window.gaps_outer, 21);
     EXPECT_EQ(c.window.gaps_inner, 22);
     EXPECT_EQ(c.window.border_width, 23);
+    EXPECT_EQ(c.window.corner_radius, 14);
     EXPECT_EQ(c.window.active_border_color, 0x00d0efU);
     EXPECT_EQ(c.window.inactive_border_color, 0x123456U);
     EXPECT_EQ(c.appearance.color_scheme, seaside::ColorScheme::light);
@@ -619,6 +622,9 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[window]\ngaps_outer=true",
         "[window]\ngaps_inner=1.0",
         "[window]\nborder_width='2'",
+        "[window]\ncorner_radius=-1",
+        "[window]\ncorner_radius=129",
+        "[window]\ncorner_radius=4.5",
         "[window]\nactive_border_color='#ffcc'",
         "[window]\ninactive_border_color='#12345z'",
         "[appearance]\ncolor_scheme='automatic'",

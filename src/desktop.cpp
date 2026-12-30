@@ -79,6 +79,7 @@ Desktop::Desktop(Scene &scene, const Config &config)
     border_ = config.window;
     color_scheme_ = config.appearance.color_scheme;
     apply_border_colors();
+    scene_.set_corner_radius(config.window.corner_radius);
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
     scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
     scene_.set_window_handler(on_window, this);
@@ -280,6 +281,7 @@ void Desktop::apply_config(const Config &config) noexcept try {
     border_ = config.window;
     color_scheme_ = config.appearance.color_scheme;
     apply_border_colors();
+    scene_.set_corner_radius(config.window.corner_radius);
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
     scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
     if (windows_.apply_layout_config(config)) {

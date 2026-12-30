@@ -746,8 +746,8 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         if (auto *table = v.table(parsed, "window", "window")) {
             v.keys(*table,
                    {"tiling", "titlebars", "allow_edge_drag", "float_fixed_size", "layout",
-                    "gaps_outer", "gaps_inner", "border_width", "active_border_color",
-                    "inactive_border_color"},
+                    "gaps_outer", "gaps_inner", "border_width", "corner_radius",
+                    "active_border_color", "inactive_border_color"},
                    "window");
             v.boolean(*table, "tiling", "window.tiling", config.window.tiling);
             v.boolean(*table, "titlebars", "window.titlebars", config.window.titlebars);
@@ -761,6 +761,8 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
             v.integer(*table, "gaps_inner", "window.gaps_inner", config.window.gaps_inner, 0, 512);
             v.integer(*table, "border_width", "window.border_width", config.window.border_width, 0,
                       64);
+            v.integer(*table, "corner_radius", "window.corner_radius", config.window.corner_radius,
+                      0, 128);
             v.rgb_color(table->get("active_border_color"), "window.active_border_color",
                         config.window.active_border_color, &config.window.active_border_role);
             v.rgb_color(table->get("inactive_border_color"), "window.inactive_border_color",

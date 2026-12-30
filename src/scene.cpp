@@ -308,6 +308,10 @@ void Scene::set_border_colors(std::uint32_t active, std::uint32_t inactive) noex
     seaside_scene_set_border_colors(bridge_.get(), active, inactive);
 }
 
+void Scene::set_corner_radius(int radius) noexcept {
+    seaside_scene_set_corner_radius(bridge_.get(), radius);
+}
+
 void Scene::set_dark_appearance(bool dark) noexcept try {
     if (dark != appearance_->dark_appearance) {
         appearance_->dark_appearance = dark;

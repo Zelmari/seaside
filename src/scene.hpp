@@ -49,6 +49,7 @@ class Scene final {
     void set_linux_dmabuf(wlr_linux_dmabuf_v1 *dmabuf) noexcept;
     void set_titlebars(bool visible) noexcept;
     void set_border_colors(std::uint32_t active, std::uint32_t inactive) noexcept;
+    void set_corner_radius(int radius) noexcept;
     void set_dark_appearance(bool dark) noexcept;
     void set_render_policy(bool direct_scanout, seaside_tearing_mode tearing, bool night_light,
                            int temperature_kelvin) noexcept;

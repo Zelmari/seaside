@@ -81,6 +81,7 @@ struct Config {
         std::int32_t gaps_outer = 10;
         std::int32_t gaps_inner = 5;
         std::int32_t border_width = 2;
+        std::int32_t corner_radius = 0;
         std::uint32_t active_border_color = 0xbfbfbf;
         std::uint32_t inactive_border_color = 0x595959;
         // Set by "colors:ROLE": the color comes from the wallpaper colors,

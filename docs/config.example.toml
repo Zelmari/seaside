@@ -33,10 +33,13 @@ tiling = true
 # Layout options: "dwindle" (default), "scrolling".
 layout = "dwindle"
 # User-configurable defaults in logical pixels (see spec for scale behavior):
-# outer/inner 0..512; border width 0..64. Borders are square.
+# outer/inner 0..512; border width 0..64.
 gaps_outer = 10
 gaps_inner = 5
 border_width = 2
+# Rounds window corners and their borders: radius 0..128 in logical pixels;
+# 0 (default) keeps them square. Fullscreen and maximized windows stay square.
+corner_radius = 0
 # Quoted RGB hex colors, in the form "#RRGGBB", or "colors:NAME" for a color
 # from the wallpaper (see [colors]), such as "colors:accent". If [colors] is
 # off, those use the defaults #BFBFBF and #595959.

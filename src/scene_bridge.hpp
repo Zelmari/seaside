@@ -171,6 +171,9 @@ void seaside_scene_watch_surfaces(struct seaside_scene_bridge *scene,
 void seaside_scene_set_titlebars(struct seaside_scene_bridge *scene, bool visible);
 void seaside_scene_set_border_colors(struct seaside_scene_bridge *scene, uint32_t active,
                                      uint32_t inactive);
+/* Rounds the corners of ordinary windows and their borders, in logical
+ * pixels. 0 keeps them square. Fullscreen and maximized windows stay square. */
+void seaside_scene_set_corner_radius(struct seaside_scene_bridge *scene, int radius);
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
                                      enum seaside_tearing_mode tearing, bool night_light,
                                      int temperature_kelvin);
