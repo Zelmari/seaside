@@ -562,8 +562,8 @@ bridge_paths = configure_file(output: 'bridge_paths.hpp', configuration: bridge_
 
 session_foundation = static_library(
   'seaside-session-foundation',
-  ['src/deadline.cpp', 'src/file_limit.cpp', 'src/media_playback.cpp', 'src/service_retry.cpp', 'src/session_activation.cpp',
-   'src/session_bus.cpp', 'src/session_pipewire.cpp',
+  ['src/deadline.cpp', 'src/file_limit.cpp', 'src/idle_policy.cpp', 'src/media_playback.cpp', 'src/service_retry.cpp', 'src/session_activation.cpp',
+   'src/session_bus.cpp', 'src/session_idle.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
    'src/session_commands.cpp', 'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
   include_directories: include_directories('src'),
@@ -723,7 +723,8 @@ test('part6-cli', python, args: [files('tests/integration/test_seasidectl.py'), 
 )
 
 idle_foundation = static_library(
-  'seaside-idle-foundation', ['src/idle_power.cpp', 'src/selection_keeper.cpp'],
+  'seaside-idle-foundation', ['src/idle_power.cpp', 'src/gamepad_activity.cpp',
+    'src/selection_keeper.cpp'],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server], install: false,
 )
@@ -734,6 +735,15 @@ idle_tests = executable(
   include_directories: include_directories('src', 'tests/unit'),
   dependencies: [gtest, wlroots, wayland_server, wayland_client],
   link_with: [idle_foundation, core], install: false,
+)
+idle_policy_tests = executable(
+  'seaside-part9-idle-policy-tests', 'tests/unit/idle_policy_test.cpp',
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, systemd, wlroots, wayland_server, threads],
+  link_with: [session_foundation, idle_foundation], install: false,
+)
+test('part9-idle-policy', idle_policy_tests, suite: ['unit', 'part9'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '7.4,12.2b'},
 )
 test('part9-idle-power', idle_tests, suite: ['unit', 'part9'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '7.4,11,12.2b'},

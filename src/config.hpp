@@ -147,6 +147,15 @@ struct Config {
     } input;
     struct Idle {
         std::int32_t display_off_after_minutes = 15;
+        // Honour org.freedesktop.ScreenSaver and Inhibit portal requests.
+        bool app_inhibitors = true;
+        // A visible window of a playing MPRIS player keeps the displays on.
+        bool media_keeps_awake = true;
+        // Borderless windows covering a monitor and game_app_ids keep them on.
+        bool games_keep_awake = true;
+        std::vector<std::string> game_app_ids{"steam_app_*", "gamescope"};
+        // Game controller input counts as activity.
+        bool gamepad_activity = true;
         bool operator==(const Idle &) const = default;
     } idle;
     struct Render {

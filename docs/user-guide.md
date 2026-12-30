@@ -528,11 +528,46 @@ matching percentage of the other monitor's height.
 The `power_state` field shows whether the monitor is awake, asleep, or
 disabled. Sleeping monitors keep their workspaces. Keyboard or pointer
 activity wakes them together. Both displays share the same idle deadline,
-which defaults to 15 minutes. A visible fullscreen app or client idle
-inhibitor keeps both awake. Dwindle
+which defaults to 15 minutes. A visible fullscreen app, a client idle
+inhibitor, a playing video or a game keeps both awake; see
+[Videos and games](#videos-and-games-keep-the-displays-on). Dwindle
 splits space around a window as new windows open. Scrolling places windows in
 horizontal columns. Set `layout = "scrolling"` in `[window]` to switch the
 layout. [Monitor settings](config.example.toml)
+
+### Videos and games keep the displays on
+
+The displays stay on, and programs such as `swayidle` are held back, while
+any of these is true. None of them count while the screen is locked, and
+the idle time starts again when the last one stops.
+
+- **A visible fullscreen window.**
+- **A visible app that asks to stay awake** through the Wayland idle inhibit
+  protocol, as `mpv` does while it plays.
+- **An app that asks through D-Bus.** Firefox while it plays a video, VLC,
+  SDL games and Flatpak apps ask `org.freedesktop.ScreenSaver` or the Inhibit
+  portal, which Seaside answers itself. This works for a video in a window that
+  is not fullscreen too. Turn it off with `app_inhibitors = false` in `[idle]`.
+- **A playing media player with a visible window.** Seaside follows MPRIS
+  players, the ones media keys control, and keeps the displays on while one
+  reports that it plays and a window of the same process is shown on a
+  monitor. Music from a player on a hidden workspace does not count. Turn it
+  off with `media_keeps_awake = false`. Apps that run through Xwayland share
+  the bridge's process, so this does not see their windows; they usually ask
+  through D-Bus instead.
+- **A game.** A floating window that covers a whole monitor, as borderless
+  games use, or a window whose app ID matches a pattern in `game_app_ids`.
+  The default list matches Steam games (`steam_app_*`, also games run through
+  Proton) and `gamescope`. Add your own, for example
+  `game_app_ids = ["steam_app_*", "gamescope", "Minecraft*"]`. Run
+  `seasidectl windows` to see app IDs. Turn it off with
+  `games_keep_awake = false`.
+
+Game controllers send their input to the game, not to Seaside. So Seaside
+also reads the controllers you can use, without taking them from the game, and
+counts their buttons, d-pad and large stick movements as activity. Small stick
+drift and motion sensors do not count. Turn it off with
+`gamepad_activity = false`.
 
 ### Tearing in fullscreen games
 
@@ -984,11 +1019,13 @@ swayidle -w timeout 300 'brightnessctl --save set 10%' resume 'brightnessctl --r
 ```
 
 - **What counts as activity.** Keys, clicks, scrolling and pointer movement from
-  your own keyboard and mouse, and returning from another virtual terminal.
-- **What holds it back.** The same things that keep the displays on: a visible
-  fullscreen app, or a visible app that asks to stay awake, such as a video
-  player. The time starts again when they stop. Nothing holds it back while you
-  are on another virtual terminal.
+  your own keyboard and mouse, game controller input, an app that calls
+  `SimulateUserActivity` on `org.freedesktop.ScreenSaver`, and returning from
+  another virtual terminal.
+- **What holds it back.** The same things that keep the displays on, see
+  [Videos and games](#videos-and-games-keep-the-displays-on). The time starts
+  again when they stop. Nothing holds it back while you are on another virtual
+  terminal.
 - **Display sleep is separate.** Seaside turns the displays off by itself after
   `display_off_after_minutes` in `[idle]`, so `swayidle` does not need to.
 - **Who can use it.** The same programs as the

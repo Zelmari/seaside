@@ -8,6 +8,7 @@
 #include <functional>
 #include <set>
 #include <utility>
+#include <vector>
 
 struct wl_event_source;
 
@@ -48,6 +49,8 @@ class Desktop final {
     wlr_output *workspace_output_handle(WorkspaceId id) const noexcept;
     WindowRect output_bounds(wlr_output *output) const noexcept;
     bool fullscreen_inhibits_idle(wlr_output *output) const noexcept;
+    // Windows shown on this output now.
+    std::vector<WindowId> visible_windows(wlr_output *output) const;
     std::optional<WindowId> keyboard_window() const noexcept { return keyboard_window_; }
     bool action(const Action &action, std::uint8_t modifiers = 0) noexcept;
     std::expected<bool, DesktopActionError> dispatch(const Action &action,
