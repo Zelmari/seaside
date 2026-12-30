@@ -521,10 +521,10 @@ the idle time starts again when the last one stops.
 - **A visible fullscreen window.**
 - **A visible app that asks to stay awake** through the Wayland idle inhibit
   protocol, as `mpv` does while it plays.
-- **An app that asks through D-Bus.** Firefox, Chromium, VLC, SDL games and
-  Flatpak apps ask `org.freedesktop.ScreenSaver` or the Inhibit portal, which
-  Seaside answers itself. This works for a video in a window that is not
-  fullscreen too. Turn it off with `app_inhibitors = false` in `[idle]`.
+- **An app that asks through D-Bus.** Firefox while it plays a video, VLC,
+  SDL games and Flatpak apps ask `org.freedesktop.ScreenSaver` or the Inhibit
+  portal, which Seaside answers itself. This works for a video in a window that
+  is not fullscreen too. Turn it off with `app_inhibitors = false` in `[idle]`.
 - **A playing media player with a visible window.** Seaside follows MPRIS
   players, the ones media keys control, and keeps the displays on while one
   reports that it plays and a window of the same process is shown on a
