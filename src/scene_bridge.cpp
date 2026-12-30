@@ -54,6 +54,7 @@ extern "C" {
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
+#include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_content_type_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
@@ -193,6 +194,8 @@ struct scene_view {
     struct wl_listener commit;
     struct wl_listener map;
     struct wl_listener unmap;
+    // Runs before the scene hides the surface, to copy its last frame.
+    struct wl_listener closing_unmap;
     struct wl_listener destroy;
     struct wl_listener request_maximize;
     struct wl_listener request_fullscreen;
@@ -1449,7 +1452,6 @@ static void drop_window_blur(struct scene_view *view) {
 static void view_unmap(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct scene_view *view = wl_container_of(listener, view, unmap);
-    start_closing(view);
     stop_view_animation(view);
     apply_view_alpha(view);
     view->revealed = false;
@@ -1473,6 +1475,12 @@ static void view_unmap(struct wl_listener *listener, void *data) noexcept {
         // will establish inactive state before another map can take focus.
         end_focus(view->owner, false);
     }
+}
+
+static void view_closing_unmap(struct wl_listener *listener, void *data) noexcept {
+    (void)data;
+    struct scene_view *view = wl_container_of(listener, view, closing_unmap);
+    start_closing(view);
 }
 
 static void configure_decoration(struct scene_view *view) {
@@ -1784,6 +1792,7 @@ static void destroy_view(struct scene_view *view) {
     wl_list_remove(&view->commit.link);
     wl_list_remove(&view->map.link);
     wl_list_remove(&view->unmap.link);
+    wl_list_remove(&view->closing_unmap.link);
     wl_list_remove(&view->destroy.link);
     wl_list_remove(&view->request_maximize.link);
     wl_list_remove(&view->request_fullscreen.link);
@@ -1839,8 +1848,12 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     if (view->xdg_tree) {
         view->branches.native = wlr_scene_tree_create(view->xdg_tree);
     }
+    // Before the scene's own listener, which hides the surface on unmap.
+    view->closing_unmap.notify = view_closing_unmap;
+    wl_signal_add(&toplevel->base->surface->events.unmap, &view->closing_unmap);
     if (!view->tree || !view->xdg_tree || !view->branches.native ||
         !wlr_scene_xdg_surface_create(view->branches.native, toplevel->base)) {
+        wl_list_remove(&view->closing_unmap.link);
         if (view->tree) {
             wlr_scene_node_destroy(&view->tree->node);
         }
@@ -4180,7 +4193,13 @@ static void apply_view_alpha(struct scene_view *view) {
     // Disabled native branches too: projected copies take their opacity.
     const auto walk = [alpha](auto &self, struct wlr_scene_node *node) -> void {
         if (node->type == WLR_SCENE_NODE_BUFFER) {
-            wlr_scene_buffer_set_opacity(wlr_scene_buffer_from_node(node), alpha);
+            // Keep a client's own alpha multiplier, as the scene applies it.
+            auto *buffer = wlr_scene_buffer_from_node(node);
+            const auto *surface = buffer_scene_surface(buffer);
+            const auto *modifier =
+                surface ? wlr_alpha_modifier_v1_get_surface_state(surface->surface) : nullptr;
+            wlr_scene_buffer_set_opacity(buffer,
+                                         modifier ? alpha * (float)modifier->multiplier : alpha);
         } else if (node->type == WLR_SCENE_NODE_TREE) {
             struct wlr_scene_node *child;
             wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link) {
@@ -4212,10 +4231,40 @@ static void project_view(struct scene_view *view) {
     apply_view_alpha(view);
 }
 
+static bool overlaps_output(const struct scene_output *output, const anim::Box &box) {
+    const double x = output->viewport->x, y = output->viewport->y;
+    return box.x < x + output->width && box.x + box.width > x && box.y < y + output->height &&
+           box.y + box.height > y;
+}
+
+// Frames for the outputs that show something animating.
 static void schedule_animation_frames(struct seaside_scene_bridge *scene) {
+    const uint64_t now = monotonic_ns();
+    bool any = false;
     struct scene_output *output;
     wl_list_for_each(output, &scene->outputs, link) {
-        wlr_output_schedule_frame(output->viewport->output);
+        bool shown = false;
+        struct scene_view *view;
+        wl_list_for_each(view, &scene->views, link) {
+            if (view->animating && (overlaps_output(output, view->track.sample(now).box) ||
+                                    overlaps_output(output, view->track.target().box))) {
+                shown = true;
+                break;
+            }
+        }
+        for (const auto &closing : scene->closing) {
+            shown = shown || overlaps_output(output, closing->base);
+        }
+        if (shown) {
+            wlr_output_schedule_frame(output->viewport->output);
+            any = true;
+        }
+    }
+    // Something off screen still needs frames to end.
+    if (!any) {
+        wl_list_for_each(output, &scene->outputs, link) {
+            wlr_output_schedule_frame(output->viewport->output);
+        }
     }
 }
 
