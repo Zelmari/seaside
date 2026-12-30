@@ -74,7 +74,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_FALSE(value.night_light.enabled);
     EXPECT_EQ(value.night_light.temperature_kelvin, 4500);
     EXPECT_FALSE(value.clipboard.history);
-    EXPECT_EQ(value.keybinds.size(), 53U);
+    EXPECT_EQ(value.keybinds.size(), 57U);
 }
 
 TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefaults) {
@@ -799,8 +799,9 @@ allow_edge_drag = true
 }
 
 // Shortcuts newer than the stock-table migrations.
-constexpr std::array monitor_chords{"Super+comma", "Super+period", "Super+Shift+comma",
-                                    "Super+Shift+period"};
+constexpr std::array newer_chords{"Super+comma",        "Super+period",    "Super+Shift+comma",
+                                  "Super+Shift+period", "Super+Ctrl+Left", "Super+Ctrl+Right",
+                                  "Super+Ctrl+Up",      "Super+Ctrl+Down"};
 
 TEST_F(ConfigTest, AddsDirectionalMovesToAnOldStockMap) {
     auto old = seaside::default_bindings();
@@ -812,8 +813,8 @@ TEST_F(ConfigTest, AddsDirectionalMovesToAnOldStockMap) {
     old.erase(seaside::parse_chord("Super+S").value());
     old.erase(seaside::parse_chord("Super+Shift+S").value());
     old.erase(seaside::parse_chord("Super+V").value());
-    for (const auto *monitor : monitor_chords) {
-        old.erase(seaside::parse_chord(monitor).value());
+    for (const auto *newer : newer_chords) {
+        old.erase(seaside::parse_chord(newer).value());
     }
     std::string text = "[keybinds]\n";
     for (const auto &[chord, action] : old) {
@@ -847,10 +848,10 @@ TEST_F(ConfigTest, MigratesGeneratedStockAndHonorsScratchpadBindingEdits) {
     auto old_stock = removed;
     ASSERT_NE(old_stock.find(clipboard), std::string::npos);
     old_stock.erase(old_stock.find(clipboard), clipboard.size());
-    // Nor the monitor shortcuts.
-    for (const auto *monitor : monitor_chords) {
-        expected.erase(seaside::parse_chord(monitor).value());
-        const auto key = '"' + std::string(monitor) + "\" = ";
+    // Nor the monitor and resize shortcuts.
+    for (const auto *newer : newer_chords) {
+        expected.erase(seaside::parse_chord(newer).value());
+        const auto key = '"' + std::string(newer) + "\" = ";
         const auto start = old_stock.find(key);
         ASSERT_NE(start, std::string::npos);
         old_stock.erase(start, old_stock.find('\n', start) + 1 - start);

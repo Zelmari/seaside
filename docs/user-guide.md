@@ -449,6 +449,7 @@ until it observes a completed save.
 | Super+Shift+comma, Super+Shift+period | Move the focused window to the previous or next monitor, and follow it |
 | Super+arrow keys | Focus a window in that direction |
 | Super+Shift+arrow keys | Move the focused tile in that direction. Scrolling columns move left or right. |
+| Super+Ctrl+arrow keys | Resize the focused window by 32 pixels in that direction. A tile moves its shared edge, and a scrolling column changes width. |
 | Alt+Tab | Cycle through recently focused windows on the workspaces currently displayed on all outputs |
 | Super+left mouse drag | Move a window |
 | Super+right mouse drag | Resize from a side or corner, or move a shared tile boundary |

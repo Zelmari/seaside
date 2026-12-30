@@ -424,6 +424,10 @@ BindingMap default_bindings() {
         std::pair{"Super+period", "focus_monitor next"},
         std::pair{"Super+Shift+comma", "move_to_monitor previous"},
         std::pair{"Super+Shift+period", "move_to_monitor next"},
+        std::pair{"Super+Ctrl+Left", "resize_window left 32"},
+        std::pair{"Super+Ctrl+Right", "resize_window right 32"},
+        std::pair{"Super+Ctrl+Up", "resize_window up 32"},
+        std::pair{"Super+Ctrl+Down", "resize_window down 32"},
     }));
     return bindings;
 }

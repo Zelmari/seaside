@@ -256,7 +256,7 @@ TEST_F(BindingsTest, RetiredWorkspaceTransferIsRejected) {
 
 TEST_F(BindingsTest, DefaultsHaveOnlyTheApprovedBindings) {
     auto map = seaside::default_bindings();
-    ASSERT_EQ(map.size(), 53U);
+    ASSERT_EQ(map.size(), 57U);
     EXPECT_EQ(map.at(seaside::parse_chord("Super+Return").value()).text, "foot");
     const auto &launcher = map.at(seaside::parse_chord("Super+Space").value());
     EXPECT_EQ(launcher.kind, seaside::ActionKind::exec);
@@ -312,6 +312,10 @@ TEST_F(BindingsTest, DefaultsHaveOnlyTheApprovedBindings) {
         const auto &move = map.at(chord);
         EXPECT_EQ(move.kind, seaside::ActionKind::move_window);
         EXPECT_EQ(move.direction, direction);
+        const auto &resize = map.at(seaside::parse_chord(std::string("Super+Ctrl+") + key).value());
+        EXPECT_EQ(resize.kind, seaside::ActionKind::resize_window);
+        EXPECT_EQ(resize.direction, direction);
+        EXPECT_EQ(resize.argument, 32);
     }
     for (int workspace = 1; workspace <= 10; ++workspace) {
         const auto digit = std::to_string(workspace % 10);

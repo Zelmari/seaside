@@ -321,6 +321,12 @@ temperature_kelvin = 4500
 "Super+period" = "focus_monitor next"
 "Super+Shift+comma" = "move_to_monitor previous"
 "Super+Shift+period" = "move_to_monitor next"
+# Grow or shrink the focused window by 32 pixels: a tile moves its shared edge,
+# a scrolling column changes width, and a floating window changes size.
+"Super+Ctrl+Left" = "resize_window left 32"
+"Super+Ctrl+Right" = "resize_window right 32"
+"Super+Ctrl+Up" = "resize_window up 32"
+"Super+Ctrl+Down" = "resize_window down 32"
 "Alt+Tab" = "cycle_focus_mru"
 # Show or hide the named scratchpad on the focused monitor.
 "Super+grave" = "toggle_scratchpad"
@@ -359,7 +365,6 @@ temperature_kelvin = 4500
 # "Super+A" = "toggle_window_always_on_top"
 # "Super+Alt+Left" = "swap_window left"
 # "Super+Ctrl+Alt+Left" = "focus_monitor left"
-# "Super+Ctrl+Left" = "resize_window left 32"
 # "Super+N" = "night_light toggle"
 # "Super+Y" = "adaptive_sync toggle"
 # Any seasidectl command works through exec; `seasidectl --help` lists them, e.g.:
