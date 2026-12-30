@@ -297,6 +297,16 @@ bool Desktop::fullscreen_inhibits_idle(wlr_output *output) const noexcept {
     return entry != outputs_.end() && entry->second.fullscreen;
 }
 
+std::vector<WindowId> Desktop::visible_windows(wlr_output *output) const {
+    std::vector<WindowId> shown;
+    for (const auto &[id, window] : windows_.state().windows()) {
+        if (windows_.view(id).visible && window_output_handle(id) == output) {
+            shown.push_back(id);
+        }
+    }
+    return shown;
+}
+
 void Desktop::on_layer_changed(void *self, bool work_area_changed) noexcept {
     auto &desktop = *static_cast<Desktop *>(self);
     try {

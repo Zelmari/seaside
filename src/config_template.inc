@@ -151,8 +151,23 @@ auto_center_on_lock = false
 
 [idle]
 # Minutes with no activity before display power-off: 0..1440; 0 disables.
-# All displays share one deadline. A visible fullscreen app or inhibitor keeps them awake.
+# All displays share one deadline. A visible fullscreen app or idle inhibitor keeps them
+# awake; the options below add more reasons. None of them apply while locked.
 display_off_after_minutes = 15
+# Apps that ask through D-Bus keep them awake: browsers playing video, SDL games and
+# Flatpak apps use org.freedesktop.ScreenSaver or the Inhibit portal, which Seaside answers.
+app_inhibitors = true
+# A media player (MPRIS) that is playing keeps them awake while one of its windows is
+# visible. Music playing from a hidden window does not.
+media_keeps_awake = true
+# Games keep them awake while visible: a floating window covering a whole monitor, as
+# borderless games use, or a window whose app ID matches game_app_ids.
+games_keep_awake = true
+# App ID patterns for games; * matches any text, ? one character, case ignored.
+# Steam names Proton and X11 games steam_app_<id>.
+game_app_ids = ["steam_app_*", "gamescope"]
+# Game controller buttons and sticks count as activity, like the keyboard and mouse.
+gamepad_activity = true
 
 [render]
 # true = attempt direct scanout for eligible frames; false = compose.

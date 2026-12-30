@@ -321,6 +321,8 @@ seaside_scene_window_size_limits(struct seaside_scene_bridge *scene, uint64_t id
 /* Borrowed toplevel strings are valid until the next Wayland dispatch. */
 struct seaside_scene_window_metadata
 seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t id);
+/* The process of the window's client, or 0. */
+pid_t seaside_scene_window_pid(struct seaside_scene_bridge *scene, uint64_t id);
 /* Tells clients that list capturable windows about a new title or app ID.
  * The scene leaves this to the window handler, which can group fast changes. */
 void seaside_scene_publish_window_text(struct seaside_scene_bridge *scene, uint64_t id);
