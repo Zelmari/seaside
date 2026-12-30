@@ -1182,6 +1182,14 @@ WindowFlags WindowManager::window_flags(WindowId id) const {
             window.pinned,        window.always_on_top, window.attention};
 }
 
+std::optional<std::uint64_t> WindowManager::last_focused(WindowId id) const {
+    const auto found = windows_.find(id);
+    if (found == windows_.end() || found->second.last_seat_focus == 0) {
+        return std::nullopt;
+    }
+    return found->second.last_seat_focus;
+}
+
 WindowView WindowManager::view(WindowId id) const {
     auto found = windows_.find(id);
     if (found == windows_.end()) {

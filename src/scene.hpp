@@ -49,10 +49,15 @@ class Scene final {
     void set_linux_dmabuf(wlr_linux_dmabuf_v1 *dmabuf) noexcept;
     void set_titlebars(bool visible) noexcept;
     void set_border_colors(std::uint32_t active, std::uint32_t inactive) noexcept;
+    void set_corner_radius(int radius) noexcept;
     void set_dark_appearance(bool dark) noexcept;
     void set_render_policy(bool direct_scanout, seaside_tearing_mode tearing, bool night_light,
                            int temperature_kelvin) noexcept;
     void set_blur(bool enabled, double strength, int passes) noexcept;
+    void set_animations(const seaside_scene_animations &animations) noexcept;
+    void begin_workspace_switch(seaside_scene_rect output, int direction) noexcept;
+    void end_workspace_switch() noexcept;
+    bool animating() const noexcept;
     void set_failure_handler(seaside_scene_failure_fn callback, void *data) noexcept;
     void set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept;
     void set_before_frame(seaside_scene_before_frame_fn callback, void *data) noexcept;
@@ -97,6 +102,7 @@ class Scene final {
     bool close_window(std::uint64_t id) noexcept;
     seaside_scene_size_limits window_size_limits(std::uint64_t id) noexcept;
     seaside_scene_window_metadata window_metadata(std::uint64_t id) noexcept;
+    pid_t window_pid(std::uint64_t id) noexcept;
     void publish_window_text(std::uint64_t id) noexcept;
     bool window_at(double x, double y, seaside_scene_target &target) noexcept;
     bool pointer_content(wlr_surface *surface, seaside_pointer_content &content) noexcept;

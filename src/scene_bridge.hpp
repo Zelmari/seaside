@@ -125,6 +125,8 @@ struct seaside_scene_window_placement {
     bool unconstrained_restore;
     bool interactive_resize;
     bool unclipped_move;
+    /* Show the new geometry at once, as while the pointer drags a window. */
+    bool instant;
 };
 
 struct seaside_scene_target {
@@ -171,9 +173,44 @@ void seaside_scene_watch_surfaces(struct seaside_scene_bridge *scene,
 void seaside_scene_set_titlebars(struct seaside_scene_bridge *scene, bool visible);
 void seaside_scene_set_border_colors(struct seaside_scene_bridge *scene, uint32_t active,
                                      uint32_t inactive);
+/* Rounds the corners of ordinary windows and their borders, in logical
+ * pixels. 0 keeps them square. Fullscreen and maximized windows stay square. */
+void seaside_scene_set_corner_radius(struct seaside_scene_bridge *scene, int radius);
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
                                      enum seaside_tearing_mode tearing, bool night_light,
                                      int temperature_kelvin);
+enum seaside_scene_animation_curve {
+    SEASIDE_ANIMATION_LINEAR,
+    SEASIDE_ANIMATION_EASE_OUT_CUBIC,
+    SEASIDE_ANIMATION_EASE_OUT_QUINT,
+    SEASIDE_ANIMATION_EASE_OUT_EXPO,
+};
+
+enum seaside_scene_workspace_animation {
+    SEASIDE_WORKSPACE_SLIDE,
+    SEASIDE_WORKSPACE_SLIDE_VERTICAL,
+    SEASIDE_WORKSPACE_FADE,
+};
+
+/* Durations in milliseconds before the speed multiplier. Zero turns that
+ * kind off. Only the drawing animates: input, focus and layout do not wait. */
+struct seaside_scene_animations {
+    bool enabled;
+    double speed;
+    uint32_t window_ms, layout_ms, workspace_ms;
+    enum seaside_scene_animation_curve curve;
+    enum seaside_scene_workspace_animation workspace;
+};
+
+void seaside_scene_set_animations(struct seaside_scene_bridge *scene,
+                                  const struct seaside_scene_animations *animations);
+/* Brackets the placements for a workspace switch on one output. direction is
+ * positive when the new workspace follows the old one. */
+void seaside_scene_begin_workspace_switch(struct seaside_scene_bridge *scene,
+                                          struct seaside_scene_rect output, int direction);
+void seaside_scene_end_workspace_switch(struct seaside_scene_bridge *scene);
+/* Whether any window is still animating. */
+bool seaside_scene_animating(const struct seaside_scene_bridge *scene);
 void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, double strength,
                             int passes);
 typedef void (*seaside_scene_failure_fn)(void *data);
@@ -321,6 +358,8 @@ seaside_scene_window_size_limits(struct seaside_scene_bridge *scene, uint64_t id
 /* Borrowed toplevel strings are valid until the next Wayland dispatch. */
 struct seaside_scene_window_metadata
 seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t id);
+/* The process of the window's client, or 0. */
+pid_t seaside_scene_window_pid(struct seaside_scene_bridge *scene, uint64_t id);
 /* Tells clients that list capturable windows about a new title or app ID.
  * The scene leaves this to the window handler, which can group fast changes. */
 void seaside_scene_publish_window_text(struct seaside_scene_bridge *scene, uint64_t id);

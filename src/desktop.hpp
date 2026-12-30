@@ -1,6 +1,7 @@
 #ifndef SEASIDE_DESKTOP_HPP
 #define SEASIDE_DESKTOP_HPP
 
+#include "palette.hpp"
 #include "scene.hpp"
 #include "update_limiter.hpp"
 #include "window_manager.hpp"
@@ -8,6 +9,7 @@
 #include <functional>
 #include <set>
 #include <utility>
+#include <vector>
 
 struct wl_event_source;
 
@@ -33,6 +35,8 @@ class Desktop final {
     bool update_output(wlr_output *output, WindowRect bounds) noexcept;
     void set_primary_output(std::string_view id) noexcept;
     void apply_config(const Config &config) noexcept;
+    // Colors for "colors:NAME" settings. Null uses their fixed colors.
+    void set_palette(std::shared_ptr<const Palette> palette) noexcept;
     void on_projection(std::function<void()> notify) { projected_ = std::move(notify); }
     void on_attention(std::function<void(WindowId, WorkspaceId)> notify) {
         attention_ = std::move(notify);
@@ -51,6 +55,8 @@ class Desktop final {
                                             WorkspaceId number) const noexcept;
     WindowRect output_bounds(wlr_output *output) const noexcept;
     bool fullscreen_inhibits_idle(wlr_output *output) const noexcept;
+    // Windows shown on this output now.
+    std::vector<WindowId> visible_windows(wlr_output *output) const;
     std::optional<WindowId> keyboard_window() const noexcept { return keyboard_window_; }
     bool action(const Action &action, std::uint8_t modifiers = 0) noexcept;
     std::expected<bool, DesktopActionError> dispatch(const Action &action,
@@ -81,10 +87,13 @@ class Desktop final {
   private:
     // The monitor that focus_monitor or move_to_monitor names.
     std::optional<std::string_view> monitor_target(const Action &action) const noexcept;
+    void apply_border_colors() noexcept;
     struct Output {
         std::string id;
         WindowRect work;
         bool fullscreen = false;
+        // The workspace shown at the last projection, to see switches.
+        std::optional<WorkspaceId> shown{};
     };
     struct PointerPosition {
         double x, y;
@@ -161,6 +170,9 @@ class Desktop final {
     std::function<void()> failure_;
     UpdateLimiter metadata_limiter_{[this](WindowId id) { publish_metadata(id); }};
     FullscreenAspect fullscreen_aspect_ = FullscreenAspect::preserve;
+    Config::Window border_;
+    ColorScheme color_scheme_ = ColorScheme::dark;
+    std::shared_ptr<const Palette> palette_;
     std::map<wlr_output *, Output> outputs_;
     std::map<WindowId, PresentedWindow> presented_;
     std::map<WorkspaceId, OpeningWindow> opening_;

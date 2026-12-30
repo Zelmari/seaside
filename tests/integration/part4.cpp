@@ -2446,6 +2446,59 @@ bool run_floating_borders(const Fixture &fixture) {
     return true;
 }
 
+// Corners are cut from the content and its border alike, and come back square
+// for a zero radius and for fullscreen windows.
+bool run_rounded_corners(const Fixture &fixture) {
+    auto &desktop = fixture.desktop;
+    auto output = fixture.output();
+    REQUIRE(output);
+    REQUIRE(desktop.add_output(part3_output_handle(output.get()), "headless", output_bounds));
+    Connection connection(fixture.display);
+    Client client;
+    constexpr std::uint32_t green = 0x00ff00;
+    constexpr std::uint32_t border = 0xbfbfbf;
+    REQUIRE(connection.connect(client) && connection.open(client));
+    REQUIRE(connection.attach(client, ordinary_width, ordinary_height, true, green));
+    const auto id = desktop.windows().focused_window();
+    REQUIRE(id);
+    const auto geometry = desktop.windows().view(*id).geometry;
+    const auto x = static_cast<unsigned>(geometry.x), y = static_cast<unsigned>(geometry.y);
+    // Straight edges keep their border and content.
+    REQUIRE(wait_pixel(connection, client, output.get(), x + ordinary_width / 2, y - 1, border));
+    REQUIRE(wait_pixel(connection, client, output.get(), x + ordinary_width / 2, y + 1, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), x + 12, y + 12, green));
+    // Outside the curve the wallpaper shows, in every corner.
+    REQUIRE(wait_pixel(connection, client, output.get(), x - 2, y - 2, 0));
+    REQUIRE(wait_pixel(connection, client, output.get(), x, y, 0));
+    REQUIRE(wait_pixel(connection, client, output.get(), x + ordinary_width - 1, y, 0));
+    REQUIRE(wait_pixel(connection, client, output.get(), x, y + ordinary_height - 1, 0));
+    REQUIRE(wait_pixel(connection, client, output.get(), x + ordinary_width + 1,
+                       y + ordinary_height + 1, 0));
+    REQUIRE(matches_full_repaint(connection, client, output.get()));
+    REQUIRE(hit(fixture.scene, geometry, *id));
+
+    auto config = seaside::default_config();
+    config.window.tiling = false;
+    config.window.corner_radius = 0;
+    desktop.apply_config(config);
+    REQUIRE(wait_pixel(connection, client, output.get(), x, y, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), x - 2, y - 2, border));
+    config.window.corner_radius = 12;
+    desktop.apply_config(config);
+    REQUIRE(wait_pixel(connection, client, output.get(), x, y, 0));
+
+    REQUIRE(desktop.dispatch(action(ActionKind::toggle_window_fullscreen)));
+    REQUIRE(
+        connection.wait(client, [&] { return client.configured.width == output_bounds.width; }));
+    REQUIRE(connection.attach_configured(client, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), 0, 0, green));
+    REQUIRE(wait_pixel(connection, client, output.get(), output_bounds.width - 1,
+                       output_bounds.height - 1, green));
+    REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
+    desktop.remove_output(part3_output_handle(output.get()));
+    return true;
+}
+
 struct LayerSeat : seaside::TtyInputObserver {
     explicit LayerSeat(const Fixture &display) : fixture(display) {}
     ~LayerSeat() { fixture.desktop.set_input(nullptr); }
@@ -9631,6 +9684,11 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && scenario == "sandboxed-app") {
         return run_fixture(config, run_sandboxed_app) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && scenario == "rounded-corners") {
+        config.window.tiling = false;
+        config.window.corner_radius = 12;
+        return run_fixture(config, run_rounded_corners) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc == 2 && scenario == "titlebars") {
         return run_fixture(config, run_titlebars) ? EXIT_SUCCESS : EXIT_FAILURE;

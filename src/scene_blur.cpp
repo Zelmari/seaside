@@ -901,6 +901,8 @@ BlurPlan::BlurPlan(const seaside_blur_request &request) {
     pixman_region32_init(&opaque);
     collect_coverage(&request.content->node, &viewport, &coverage, &opaque);
     pixman_region32_intersect(&coverage, &coverage, request.area);
+    // Rounded window corners show what lies behind them unblurred.
+    wlr_scene_node_subtract_rounded_clip(&request.content->node, &coverage);
     if (!empty()) {
         // Remove coverage already hidden by a higher opaque node (including
         // the fullscreen backing rectangle). Invisible effects need no pass.

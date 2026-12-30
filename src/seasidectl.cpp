@@ -26,7 +26,7 @@ using Command = std::pair<std::string_view, IpcJson>;
 
 constexpr auto connection_timeout = std::chrono::seconds(5);
 constexpr std::string_view usage =
-    "Usage: seasidectl status|version|bindings|outputs|workspaces|windows|exit\n"
+    "Usage: seasidectl status|version|bindings|outputs|workspaces|windows|colors|exit\n"
     "       seasidectl events [NAME ...]\n"
     "       seasidectl outputs --focused-connector\n"
     "       seasidectl focus [left|right|up|down]\n"
@@ -199,6 +199,7 @@ std::optional<Command> command(Args args) {
         {"events", "events.subscribe"},
         {"exit", "action.exit"},
         {"settings", "query.settings"},
+        {"colors", "query.colors"},
     };
     const std::string_view group = args[0];
     if (args.size() == 1) {

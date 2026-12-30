@@ -12,6 +12,20 @@ commands = []
 # Uses fixed aspect-preserving cover/crop; no wallpaper fit option in v1.
 path = "/usr/share/seaside/wallpapers/black.png"
 
+[colors]
+# Seaside picks colors from the wallpaper and writes them, for other apps, to
+# ~/.cache/seaside/colors/ ($XDG_CACHE_HOME): colors.json, colors.sh,
+# colors.css, colors-gtk.css, foot.ini, kitty.conf and alacritty.toml.
+# Names: background, surface, surface_variant, foreground, foreground_muted,
+# accent, accent_variant, on_accent, color0..color15 (terminal colors) and
+# accent_100..accent_900 (light to dark). They follow [appearance].color_scheme.
+# false = no colors; "colors:NAME" settings then use their fallback.
+enabled = true
+# Files to fill in after each change, as { input = "/path", output = "/path" }.
+# In the input, {{accent}} becomes #rrggbb, {{accent.hex}} rrggbb and
+# {{accent.rgb}} "r, g, b". {{dark.accent}} and {{light.accent}} pick a scheme.
+templates = []
+
 [window]
 # true = globally tile ordinary windows; false = globally float.
 # Changing tiling or layout clears temporary per-window tiling overrides.
@@ -19,11 +33,16 @@ tiling = true
 # Layout options: "dwindle" (default), "scrolling".
 layout = "dwindle"
 # User-configurable defaults in logical pixels (see spec for scale behavior):
-# outer/inner 0..512; border width 0..64. Borders are square.
+# outer/inner 0..512; border width 0..64.
 gaps_outer = 10
 gaps_inner = 5
 border_width = 2
-# Quoted RGB hex colors, in the form "#RRGGBB".
+# Rounds window corners and their borders: radius 0..128 in logical pixels;
+# 0 (default) keeps them square. Fullscreen and maximized windows stay square.
+corner_radius = 0
+# Quoted RGB hex colors, in the form "#RRGGBB", or "colors:NAME" for a color
+# from the wallpaper (see [colors]), such as "colors:accent". If [colors] is
+# off, those use the defaults #BFBFBF and #595959.
 active_border_color = "#BFBFBF"
 inactive_border_color = "#595959"
 # false hides title bars in apps that support Wayland decoration negotiation.
@@ -79,6 +98,15 @@ default_browser = "firefox"
 # Keeps the last 50 texts in memory, not in a file on disk. Turning it off or
 # exiting Seaside deletes them, and so does `seaside-clipboard clear`.
 history = false
+# Keep what you copied pasteable after the app you copied it from closes: true
+# (default), or false. Seaside keeps text, one image and copied files, in memory
+# only, and leaves out copies that a password manager marks as private.
+persist = true
+# The same for the primary selection, the text you select to paste with the
+# middle mouse button: true, or false (default).
+persist_primary = false
+# The most one copy may hold, in MiB, from 1 to 1024. Larger types are left out.
+persist_max_mb = 16
 
 [audio]
 # Run `wpctl get-volume @DEFAULT_AUDIO_SINK@` to see the current playback volume.
@@ -151,8 +179,23 @@ auto_center_on_lock = false
 
 [idle]
 # Minutes with no activity before display power-off: 0..1440; 0 disables.
-# All displays share one deadline. A visible fullscreen app or inhibitor keeps them awake.
+# All displays share one deadline. A visible fullscreen app or idle inhibitor keeps them
+# awake; the options below add more reasons. None of them apply while locked.
 display_off_after_minutes = 15
+# Apps that ask through D-Bus keep them awake: browsers playing video, SDL games and
+# Flatpak apps use org.freedesktop.ScreenSaver or the Inhibit portal, which Seaside answers.
+app_inhibitors = true
+# A media player (MPRIS) that is playing keeps them awake while one of its windows is
+# visible. Music playing from a hidden window does not.
+media_keeps_awake = true
+# Games keep them awake while visible: a floating window covering a whole monitor, as
+# borderless games use, or a window whose app ID matches game_app_ids.
+games_keep_awake = true
+# App ID patterns for games; * matches any text, ? one character, case ignored.
+# Steam names Proton and X11 games steam_app_<id>.
+game_app_ids = ["steam_app_*", "gamescope"]
+# Game controller buttons and sticks count as activity, like the keyboard and mouse.
+gamepad_activity = true
 
 [render]
 # true = attempt direct scanout for eligible frames; false = compose.
@@ -186,6 +229,28 @@ enabled = false
 strength = 0.5
 # Number of blur passes, 1..4. More passes can increase rendering cost.
 passes = 2
+
+[animations]
+# Smooth window, layout and workspace changes, like Hyprland or niri.
+# Off by default. Only the drawing moves: focus, clicks and layout change at once.
+# Fullscreen games, the lock screen and the pointer's own drags never animate.
+enabled = false
+# Speed multiplier, 0.1..10. 2.0 plays everything twice as fast.
+speed = 1.0
+# Base duration in milliseconds, 0..2000. 0 turns animations off.
+duration_ms = 180
+# Per-kind durations, 0..2000; each defaults to duration_ms and 0 turns that kind off.
+# window_ms: open and close (fade and slight zoom).
+# layout_ms: tiles moving, resizing, scrolling, maximize, fullscreen and
+# floating windows moved or resized from the keyboard.
+# workspace_ms: workspace switches.
+# window_ms = 180
+# layout_ms = 180
+# workspace_ms = 180
+# "ease-out-cubic" (default), "ease-out-quint", "ease-out-expo" (snappiest) or "linear".
+curve = "ease-out-cubic"
+# Workspace switch: "slide" (default, sideways), "slide-vertical" or "fade".
+workspace = "slide"
 
 [night_light]
 # false (default) or true; manual global hardware-only night light.

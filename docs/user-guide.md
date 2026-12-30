@@ -175,7 +175,100 @@ Set `[appearance].color_scheme` to `"dark"` or `"light"`. Dark is the default.
 Seaside publishes the preference through the Settings portal. Apps that offer
 their own appearance setting can override the session preference. Set
 `[window].active_border_color` and `inactive_border_color` to quoted
-`"#RRGGBB"` hex colors.
+`"#RRGGBB"` hex colors, or to a [color from the wallpaper](#colors-from-the-wallpaper).
+
+### Colors from the wallpaper
+
+Seaside picks a few colors from the wallpaper, works out a readable color
+scheme from them, and writes it to files that other apps can read. Nothing else
+has to be installed. They change when the wallpaper or `[appearance].color_scheme`
+changes, and are worked out once for each wallpaper, away from drawing the screen.
+
+| Name | What it is |
+|---|---|
+| `background`, `surface`, `surface_variant` | Backgrounds, from the darkest (light: lightest) up |
+| `foreground`, `foreground_muted` | Text. `foreground` has a contrast of at least 7:1 on `background`, `foreground_muted` and the accents at least 4.5:1. |
+| `accent`, `accent_variant` | The most striking color of the image, and a second one of another hue |
+| `on_accent` | Text on `accent` |
+| `color0` to `color15` | Terminal colors: black, red, green, yellow, blue, magenta, cyan, white, then the bright ones |
+| `accent_100` to `accent_900` | The hue of the accent, from light to dark, the same in both schemes |
+
+Use them for borders with `colors:NAME`:
+
+```toml
+[window]
+active_border_color = "colors:accent"
+inactive_border_color = "colors:surface_variant"
+```
+
+The files are in `~/.cache/seaside/colors/`, or `$XDG_CACHE_HOME/seaside/colors/`:
+
+| File | For |
+|---|---|
+| `colors.json` | Programs, bars and Quickshell. Has the active scheme in `colors`, both schemes in `dark` and `light`, and the main colors of the image in `extracted`. |
+| `colors.sh` | Shell scripts: `. ~/.cache/seaside/colors/colors.sh; echo "$accent"` |
+| `colors.css` | CSS variables such as `var(--seaside-accent)` |
+| `colors-gtk.css` | `@define-color accent ...;` for GTK, Waybar and wofi: `@import url("file:///home/sam/.cache/seaside/colors/colors-gtk.css");` |
+| `foot.ini`, `kitty.conf`, `alacritty.toml` | Terminals |
+
+Include the file in your terminal's config:
+
+```ini
+# ~/.config/foot/foot.ini
+[main]
+include=~/.cache/seaside/colors/foot.ini
+```
+
+```sh
+# ~/.config/kitty/kitty.conf
+include ~/.cache/seaside/colors/kitty.conf
+```
+
+```toml
+# ~/.config/alacritty/alacritty.toml
+[general]
+import = ["~/.cache/seaside/colors/alacritty.toml"]
+```
+
+`foot.ini` has both schemes, and foot 1.22 or newer switches between them with
+the color scheme. foot and kitty read the file when they start. kitty can reload open windows with
+`kill -SIGUSR1 $(pidof kitty)`, and alacritty reloads by itself.
+
+For any other app, write a template. Seaside fills it in after every change:
+
+```toml
+[colors]
+templates = [
+  { input = "/home/sam/.config/seaside/hyprlock.conf.in", output = "/home/sam/.config/hypr/colors.conf" },
+]
+```
+
+In the input, `{{accent}}` becomes `#rrggbb`, `{{accent.hex}}` becomes
+`rrggbb` and `{{accent.rgb}}` becomes `r, g, b`. `{{dark.accent}}` and
+`{{light.accent}}` pick a scheme, and `{{wallpaper}}` is the path of the image.
+
+A shell or a bar can also ask Seaside: `seasidectl colors` prints the same as
+`colors.json`, and `seasidectl events colors.changed` reports each change. See
+[`query.colors`](ipc.md#querycolors). Minnow can read `colors.sh` with
+`minnow.files`, and updates when it changes (see "Colors from the wallpaper" in
+Minnow's example configs). Quickshell can read `colors.json` with a `FileView`
+that watches it, or follow the `colors.changed` event on the socket.
+
+Set `[colors].enabled = false` to turn this off. `colors:NAME` borders then use
+the default border colors.
+
+Set `[window].corner_radius` to round window corners, from 1 to 128 logical
+pixels. The default, 0, keeps them square. The window and its border round
+together, and the border follows the curve with a smooth edge. Without a border
+the edge of the window itself is not smoothed. Fullscreen and maximized windows
+stay square. The rounding works with every renderer. It applies to what Seaside
+shows on screen; screenshots and screen sharing of a single window keep its
+square corners. Menus and other popups of a window are not rounded.
+
+```toml
+[window]
+corner_radius = 10
+```
 
 ### Change the pointer
 
@@ -430,6 +523,29 @@ The setting updates open windows when you save the file. Set it to `true`
 to restore app-drawn title bars. Seaside's focus border is controlled by
 `border_width`. Apps that draw a header as part of their content can keep it.
 
+### Paste after closing the app
+
+What you copy stays pasteable after you close the app you copied it from, as
+long as you have not copied something else since. On plain Wayland and X11, the
+copy goes away with its app. Seaside instead takes its own copy of the text,
+one image (PNG if the app offers it) and copied files each time you copy, and
+offers that once the app is gone. It does this for Wayland and X11 apps alike.
+
+The copy stays in memory only. Seaside leaves out copies that a password manager
+marks as private, as KeePassXC does, and an app that clears the clipboard
+clears it for good. A copy larger than `persist_max_mb` in total keeps only the
+types that fit.
+
+```toml
+[clipboard]
+persist = true          # Keep the clipboard (default)
+persist_primary = false # Also keep the middle-click selection
+persist_max_mb = 16     # Most a single copy may hold, from 1 to 1024
+```
+
+The primary selection, the text you select and paste with the middle mouse
+button, changes every time you select something. It is not kept by default.
+
 ### Keep a clipboard history
 
 Clipboard history is off by default. Press Super+V and choose **Turn on
@@ -536,11 +652,46 @@ matching percentage of the other monitor's height.
 The `power_state` field shows whether the monitor is awake, asleep, or
 disabled. Sleeping monitors keep their workspaces. Keyboard or pointer
 activity wakes them together. Both displays share the same idle deadline,
-which defaults to 15 minutes. A visible fullscreen app or client idle
-inhibitor keeps both awake. Dwindle
+which defaults to 15 minutes. A visible fullscreen app, a client idle
+inhibitor, a playing video or a game keeps both awake; see
+[Videos and games](#videos-and-games-keep-the-displays-on). Dwindle
 splits space around a window as new windows open. Scrolling places windows in
 horizontal columns. Set `layout = "scrolling"` in `[window]` to switch the
 layout. [Monitor settings](config.example.toml)
+
+### Videos and games keep the displays on
+
+The displays stay on, and programs such as `swayidle` are held back, while
+any of these is true. None of them count while the screen is locked, and
+the idle time starts again when the last one stops.
+
+- **A visible fullscreen window.**
+- **A visible app that asks to stay awake** through the Wayland idle inhibit
+  protocol, as `mpv` does while it plays.
+- **An app that asks through D-Bus.** Firefox while it plays a video, VLC,
+  SDL games and Flatpak apps ask `org.freedesktop.ScreenSaver` or the Inhibit
+  portal, which Seaside answers itself. This works for a video in a window that
+  is not fullscreen too. Turn it off with `app_inhibitors = false` in `[idle]`.
+- **A playing media player with a visible window.** Seaside follows MPRIS
+  players, the ones media keys control, and keeps the displays on while one
+  reports that it plays and a window of the same process is shown on a
+  monitor. Music from a player on a hidden workspace does not count. Turn it
+  off with `media_keeps_awake = false`. Apps that run through Xwayland share
+  the bridge's process, so this does not see their windows; they usually ask
+  through D-Bus instead.
+- **A game.** A floating window that covers a whole monitor, as borderless
+  games use, or a window whose app ID matches a pattern in `game_app_ids`.
+  The default list matches Steam games (`steam_app_*`, also games run through
+  Proton) and `gamescope`. Add your own, for example
+  `game_app_ids = ["steam_app_*", "gamescope", "Minecraft*"]`. Run
+  `seasidectl windows` to see app IDs. Turn it off with
+  `games_keep_awake = false`.
+
+Game controllers send their input to the game, not to Seaside. So Seaside
+also reads the controllers you can use, without taking them from the game, and
+counts their buttons, d-pad and large stick movements as activity. Small stick
+drift and motion sensors do not count. Turn it off with
+`gamepad_activity = false`.
 
 ### Tearing in fullscreen games
 
@@ -594,6 +745,39 @@ itself always show.
   while a game holds the mouse pointer, clicks still go to the game.
 
 A launcher or menu that asks for the keyboard shows with either setting.
+
+### Animations
+
+Seaside can animate windows, in the style of Hyprland and niri. Animations are
+off by default. Turn them on in your config:
+
+```toml
+[animations]
+enabled = true
+```
+
+- **What animates.** Windows fade and zoom in slightly when they open and out
+  when they close. Tiles glide to their new places when the layout changes, the
+  scrolling layout scrolls smoothly, and maximize, fullscreen and keyboard moves
+  or resizes of floating windows move smoothly too. Switching workspaces slides
+  the old one out and the new one in on that monitor.
+- **Speed.** `duration_ms` (180 by default) sets how long each animation takes,
+  and `speed` divides every duration, so `speed = 2.0` is twice as fast. Set
+  `window_ms`, `layout_ms` or `workspace_ms` for one kind only; 0 turns that kind
+  off. `curve` is `"ease-out-cubic"` (default), `"ease-out-quint"`,
+  `"ease-out-expo"` for the snappiest start, or `"linear"`.
+- **Workspace style.** `workspace = "slide"` (default) slides sideways,
+  `"slide-vertical"` up and down, and `"fade"` cross-fades.
+- **Nothing waits for it.** Focus, the layout and the pointer change at once.
+  A click lands where the window is going, not where it is drawn. A new change
+  starts from what is on screen, so animations never jump.
+- **What does not animate.** Dragging with the pointer, fullscreen games (they
+  ask for tearing or mark their content as a game), and the lock screen.
+- **What it costs.** Only while something moves. Seaside scales the window's
+  last frame during the animation instead of asking the app to redraw at every
+  size, and draws nothing extra when idle or with animations off.
+
+Saving the file applies changes at once. [Animation settings](config.example.toml)
 
 ## Control the session
 
@@ -814,7 +998,8 @@ asked for exclusive keyboard use.
 - **Clipboard.** Local Wayland clients running as your user, except
   [sandboxed apps](#sandboxed-apps), can read and replace clipboard and primary
   selections in the background. Use `wl-copy` and
-  `wl-paste` for command-line transfers. Seaside can
+  `wl-paste` for command-line transfers. Seaside keeps a copy
+  [after its app closes](#paste-after-closing-the-app) and can
   [keep a history](#keep-a-clipboard-history). A background X11 app can also
   exchange either selection with a Wayland app while your current window keeps
   keyboard focus. For example, text copied with `xclip -selection clipboard`
@@ -915,6 +1100,36 @@ Seaside. For example, add Waybar's workspace buttons to
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks).
 
+### Alt+Tab in a shell
+
+A shell such as Minnow or Quickshell can draw its own window switcher. Bind
+Alt+Tab to a command of the shell instead of `cycle_focus_mru`, for Minnow:
+
+```toml
+"Alt+Tab" = "exec minnowctl call switcher"
+"Alt+Shift+Tab" = "exec minnowctl call switcher-back"
+```
+
+The shell decides what `switcher` and `switcher-back` do.
+
+- **Which windows, in which order.** [`query.windows`](ipc.md#querywindows)
+  lists every window with its workspace and monitor. Sort by `last_focused`,
+  highest first, to put the window you used last first. After that, a
+  [`window.focused`](ipc.md#windowfocused) event makes its window the most
+  recent one.
+- **Pictures.** Each row has an `identifier`, the window's ID in
+  `ext_foreign_toplevel_list_v1`. Capture it with
+  `ext_foreign_toplevel_image_capture_source_manager_v1` and
+  `ext_image_copy_capture_manager_v1`. This works for windows on hidden
+  workspaces too.
+- **Hold Alt, press Tab.** Open the switcher as a layer surface that takes the
+  keyboard. Seaside still runs the binding each time Tab is pressed while Alt is
+  held, so make the command move to the next window when the switcher is
+  already open. The switcher gets the release of Alt: focus the chosen window
+  then, with `action.window_focus` or the window list protocol. Alt may already
+  be up when the switcher gets the keyboard, so check the modifiers it gets
+  with the keyboard too.
+
 ### Blur behind bars and menus
 
 A see-through bar, menu or window can ask Seaside to blur what is behind it
@@ -965,11 +1180,13 @@ swayidle -w timeout 300 'brightnessctl --save set 10%' resume 'brightnessctl --r
 ```
 
 - **What counts as activity.** Keys, clicks, scrolling and pointer movement from
-  your own keyboard and mouse, and returning from another virtual terminal.
-- **What holds it back.** The same things that keep the displays on: a visible
-  fullscreen app, or a visible app that asks to stay awake, such as a video
-  player. The time starts again when they stop. Nothing holds it back while you
-  are on another virtual terminal.
+  your own keyboard and mouse, game controller input, an app that calls
+  `SimulateUserActivity` on `org.freedesktop.ScreenSaver`, and returning from
+  another virtual terminal.
+- **What holds it back.** The same things that keep the displays on, see
+  [Videos and games](#videos-and-games-keep-the-displays-on). The time starts
+  again when they stop. Nothing holds it back while you are on another virtual
+  terminal.
 - **Display sleep is separate.** Seaside turns the displays off by itself after
   `display_off_after_minutes` in `[idle]`, so `swayidle` does not need to.
 - **Who can use it.** The same programs as the

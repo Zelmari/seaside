@@ -1,5 +1,6 @@
 #include "scene_bridge.hpp"
 
+#include "animation.hpp"
 #include "automation_seat_visibility.hpp"
 #include "background_effect.hpp"
 #include "cursor_generation.hpp"
@@ -10,6 +11,7 @@
 #include "scene_blur.hpp"
 #include "scene_blur_gles.hpp"
 #include "window_capture.hpp"
+#include "window_corners.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
 #include "wlr_scene_compat.hpp"
@@ -53,6 +55,7 @@ extern "C" {
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
+#include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_content_type_v1.h>
 #include <wlr/types/wlr_linux_drm_syncobj_v1.h>
@@ -126,6 +129,15 @@ struct seaside_scene_bridge {
     bool attached;
     bool titlebars;
     uint32_t active_border_color, inactive_border_color;
+    // Logical pixels; 0 keeps windows square.
+    int corner_radius;
+    struct corner_image {
+        seaside::CornerShape shape;
+        uint32_t rgb;
+        struct wlr_buffer *buffer;
+    };
+    // Borders of the same look share their corner pieces.
+    std::vector<corner_image> corner_images;
     bool direct_scanout, night_light;
     enum seaside_tearing_mode tearing_mode;
     int temperature_kelvin;
@@ -153,6 +165,11 @@ struct seaside_scene_bridge {
     std::unique_ptr<seaside::LockScene> lock;
     seaside_scene_lock_fn lock_changed;
     void *lock_changed_data;
+    struct seaside_scene_animations animations;
+    // Something animates: frames keep coming until it ends.
+    bool animating;
+    std::vector<std::unique_ptr<struct closing_window>> closing;
+    std::vector<std::pair<struct seaside_scene_rect, int>> workspace_switches;
 };
 
 struct window_projection {
@@ -183,10 +200,16 @@ struct scene_view {
     struct seaside_blur_host *blur;
     struct wlr_scene_rect *fullscreen_background;
     struct wlr_scene_rect *borders[4];
+    // Rounded border corners, above the content so their soft inner edge
+    // covers its cut. The images are borrowed from the scene's cache.
+    struct wlr_scene_buffer *corners[4];
+    struct wlr_buffer *corner_images[4];
     struct wl_list link;
     struct wl_listener commit;
     struct wl_listener map;
     struct wl_listener unmap;
+    // Runs before the scene hides the surface, to copy its last frame.
+    struct wl_listener closing_unmap;
     struct wl_listener destroy;
     struct wl_listener request_maximize;
     struct wl_listener request_fullscreen;
@@ -204,8 +227,38 @@ struct scene_view {
     unsigned parting_frames;
     bool mapped;
     bool suspendable;
+    // Animation. The placement stays the layout's; visual is drawn instead
+    // while animating. A hiding window is no longer placed but still drawn.
+    seaside::animation::Track track;
+    struct seaside_scene_window_placement visual, hidden_base;
+    float alpha, applied_alpha;
+    bool animating, hiding, sliding, revealed;
 };
 static_assert(std::is_standard_layout_v<scene_view>);
+
+// What is drawn for a view: its placement, or the animation's frame.
+static const struct seaside_scene_window_placement &drawn(const struct scene_view *view) {
+    return view->animating ? view->visual : view->placement;
+}
+
+static void start_closing(struct scene_view *view);
+static void stop_view_animation(struct scene_view *view);
+static void apply_view_alpha(struct scene_view *view);
+static void advance_animations(struct seaside_scene_bridge *scene);
+static void finish_animations(struct seaside_scene_bridge *scene);
+
+// A closed window's last frame, kept while it fades out.
+struct closing_window {
+    struct piece {
+        struct wlr_scene_node *node;
+        double x, y, width, height;
+        float color[4];
+    };
+    struct wlr_scene_tree *tree;
+    seaside::animation::Track track;
+    seaside::animation::Box base;
+    std::vector<piece> pieces;
+};
 
 struct scene_popup {
     struct scene_view *view;
@@ -562,16 +615,17 @@ static bool is_projected(const struct scene_view *view) {
 }
 
 static void update_window_projection(struct scene_view *view) {
-    const struct seaside_scene_rect box = view->placement.geometry;
+    const struct seaside_scene_window_placement &placement = drawn(view);
+    const struct seaside_scene_rect box = placement.geometry;
     const struct wlr_box source = view->toplevel->base->geometry;
     view->projection = window_projection{};
-    if ((!view->placement.fullscreen && !view->placement.fit_resize_buffer) || !has_viewport(box) ||
+    if ((!placement.fullscreen && !placement.fit_resize_buffer) || !has_viewport(box) ||
         wlr_box_empty(&source) || (box.width == source.width && box.height == source.height)) {
         return;
     }
 
     int width = box.width, height = box.height;
-    if (view->placement.fullscreen && !view->placement.stretch_fullscreen) {
+    if (placement.fullscreen && !placement.stretch_fullscreen) {
         const int64_t width_by_height = (int64_t)width * source.height;
         const int64_t height_by_width = (int64_t)height * source.width;
         if (width_by_height > height_by_width) {
@@ -591,8 +645,8 @@ static void update_window_projection(struct scene_view *view) {
 /* Source geometry is relative to the window's own XDG geometry, regardless
  * of the current placement or the crop for a particular surface. */
 static void view_source_position(const struct scene_view *view, double *x, double *y) {
-    *x -= view->placement.geometry.x;
-    *y -= view->placement.geometry.y;
+    *x -= drawn(view).geometry.x;
+    *y -= drawn(view).geometry.y;
     if (is_projected(view)) {
         *x = (*x - view->projection.x) / view->projection.scale_x;
         *y = (*y - view->projection.y) / view->projection.scale_y;
@@ -612,7 +666,7 @@ static void source_node_position(const struct scene_view *view, const struct wlr
 }
 
 static void clip_toplevel(struct scene_view *view) {
-    const struct seaside_scene_window_placement *placement = &view->placement;
+    const struct seaside_scene_window_placement *placement = &drawn(view);
     const struct seaside_scene_rect viewport = placement->clip;
     const struct seaside_scene_rect box = placement->geometry;
     const struct wlr_box geometry = view->toplevel->base->geometry;
@@ -1412,6 +1466,9 @@ static void drop_window_blur(struct scene_view *view) {
 static void view_unmap(struct wl_listener *listener, void *data) noexcept {
     (void)data;
     struct scene_view *view = wl_container_of(listener, view, unmap);
+    stop_view_animation(view);
+    apply_view_alpha(view);
+    view->revealed = false;
     drop_window_blur(view);
     seaside_window_capture_unmap(view->capture);
     view->capture = nullptr;
@@ -1432,6 +1489,12 @@ static void view_unmap(struct wl_listener *listener, void *data) noexcept {
         // will establish inactive state before another map can take focus.
         end_focus(view->owner, false);
     }
+}
+
+static void view_closing_unmap(struct wl_listener *listener, void *data) noexcept {
+    (void)data;
+    struct scene_view *view = wl_container_of(listener, view, closing_unmap);
+    start_closing(view);
 }
 
 static void configure_decoration(struct scene_view *view) {
@@ -1641,7 +1704,7 @@ static void view_commit(struct wl_listener *listener, void *data) noexcept {
         if (ordinary) {
             view->restore_serial = 0;
         }
-        if (view->placement.fullscreen || view->placement.fit_resize_buffer) {
+        if (drawn(view).fullscreen || drawn(view).fit_resize_buffer) {
             project_view_content(view);
         } else {
             clip_toplevel(view);
@@ -1743,6 +1806,7 @@ static void destroy_view(struct scene_view *view) {
     wl_list_remove(&view->commit.link);
     wl_list_remove(&view->map.link);
     wl_list_remove(&view->unmap.link);
+    wl_list_remove(&view->closing_unmap.link);
     wl_list_remove(&view->destroy.link);
     wl_list_remove(&view->request_maximize.link);
     wl_list_remove(&view->request_fullscreen.link);
@@ -1781,6 +1845,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     }
     view->owner = scene;
     view->toplevel = toplevel;
+    view->alpha = view->applied_alpha = 1;
     if (scene->is_xwayland &&
         toplevel->base->client->shell->version >= XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION) {
         pid_t pid = 0;
@@ -1797,8 +1862,12 @@ static void new_toplevel(struct wl_listener *listener, void *data) noexcept {
     if (view->xdg_tree) {
         view->branches.native = wlr_scene_tree_create(view->xdg_tree);
     }
+    // Before the scene's own listener, which hides the surface on unmap.
+    view->closing_unmap.notify = view_closing_unmap;
+    wl_signal_add(&toplevel->base->surface->events.unmap, &view->closing_unmap);
     if (!view->tree || !view->xdg_tree || !view->branches.native ||
         !wlr_scene_xdg_surface_create(view->branches.native, toplevel->base)) {
+        wl_list_remove(&view->closing_unmap.link);
         if (view->tree) {
             wlr_scene_node_destroy(&view->tree->node);
         }
@@ -2459,9 +2528,9 @@ static struct wlr_box window_box(const struct scene_view *view) {
     struct wlr_box box = {view->tree->node.x, view->tree->node.y,
                           view->toplevel->base->geometry.width,
                           view->toplevel->base->geometry.height};
-    if (has_viewport(view->placement.geometry)) {
-        box.width = view->placement.geometry.width;
-        box.height = view->placement.geometry.height;
+    if (has_viewport(drawn(view).geometry)) {
+        box.width = drawn(view).geometry.width;
+        box.height = drawn(view).geometry.height;
     }
     return box;
 }
@@ -3213,6 +3282,7 @@ static void output_repaint(void *data) noexcept {
         output->owner->before_frame(output->owner->before_frame_data, output->viewport->output);
     }
     update_input_popups(output->owner);
+    advance_animations(output->owner);
     if (!commit_frame(output)) {
         output->owner->snapshot.failed_frames++;
         return;
@@ -3291,6 +3361,7 @@ static void detach(struct seaside_scene_bridge *scene) {
     if (!scene->attached) {
         return;
     }
+    finish_animations(scene);
     end_focus(scene, false);
     scene->lock.reset();
     remove_blur_watches(scene);
@@ -3397,6 +3468,8 @@ struct seaside_scene_bridge *seaside_scene_create(struct wl_display *display) {
     scene->active_border_color = 0xbfbfbf;
     scene->inactive_border_color = 0x595959;
     scene->temperature_kelvin = 4500;
+    scene->animations = {
+        false, 1, 180, 180, 180, SEASIDE_ANIMATION_EASE_OUT_CUBIC, SEASIDE_WORKSPACE_SLIDE};
     wl_list_init(&scene->views);
     wl_list_init(&scene->popups);
     wl_list_init(&scene->input_popup_views);
@@ -3515,6 +3588,23 @@ void seaside_scene_set_border_colors(struct seaside_scene_bridge *scene, uint32_
                                      uint32_t inactive) {
     scene->active_border_color = active;
     scene->inactive_border_color = inactive;
+}
+
+static void project_borders(struct scene_view *view);
+
+void seaside_scene_set_corner_radius(struct seaside_scene_bridge *scene, int radius) {
+    radius = std::max(radius, 0);
+    if (scene->corner_radius == radius) {
+        return;
+    }
+    scene->corner_radius = radius;
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        // The content shape changes, and with it what lies behind it.
+        drop_window_blur(view);
+        project_borders(view);
+    }
+    blur_may_change(scene);
 }
 
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
@@ -3705,10 +3795,13 @@ void seaside_scene_move_drag_icon(struct seaside_scene_bridge *scene, int x, int
     }
 }
 
+static void drop_corner_images(struct seaside_scene_bridge *scene);
+
 void seaside_scene_destroy(struct seaside_scene_bridge *scene) {
     if (scene) {
         seaside_scene_set_input_flush(scene, nullptr, nullptr, nullptr);
         detach(scene);
+        drop_corner_images(scene);
         delete scene;
     }
 }
@@ -3968,8 +4061,11 @@ static void project_border(struct scene_view *view, size_t side, struct wlr_box 
     }
     const uint32_t rgb = view->placement.activated ? view->owner->active_border_color
                                                    : view->owner->inactive_border_color;
-    const float color[4] = {(float)((rgb >> 16) & 0xff) / 255.f, (float)((rgb >> 8) & 0xff) / 255.f,
-                            (float)(rgb & 0xff) / 255.f, 1};
+    // Premultiplied, faded with the window.
+    const float a = view->animating ? view->alpha : 1;
+    const float color[4] = {a * (float)((rgb >> 16) & 0xff) / 255.f,
+                            a * (float)((rgb >> 8) & 0xff) / 255.f, a * (float)(rgb & 0xff) / 255.f,
+                            a};
     if (!border) {
         border = wlr_scene_rect_create(view->tree, bounds.width, bounds.height, color);
         if (!border) {
@@ -3981,7 +4077,7 @@ static void project_border(struct scene_view *view, size_t side, struct wlr_box 
     } else {
         wlr_scene_rect_set_color(border, color);
     }
-    const struct seaside_scene_rect box = view->placement.geometry;
+    const struct seaside_scene_rect box = drawn(view).geometry;
     wlr_scene_node_set_position(&border->node, clamp_coordinate((int64_t)bounds.x - box.x),
                                 clamp_coordinate((int64_t)bounds.y - box.y));
     wlr_scene_rect_set_size(border, bounds.width, bounds.height);
@@ -3998,16 +4094,144 @@ static struct wlr_box border_bounds(const struct seaside_scene_window_placement 
     return intersection(clip, x, y, width, height);
 }
 
-static void project_borders(struct scene_view *view) {
+static void drop_corner_images(struct seaside_scene_bridge *scene) {
+    for (auto &image : scene->corner_images) {
+        wlr_buffer_drop(image.buffer);
+    }
+    scene->corner_images.clear();
+}
+
+static struct wlr_buffer *corner_image(struct seaside_scene_bridge *scene,
+                                       const seaside::CornerShape &shape, uint32_t rgb) {
+    for (const auto &image : scene->corner_images) {
+        if (image.shape == shape && image.rgb == rgb) {
+            return image.buffer;
+        }
+    }
+    // Two colours, four corners and a few scales. More means stale sizes.
+    constexpr size_t cache_limit = 64;
+    if (scene->corner_images.size() >= cache_limit) {
+        drop_corner_images(scene);
+    }
+    struct wlr_buffer *buffer = seaside::create_corner_buffer(shape, rgb);
+    if (!buffer) {
+        return nullptr;
+    }
+    try {
+        scene->corner_images.push_back({shape, rgb, buffer});
+    } catch (...) {
+        wlr_buffer_drop(buffer);
+        return nullptr;
+    }
+    return buffer;
+}
+
+static bool ignore_corner_input(struct wlr_scene_buffer *, double *, double *) {
+    return false;
+}
+
+// The scale of the output that shows most of the window, for crisp corners.
+static float view_scale(const struct scene_view *view) {
+    const struct seaside_scene_rect box = view->placement.geometry;
+    float scale = 0;
+    int64_t best = -1;
+    const struct scene_output *output;
+    wl_list_for_each(output, &view->owner->outputs, link) {
+        int width, height;
+        wlr_output_effective_resolution(output->viewport->output, &width, &height);
+        const struct wlr_box shared = intersection(
+            seaside_scene_rect{output->viewport->x, output->viewport->y, width, height}, box.x,
+            box.y, box.width, box.height);
+        const int64_t area = (int64_t)shared.width * shared.height;
+        if (area > best) {
+            best = area;
+            scale = output->viewport->output->scale;
+        }
+    }
+    return scale > 0 ? scale : 1;
+}
+
+static void project_corner(struct scene_view *view, size_t corner, struct wlr_box piece,
+                           struct wlr_box bounds, const seaside::CornerShape &shape, uint32_t rgb) {
+    struct wlr_scene_buffer *node = view->corners[corner];
+    if (bounds.width <= 0 || bounds.height <= 0) {
+        if (node) {
+            wlr_scene_node_set_enabled(&node->node, false);
+        }
+        return;
+    }
+    struct wlr_buffer *image = corner_image(view->owner, shape, rgb);
+    if (!image) {
+        if (node) {
+            wlr_scene_node_set_enabled(&node->node, false);
+        }
+        fail(view->owner);
+        return;
+    }
+    if (!node) {
+        node = wlr_scene_buffer_create(view->tree, nullptr);
+        if (!node) {
+            fail(view->owner);
+            return;
+        }
+        node->point_accepts_input = ignore_corner_input;
+        view->corners[corner] = node;
+        wlr_scene_node_place_above(&node->node, &view->xdg_tree->node);
+    }
+    if (view->corner_images[corner] != image) {
+        view->corner_images[corner] = image;
+        wlr_scene_buffer_set_buffer(node, image);
+        seaside_scene_blur_mark_image(node, true);
+    }
+    const double scale = shape.scale;
+    const struct wlr_fbox source{(bounds.x - piece.x) * scale, (bounds.y - piece.y) * scale,
+                                 bounds.width * scale, bounds.height * scale};
+    wlr_scene_buffer_set_source_box(node, &source);
+    wlr_scene_buffer_set_dest_size(node, bounds.width, bounds.height);
+    const struct seaside_scene_rect box = view->placement.geometry;
+    wlr_scene_node_set_position(&node->node, clamp_coordinate((int64_t)bounds.x - box.x),
+                                clamp_coordinate((int64_t)bounds.y - box.y));
+    wlr_scene_node_set_enabled(&node->node, true);
+}
+
+static void hide_corners(struct scene_view *view) {
+    for (auto *corner : view->corners) {
+        if (corner) {
+            wlr_scene_node_set_enabled(&corner->node, false);
+        }
+    }
+}
+
+// Rounded corners for ordinary windows. Fullscreen and maximized ones fill
+// the screen and stay square.
+static int view_corner_radius(const struct scene_view *view, int border) {
     const struct seaside_scene_window_placement *placement = &view->placement;
+    const struct seaside_scene_rect box = placement->geometry;
+    if (view->owner->corner_radius <= 0 || placement->fullscreen || placement->maximized ||
+        !has_viewport(box)) {
+        return 0;
+    }
+    const int64_t limit = (std::min<int64_t>(box.width, box.height) + 2 * (int64_t)border) / 2;
+    return (int)std::min<int64_t>(view->owner->corner_radius, limit);
+}
+
+static void project_borders(struct scene_view *view) {
+    const struct seaside_scene_window_placement *placement = &drawn(view);
     const struct seaside_scene_rect clip =
         placement->tiled || has_viewport(placement->clip) ? placement->clip : placement->output;
     const struct seaside_scene_rect box = placement->geometry;
-    const int64_t width = placement->border_width;
+    const int64_t width = placement->border_width > 0 ? placement->border_width : 0;
+    const int radius = view_corner_radius(view, (int)width);
+    // The content inside the border follows the inner curve.
+    const struct wlr_box content{-view->xdg_tree->node.x, -view->xdg_tree->node.y, box.width,
+                                 box.height};
+    const auto cut = seaside::content_corner(radius, (int)width);
+    wlr_scene_tree_set_rounded_clip(view->xdg_tree, &content, cut.radius, cut.margin);
     if (width <= 0 || !has_viewport(box) || (!placement->unclipped_move && !has_viewport(clip))) {
         for (size_t side = 0; side < sizeof(view->borders) / sizeof(view->borders[0]); ++side) {
             project_border(view, side, wlr_box{});
         }
+        hide_corners(view);
         return;
     }
     const int64_t left = (int64_t)box.x - width;
@@ -4015,10 +4239,42 @@ static void project_borders(struct scene_view *view) {
     const int64_t right = (int64_t)box.x + box.width;
     const int64_t bottom = (int64_t)box.y + box.height;
     const int64_t span = box.width + 2 * width;
-    project_border(view, 0, border_bounds(placement, clip, left, top, span, width));
-    project_border(view, 1, border_bounds(placement, clip, left, bottom, span, width));
-    project_border(view, 2, border_bounds(placement, clip, left, box.y, width, box.height));
-    project_border(view, 3, border_bounds(placement, clip, right, box.y, width, box.height));
+    const int64_t height = box.height + 2 * width;
+    // Straight sides stop where the corner pieces start.
+    const int64_t inset = radius;
+    project_border(view, 0,
+                   border_bounds(placement, clip, left + inset, top, span - 2 * inset, width));
+    project_border(view, 1,
+                   border_bounds(placement, clip, left + inset, bottom, span - 2 * inset, width));
+    project_border(view, 2,
+                   border_bounds(placement, clip, left, top + inset, width, height - 2 * inset));
+    project_border(view, 3,
+                   border_bounds(placement, clip, right, top + inset, width, height - 2 * inset));
+    if (radius <= 0) {
+        hide_corners(view);
+        return;
+    }
+    const uint32_t rgb = placement->activated ? view->owner->active_border_color
+                                              : view->owner->inactive_border_color;
+    const float scale = view_scale(view);
+    const int64_t far_x = left + span - radius, far_y = top + height - radius;
+    const struct {
+        seaside::WindowCorner corner;
+        int64_t x, y;
+    } pieces[4] = {
+        {seaside::WindowCorner::top_left, left, top},
+        {seaside::WindowCorner::top_right, far_x, top},
+        {seaside::WindowCorner::bottom_left, left, far_y},
+        {seaside::WindowCorner::bottom_right, far_x, far_y},
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        const seaside::CornerShape shape{radius, (int)width, scale, pieces[i].corner};
+        const struct wlr_box piece{clamp_coordinate(pieces[i].x), clamp_coordinate(pieces[i].y),
+                                   radius, radius};
+        project_corner(view, i, piece,
+                       border_bounds(placement, clip, pieces[i].x, pieces[i].y, radius, radius),
+                       shape, rgb);
+    }
 }
 
 // A game that waits for a frame callback before each frame stops on the first
@@ -4066,6 +4322,486 @@ static void start_parting_frames(struct scene_view *view) {
     }
 }
 
+// Animations change only what is drawn. The layout, input regions given to
+// clients and configures all follow the placement at once.
+namespace anim = seaside::animation;
+
+static anim::Box to_box(struct seaside_scene_rect rect) {
+    return {(double)rect.x, (double)rect.y, (double)rect.width, (double)rect.height};
+}
+
+static struct seaside_scene_rect to_rect(const anim::Box &box) {
+    const double right = box.x + box.width, bottom = box.y + box.height;
+    const int x = clamp_rounded_coordinate(round(box.x)),
+              y = clamp_rounded_coordinate(round(box.y));
+    return {x, y, (int)fmax(1, round(right) - x), (int)fmax(1, round(bottom) - y)};
+}
+
+static anim::Curve animation_curve(const struct seaside_scene_bridge *scene) {
+    switch (scene->animations.curve) {
+    case SEASIDE_ANIMATION_LINEAR:
+        return anim::Curve::linear;
+    case SEASIDE_ANIMATION_EASE_OUT_QUINT:
+        return anim::Curve::ease_out_quint;
+    case SEASIDE_ANIMATION_EASE_OUT_EXPO:
+        return anim::Curve::ease_out_expo;
+    case SEASIDE_ANIMATION_EASE_OUT_CUBIC:
+        break;
+    }
+    return anim::Curve::ease_out_cubic;
+}
+
+static uint64_t animation_duration(const struct seaside_scene_bridge *scene, uint32_t ms) {
+    return scene->animations.enabled && !scene->lock
+               ? anim::scaled_duration(ms, scene->animations.speed)
+               : 0;
+}
+
+// Opening and closing windows start or end at this size.
+constexpr double reveal_scale = 0.9;
+
+static void find_game_content(struct wlr_surface *surface, int, int, void *data) noexcept {
+    auto *found = static_cast<std::pair<struct wlr_content_type_manager_v1 *, bool> *>(data);
+    found->second |=
+        surface->mapped && found->first &&
+        wlr_surface_get_content_type_v1(found->first, surface) == WP_CONTENT_TYPE_V1_TYPE_GAME;
+}
+
+// Fullscreen games keep their surface as presented: no scaling, no fading.
+static bool fullscreen_game(const struct scene_view *view,
+                            const struct seaside_scene_window_placement &previous) {
+    if (!view->placement.fullscreen && !previous.fullscreen) {
+        return false;
+    }
+    std::pair<struct wlr_content_type_manager_v1 *, bool> found{view->owner->content_type, false};
+    wlr_surface_for_each_surface(view->toplevel->base->surface, find_game_content, &found);
+    return found.second || view_requests_async(view->owner, view);
+}
+
+static void apply_view_alpha(struct scene_view *view) {
+    const float alpha = view->animating ? view->alpha : 1;
+    if (alpha == view->applied_alpha) {
+        return;
+    }
+    view->applied_alpha = alpha;
+    // Disabled native branches too: projected copies take their opacity.
+    const auto walk = [alpha](auto &self, struct wlr_scene_node *node) -> void {
+        if (node->type == WLR_SCENE_NODE_BUFFER) {
+            // Keep a client's own alpha multiplier, as the scene applies it.
+            auto *buffer = wlr_scene_buffer_from_node(node);
+            const auto *surface = buffer_scene_surface(buffer);
+            const auto *modifier =
+                surface ? wlr_alpha_modifier_v1_get_surface_state(surface->surface) : nullptr;
+            wlr_scene_buffer_set_opacity(buffer,
+                                         modifier ? alpha * (float)modifier->multiplier : alpha);
+        } else if (node->type == WLR_SCENE_NODE_TREE) {
+            struct wlr_scene_node *child;
+            wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link) {
+                self(self, child);
+            }
+        }
+    };
+    walk(walk, &view->xdg_tree->node);
+    if (view->popup_tree) {
+        walk(walk, &view->popup_tree->node);
+    }
+}
+
+// Draws the view as drawn() describes it.
+static void project_view(struct scene_view *view) {
+    const struct seaside_scene_window_placement &shown = drawn(view);
+    wlr_scene_node_set_position(&view->tree->node, shown.geometry.x, shown.geometry.y);
+    place_popup_tree(view);
+    project_view_content(view);
+    project_borders(view);
+    wlr_scene_node_set_enabled(&view->tree->node, view->mapped && shown.visible);
+    if (view->fullscreen_background) {
+        wlr_scene_node_set_enabled(&view->fullscreen_background->node, shown.fullscreen);
+        if (shown.fullscreen) {
+            wlr_scene_rect_set_size(view->fullscreen_background, shown.geometry.width,
+                                    shown.geometry.height);
+        }
+    }
+    apply_view_alpha(view);
+}
+
+static bool overlaps_output(const struct scene_output *output, const anim::Box &box) {
+    const double x = output->viewport->x, y = output->viewport->y;
+    return box.x < x + output->width && box.x + box.width > x && box.y < y + output->height &&
+           box.y + box.height > y;
+}
+
+// Frames for the outputs that show something animating.
+static void schedule_animation_frames(struct seaside_scene_bridge *scene) {
+    const uint64_t now = monotonic_ns();
+    bool any = false;
+    struct scene_output *output;
+    wl_list_for_each(output, &scene->outputs, link) {
+        bool shown = false;
+        struct scene_view *view;
+        wl_list_for_each(view, &scene->views, link) {
+            if (view->animating && (overlaps_output(output, view->track.sample(now).box) ||
+                                    overlaps_output(output, view->track.target().box))) {
+                shown = true;
+                break;
+            }
+        }
+        for (const auto &closing : scene->closing) {
+            shown = shown || overlaps_output(output, closing->base);
+        }
+        if (shown) {
+            wlr_output_schedule_frame(output->viewport->output);
+            any = true;
+        }
+    }
+    // Something off screen still needs frames to end.
+    if (!any) {
+        wl_list_for_each(output, &scene->outputs, link) {
+            wlr_output_schedule_frame(output->viewport->output);
+        }
+    }
+}
+
+static void update_visual(struct scene_view *view, uint64_t now) {
+    const anim::Visual frame = view->track.sample(now);
+    struct seaside_scene_window_placement visual =
+        view->hiding ? view->hidden_base : view->placement;
+    // The buffer is scaled into the frame's box, never reconfigured.
+    visual.geometry = to_rect(frame.box);
+    visual.visible = true;
+    visual.fullscreen = false;
+    visual.fit_resize_buffer = true;
+    // A sliding window stays on its own output.
+    if (view->sliding && !has_viewport(visual.clip)) {
+        visual.clip = visual.output;
+    }
+    view->visual = visual;
+    view->alpha = (float)fmin(1, fmax(0, frame.alpha));
+}
+
+static void stop_view_animation(struct scene_view *view) {
+    view->track.stop();
+    view->animating = false;
+    view->hiding = false;
+    view->sliding = false;
+    view->alpha = 1;
+}
+
+static void start_view_animation(struct scene_view *view, const anim::Visual &from,
+                                 const anim::Visual &to, uint64_t now, uint64_t duration) {
+    view->track.start(from, to, now, duration, animation_curve(view->owner));
+    if (!view->track.active()) {
+        stop_view_animation(view);
+        return;
+    }
+    view->animating = true;
+    update_visual(view, now);
+    view->owner->animating = true;
+    schedule_animation_frames(view->owner);
+}
+
+static const std::pair<struct seaside_scene_rect, int> *
+workspace_switch_on(const struct seaside_scene_bridge *scene, struct seaside_scene_rect output) {
+    for (const auto &entry : scene->workspace_switches) {
+        if (has_viewport(output) && entry.first.x == output.x && entry.first.y == output.y &&
+            entry.first.width == output.width && entry.first.height == output.height) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+static bool same_rect(struct seaside_scene_rect a, struct seaside_scene_rect b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+// Decides how a new placement is shown. previous is the last placement.
+static void animate_placement(struct scene_view *view,
+                              const struct seaside_scene_window_placement &previous) {
+    struct seaside_scene_bridge *scene = view->owner;
+    const struct seaside_scene_window_placement &next = view->placement;
+    const auto &config = scene->animations;
+    const bool revealed = view->revealed;
+    if (next.visible && view->mapped) {
+        view->revealed = true;
+    }
+    if (!view->mapped || animation_duration(scene, 1000) == 0 || next.instant || next.resizing ||
+        next.interactive_resize || fullscreen_game(view, previous)) {
+        stop_view_animation(view);
+        return;
+    }
+    const uint64_t now = monotonic_ns();
+    const anim::Visual current =
+        view->animating ? view->track.sample(now) : anim::Visual{to_box(previous.geometry), 1};
+    const auto *switched =
+        previous.visible != next.visible
+            ? workspace_switch_on(scene, next.visible ? next.output : previous.output)
+            : nullptr;
+    const uint64_t slide = animation_duration(scene, config.workspace_ms);
+    if (switched && slide && has_viewport(next.visible ? next.geometry : previous.geometry)) {
+        const struct seaside_scene_rect output = switched->first;
+        const bool vertical = config.workspace == SEASIDE_WORKSPACE_SLIDE_VERTICAL;
+        const bool fade = config.workspace == SEASIDE_WORKSPACE_FADE;
+        const double distance =
+            (double)switched->second * (vertical ? output.height : output.width);
+        const auto shifted = [&](anim::Box box, double by) {
+            (vertical ? box.y : box.x) += by;
+            return box;
+        };
+        view->sliding = true;
+        if (next.visible) {
+            const anim::Box box = to_box(next.geometry);
+            const anim::Visual from =
+                view->hiding
+                    ? current
+                    : (fade ? anim::Visual{box, 0} : anim::Visual{shifted(box, distance), 1});
+            view->hiding = false;
+            start_view_animation(view, from, {box, 1}, now, slide);
+        } else {
+            if (!view->hiding) {
+                view->hidden_base = previous;
+            }
+            const anim::Box box = to_box(view->hidden_base.geometry);
+            view->hiding = true;
+            start_view_animation(
+                view, current,
+                fade ? anim::Visual{box, 0} : anim::Visual{shifted(box, -distance), 1}, now, slide);
+        }
+        return;
+    }
+    // Shown for the first time since it mapped, other than by a switch.
+    if (next.visible && !revealed) {
+        if (next.fullscreen || !has_viewport(next.geometry)) {
+            stop_view_animation(view);
+            return;
+        }
+        const anim::Box box = to_box(next.geometry);
+        view->hiding = false;
+        view->sliding = false;
+        start_view_animation(view, {anim::scaled(box, reveal_scale), 0}, {box, 1}, now,
+                             animation_duration(scene, config.window_ms));
+        return;
+    }
+    if (!next.visible) {
+        // A hidden window can be placed again while it slides out.
+        if (!(view->hiding && !previous.visible)) {
+            stop_view_animation(view);
+        }
+        return;
+    }
+    if (!previous.visible && !view->hiding) {
+        stop_view_animation(view);
+        return;
+    }
+    if (!same_rect(previous.geometry, next.geometry) && has_viewport(previous.geometry) &&
+        has_viewport(next.geometry)) {
+        view->hiding = false;
+        view->sliding = false;
+        start_view_animation(view, current, {to_box(next.geometry), 1}, now,
+                             animation_duration(scene, config.layout_ms));
+    } else if (view->animating) {
+        update_visual(view, now);
+    }
+}
+
+static void destroy_closing(std::unique_ptr<closing_window> &closing) {
+    wlr_scene_node_destroy(&closing->tree->node);
+    closing.reset();
+}
+
+static void draw_closing(closing_window &closing, const anim::Visual &frame) {
+    const double sx = closing.base.width > 0 ? frame.box.width / closing.base.width : 1;
+    const double sy = closing.base.height > 0 ? frame.box.height / closing.base.height : 1;
+    wlr_scene_node_set_position(&closing.tree->node, clamp_rounded_coordinate(round(frame.box.x)),
+                                clamp_rounded_coordinate(round(frame.box.y)));
+    const float alpha = (float)fmin(1, fmax(0, frame.alpha));
+    for (const auto &piece : closing.pieces) {
+        const int x = clamp_rounded_coordinate(round(piece.x * sx));
+        const int y = clamp_rounded_coordinate(round(piece.y * sy));
+        const int width = (int)fmax(1, round((piece.x + piece.width) * sx) - x);
+        const int height = (int)fmax(1, round((piece.y + piece.height) * sy) - y);
+        wlr_scene_node_set_position(piece.node, x, y);
+        if (piece.node->type == WLR_SCENE_NODE_BUFFER) {
+            auto *buffer = wlr_scene_buffer_from_node(piece.node);
+            wlr_scene_buffer_set_dest_size(buffer, width, height);
+            wlr_scene_buffer_set_opacity(buffer, alpha);
+        } else {
+            auto *rect = wlr_scene_rect_from_node(piece.node);
+            const float color[4] = {piece.color[0] * alpha, piece.color[1] * alpha,
+                                    piece.color[2] * alpha, piece.color[3] * alpha};
+            wlr_scene_rect_set_size(rect, width, height);
+            wlr_scene_rect_set_color(rect, color);
+        }
+    }
+}
+
+// Keeps the last frame of a closing window: the buffers stay locked by the
+// copies until the fade ends.
+static void start_closing(struct scene_view *view) {
+    struct seaside_scene_bridge *scene = view->owner;
+    const uint64_t duration = animation_duration(scene, scene->animations.window_ms);
+    const struct seaside_scene_rect box = drawn(view).geometry;
+    if (!duration || !view->mapped || view->hiding || !view->tree->node.enabled ||
+        !drawn(view).visible || !has_viewport(box) || fullscreen_game(view, view->placement)) {
+        return;
+    }
+    std::unique_ptr<closing_window> closing;
+    try {
+        closing = std::make_unique<closing_window>();
+        closing->tree = wlr_scene_tree_create(scene->windows);
+        if (!closing->tree) {
+            return;
+        }
+        wlr_scene_node_place_above(&closing->tree->node, &view->tree->node);
+        closing->base = to_box(box);
+        const auto copy = [&](auto &self, struct wlr_scene_node *node, int x, int y) -> void {
+            if (!node->enabled) {
+                return;
+            }
+            x += node->x;
+            y += node->y;
+            if (node->type == WLR_SCENE_NODE_TREE) {
+                struct wlr_scene_node *child;
+                wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link) {
+                    self(self, child, x, y);
+                }
+            } else if (node->type == WLR_SCENE_NODE_BUFFER) {
+                auto *source = wlr_scene_buffer_from_node(node);
+                // Blur patches show what was behind the window: leave them.
+                if (!source->buffer || !buffer_scene_surface(source)) {
+                    return;
+                }
+                auto *buffer = wlr_scene_buffer_create(closing->tree, source->buffer);
+                if (!buffer) {
+                    return;
+                }
+                wlr_scene_buffer_set_source_box(buffer, &source->src_box);
+                wlr_scene_buffer_set_transform(buffer, source->transform);
+                const int width = source->dst_width ? source->dst_width : source->buffer->width;
+                const int height = source->dst_height ? source->dst_height : source->buffer->height;
+                closing->pieces.push_back(
+                    {&buffer->node, (double)x, (double)y, (double)width, (double)height, {}});
+            } else if (node->type == WLR_SCENE_NODE_RECT) {
+                auto *source = wlr_scene_rect_from_node(node);
+                auto *rect = wlr_scene_rect_create(closing->tree, source->width, source->height,
+                                                   source->color);
+                if (!rect) {
+                    return;
+                }
+                // Colours are premultiplied, and already faded while animating.
+                const float faded = view->animating && view->alpha > 0 ? view->alpha : 1;
+                closing->pieces.push_back({&rect->node,
+                                           (double)x,
+                                           (double)y,
+                                           (double)source->width,
+                                           (double)source->height,
+                                           {source->color[0] / faded, source->color[1] / faded,
+                                            source->color[2] / faded, source->color[3] / faded}});
+            }
+        };
+        // Positions relative to the window box.
+        copy(copy, &view->tree->node, -view->tree->node.x, -view->tree->node.y);
+        const anim::Visual from{closing->base, view->animating ? view->alpha : 1};
+        closing->track.start(from, {anim::scaled(closing->base, reveal_scale), 0}, monotonic_ns(),
+                             duration, animation_curve(scene));
+        draw_closing(*closing, from);
+        scene->closing.push_back(std::move(closing));
+    } catch (...) {
+        if (closing && closing->tree) {
+            wlr_scene_node_destroy(&closing->tree->node);
+        }
+        return;
+    }
+    scene->animating = true;
+    schedule_animation_frames(scene);
+}
+
+// Draws the current frame of every animation and ends the finished ones.
+static void advance_animations(struct seaside_scene_bridge *scene) {
+    if (!scene->animating) {
+        return;
+    }
+    const uint64_t now = monotonic_ns();
+    bool more = false;
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        if (!view->animating) {
+            continue;
+        }
+        if (view->track.running(now)) {
+            update_visual(view, now);
+            more = true;
+        } else {
+            stop_view_animation(view);
+        }
+        drop_window_blur(view);
+        project_view(view);
+    }
+    for (auto &closing : scene->closing) {
+        if (closing->track.running(now)) {
+            draw_closing(*closing, closing->track.sample(now));
+            more = true;
+        } else {
+            destroy_closing(closing);
+        }
+    }
+    std::erase(scene->closing, nullptr);
+    blur_may_change(scene);
+    scene->animating = more;
+    if (more) {
+        schedule_animation_frames(scene);
+    }
+}
+
+// Shows every window as placed, at once.
+static void finish_animations(struct seaside_scene_bridge *scene) {
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        if (view->animating) {
+            stop_view_animation(view);
+            project_view(view);
+        }
+    }
+    for (auto &closing : scene->closing) {
+        destroy_closing(closing);
+    }
+    scene->closing.clear();
+    scene->animating = false;
+}
+
+void seaside_scene_set_animations(struct seaside_scene_bridge *scene,
+                                  const struct seaside_scene_animations *animations) {
+    if (!scene || !animations) {
+        return;
+    }
+    scene->animations = *animations;
+    if (!animations->enabled) {
+        finish_animations(scene);
+    }
+}
+
+void seaside_scene_begin_workspace_switch(struct seaside_scene_bridge *scene,
+                                          struct seaside_scene_rect output, int direction) {
+    if (!scene || !direction || !has_viewport(output)) {
+        return;
+    }
+    try {
+        scene->workspace_switches.emplace_back(output, direction > 0 ? 1 : -1);
+    } catch (...) {
+        // Without the record the switch is shown at once.
+    }
+}
+
+void seaside_scene_end_workspace_switch(struct seaside_scene_bridge *scene) {
+    if (scene) {
+        scene->workspace_switches.clear();
+    }
+}
+
+bool seaside_scene_animating(const struct seaside_scene_bridge *scene) {
+    return scene && scene->animating;
+}
+
 void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
                                 const struct seaside_scene_window_placement *placement) {
     struct scene_view *view = find_view(scene, id);
@@ -4075,31 +4811,16 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
     struct seaside_scene_window_placement previous = view->placement;
     ++scene->snapshot.window_placements;
     view->placement = *placement;
+    const bool was_drawn = view->animating;
+    animate_placement(view, previous);
     const struct seaside_scene_rect box = placement->geometry;
     if (previous.geometry.x != box.x || previous.geometry.y != box.y ||
         previous.geometry.width != box.width || previous.geometry.height != box.height ||
-        previous.fullscreen != placement->fullscreen || previous.visible != placement->visible) {
+        previous.fullscreen != placement->fullscreen || previous.visible != placement->visible ||
+        was_drawn || view->animating) {
         // Patches are clipped to their output and positioned relative to this
         // tree. Rebuild them before drawing at the new location.
         drop_window_blur(view);
-    }
-    wlr_scene_node_set_position(&view->tree->node, box.x, box.y);
-    place_popup_tree(view);
-    project_view_content(view);
-    project_borders(view);
-    wlr_scene_node_set_enabled(&view->tree->node, view->mapped && placement->visible);
-    seaside_window_capture_presented(view->capture, view_presented(view));
-    if (placement->visible && (!previous.visible || placement->stacking != previous.stacking)) {
-        restack_view(view);
-    }
-    if (previous.geometry.x != box.x || previous.geometry.y != box.y ||
-        previous.geometry.width != box.width || previous.geometry.height != box.height ||
-        previous.visible != placement->visible || previous.stacking != placement->stacking ||
-        previous.fullscreen != placement->fullscreen ||
-        previous.stretch_fullscreen != placement->stretch_fullscreen ||
-        previous.fit_resize_buffer != placement->fit_resize_buffer) {
-        blur_may_change(scene);
-        seaside_window_capture_cursor_changed(scene->capture);
     }
     /* Keep the background opaque throughout the fullscreen transition and
      * behind any letterboxing, pillarboxing or transparent content. */
@@ -4114,11 +4835,19 @@ void seaside_scene_place_window(struct seaside_scene_bridge *scene, uint64_t id,
             wlr_scene_node_lower_to_bottom(&view->fullscreen_background->node);
         }
     }
-    if (view->fullscreen_background) {
-        wlr_scene_node_set_enabled(&view->fullscreen_background->node, placement->fullscreen);
-        if (placement->fullscreen) {
-            wlr_scene_rect_set_size(view->fullscreen_background, box.width, box.height);
-        }
+    project_view(view);
+    seaside_window_capture_presented(view->capture, view_presented(view));
+    if (placement->visible && (!previous.visible || placement->stacking != previous.stacking)) {
+        restack_view(view);
+    }
+    if (previous.geometry.x != box.x || previous.geometry.y != box.y ||
+        previous.geometry.width != box.width || previous.geometry.height != box.height ||
+        previous.visible != placement->visible || previous.stacking != placement->stacking ||
+        previous.fullscreen != placement->fullscreen ||
+        previous.stretch_fullscreen != placement->stretch_fullscreen ||
+        previous.fit_resize_buffer != placement->fit_resize_buffer) {
+        blur_may_change(scene);
+        seaside_window_capture_cursor_changed(scene->capture);
     }
     struct wlr_xdg_toplevel *toplevel = view->toplevel;
     if (previous.visible && !placement->visible) {
@@ -4285,6 +5014,16 @@ seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t i
     };
 }
 
+pid_t seaside_scene_window_pid(struct seaside_scene_bridge *scene, uint64_t id) {
+    struct scene_view *view = find_view(scene, id);
+    if (!view || !view->toplevel->base->client) {
+        return 0;
+    }
+    pid_t pid = 0;
+    wl_client_get_credentials(view->toplevel->base->client->client, &pid, nullptr, nullptr);
+    return pid;
+}
+
 void seaside_scene_publish_window_text(struct seaside_scene_bridge *scene, uint64_t id) {
     if (struct scene_view *view = find_view(scene, id)) {
         seaside_window_capture_update_text(view->capture);
@@ -4327,6 +5066,7 @@ bool seaside_scene_lock(struct seaside_scene_bridge *scene, seaside_scene_lock_f
             return false;
         }
     }
+    finish_animations(scene);
     scene->lock_changed = changed;
     scene->lock_changed_data = data;
     scene->lock = std::move(lock);
@@ -4506,6 +5246,40 @@ bool seaside_scene_pointer_content(struct seaside_scene_bridge *scene, struct wl
     return true;
 }
 
+// Input goes where the layout puts a window, not where its animation is.
+// Maps a layout point in the placed box to the same point in the drawn box.
+static void to_drawn(const struct scene_view *view, double *x, double *y) {
+    if (!view->animating || view->hiding) {
+        return;
+    }
+    const struct seaside_scene_rect placed = view->placement.geometry;
+    const struct seaside_scene_rect shown = view->visual.geometry;
+    if (!has_viewport(placed)) {
+        return;
+    }
+    *x = shown.x + (*x - placed.x) * shown.width / placed.width;
+    *y = shown.y + (*y - placed.y) * shown.height / placed.height;
+}
+
+// wlr_scene_node_at for the windows while some of them animate.
+static struct wlr_scene_node *placed_node_at(struct seaside_scene_bridge *scene, double x, double y,
+                                             double *sx, double *sy) {
+    struct wlr_scene_node *child;
+    wl_list_for_each_reverse(child, &scene->windows->children, link) {
+        const auto *view = static_cast<const scene_view *>(child->data);
+        // Closing copies have no view; hiding windows are no longer placed.
+        if (!view || !child->enabled || (view->id && !view->placement.visible)) {
+            continue;
+        }
+        double lx = x, ly = y;
+        to_drawn(view, &lx, &ly);
+        if (auto *node = wlr_scene_node_at(child, lx, ly, sx, sy)) {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
 static void match_target(struct wlr_surface *surface, int x, int y, void *data) noexcept {
     struct exact_target *search = static_cast<exact_target *>(data);
     if (surface != search->target->surface) {
@@ -4528,6 +5302,7 @@ static bool exact_surface_at(struct seaside_scene_bridge *scene, double x, doubl
     if (!view || !view->mapped || (view->id && !view->placement.visible)) {
         return false;
     }
+    to_drawn(view, &x, &y);
     const struct projected_surface *projected;
     wl_list_for_each(projected, &view->projected_surfaces, link) {
         if (projected->scene_surface->surface == target->surface && projected->width > 0 &&
@@ -4797,7 +5572,8 @@ bool seaside_scene_window_at(struct seaside_scene_bridge *scene, double x, doubl
         return true;
     }
     struct wlr_scene_node *node =
-        wlr_scene_node_at(&scene->windows->node, x, y, &target->sx, &target->sy);
+        scene->animating ? placed_node_at(scene, x, y, &target->sx, &target->sy)
+                         : wlr_scene_node_at(&scene->windows->node, x, y, &target->sx, &target->sy);
     if (!node) {
         return seaside_layer_scene_at(scene->layers, false, x, y, target);
     }

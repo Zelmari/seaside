@@ -33,6 +33,8 @@ const std::map<std::string_view, While> methods{
     {"query.adaptive_sync", unlocked},
     {"query.tearing", unlocked},
     {"query.settings", unlocked},
+    // A lock screen may use the wallpaper colors.
+    {"query.colors", locked},
     {"action.focus", unlocked},
     {"action.cycle_focus_mru", unlocked},
     {"action.workspace_select", unlocked},
@@ -70,14 +72,23 @@ const std::map<std::string_view, While> methods{
 };
 
 const std::map<std::string_view, While> events{
-    {"session.lock_changed", locked},       {"settings.changed", locked},
-    {"settings.effective_changed", locked}, {"config.error", locked},
-    {"config.recovered", locked},           {"integration.failed", locked},
-    {"integration.recovered", locked},      {"window.mapped", unlocked},
-    {"window.unmapped", unlocked},          {"window.destroyed", unlocked},
-    {"window.changed", unlocked},           {"window.metadata_changed", unlocked},
-    {"window.focused", unlocked},           {"window.attention", unlocked},
-    {"workspace.changed", unlocked},        {"output.changed", unlocked},
+    {"session.lock_changed", locked},
+    {"settings.changed", locked},
+    {"settings.effective_changed", locked},
+    {"config.error", locked},
+    {"config.recovered", locked},
+    {"integration.failed", locked},
+    {"integration.recovered", locked},
+    {"window.mapped", unlocked},
+    {"window.unmapped", unlocked},
+    {"window.destroyed", unlocked},
+    {"window.changed", unlocked},
+    {"window.metadata_changed", unlocked},
+    {"window.focused", unlocked},
+    {"window.attention", unlocked},
+    {"workspace.changed", unlocked},
+    {"output.changed", unlocked},
+    {"colors.changed", locked},
 };
 
 const std::map<std::string_view, While> actions{

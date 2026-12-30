@@ -33,6 +33,8 @@ enum class FullscreenAspect { preserve, stretch };
 enum class ColorScheme { dark, light };
 enum class ScrollDirection { normal, inverse };
 enum class PowerProfile { saver, balanced, performance };
+enum class AnimationCurve { linear, ease_out_cubic, ease_out_quint, ease_out_expo };
+enum class WorkspaceAnimation { slide, slide_vertical, fade };
 
 struct Resolution {
     std::int32_t width = 0;
@@ -81,10 +83,26 @@ struct Config {
         std::int32_t gaps_outer = 10;
         std::int32_t gaps_inner = 5;
         std::int32_t border_width = 2;
+        std::int32_t corner_radius = 0;
         std::uint32_t active_border_color = 0xbfbfbf;
         std::uint32_t inactive_border_color = 0x595959;
+        // Set by "colors:ROLE": the color comes from the wallpaper colors,
+        // and the fixed color above is the fallback.
+        std::optional<std::string> active_border_role;
+        std::optional<std::string> inactive_border_role;
         bool operator==(const Window &) const = default;
     } window;
+    struct Colors {
+        // Colors are taken from the wallpaper and written to files.
+        bool enabled = true;
+        struct Template {
+            std::string input;
+            std::string output;
+            bool operator==(const Template &) const = default;
+        };
+        std::vector<Template> templates;
+        bool operator==(const Colors &) const = default;
+    } colors;
     struct Appearance {
         ColorScheme color_scheme = ColorScheme::dark;
         bool operator==(const Appearance &) const = default;
@@ -104,6 +122,10 @@ struct Config {
     } applications;
     struct Clipboard {
         bool history = false;
+        // Seaside keeps a copy of what was copied, to offer once its app closes.
+        bool persist = true;
+        bool persist_primary = false;
+        std::int32_t persist_max_mb = 16;
         bool operator==(const Clipboard &) const = default;
     } clipboard;
     struct Audio {
@@ -143,6 +165,15 @@ struct Config {
     } input;
     struct Idle {
         std::int32_t display_off_after_minutes = 15;
+        // Honour org.freedesktop.ScreenSaver and Inhibit portal requests.
+        bool app_inhibitors = true;
+        // A visible window of a playing MPRIS player keeps the displays on.
+        bool media_keeps_awake = true;
+        // Borderless windows covering a monitor and game_app_ids keep them on.
+        bool games_keep_awake = true;
+        std::vector<std::string> game_app_ids{"steam_app_*", "gamescope"};
+        // Game controller input counts as activity.
+        bool gamepad_activity = true;
         bool operator==(const Idle &) const = default;
     } idle;
     struct Render {
@@ -160,6 +191,17 @@ struct Config {
         } blur;
         bool operator==(const Render &) const = default;
     } render;
+    struct Animations {
+        bool enabled = false;
+        // Higher is faster: durations are divided by it.
+        double speed = 1.0;
+        std::uint32_t duration_ms = 180;
+        // Unset follows duration_ms.
+        std::optional<std::uint32_t> window_ms, layout_ms, workspace_ms;
+        AnimationCurve curve = AnimationCurve::ease_out_cubic;
+        WorkspaceAnimation workspace = WorkspaceAnimation::slide;
+        bool operator==(const Animations &) const = default;
+    } animations;
     struct NightLight {
         bool enabled = false;
         std::int32_t temperature_kelvin = 4500;
