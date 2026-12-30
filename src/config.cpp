@@ -812,8 +812,14 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
             }
         }
         if (auto *table = v.table(parsed, "clipboard", "clipboard")) {
-            v.keys(*table, {"history"}, "clipboard");
+            v.keys(*table, {"history", "persist", "persist_primary", "persist_max_mb"},
+                   "clipboard");
             v.boolean(*table, "history", "clipboard.history", config.clipboard.history);
+            v.boolean(*table, "persist", "clipboard.persist", config.clipboard.persist);
+            v.boolean(*table, "persist_primary", "clipboard.persist_primary",
+                      config.clipboard.persist_primary);
+            v.integer(*table, "persist_max_mb", "clipboard.persist_max_mb",
+                      config.clipboard.persist_max_mb, 1, 1024);
         }
         if (auto *table = v.table(parsed, "audio", "audio")) {
             v.keys(*table, {"default_output", "default_input"}, "audio");
@@ -877,9 +883,35 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
             }
         }
         if (auto *table = v.table(parsed, "idle", "idle")) {
-            v.keys(*table, {"display_off_after_minutes"}, "idle");
+            v.keys(*table,
+                   {"display_off_after_minutes", "app_inhibitors", "media_keeps_awake",
+                    "games_keep_awake", "game_app_ids", "gamepad_activity"},
+                   "idle");
             v.integer(*table, "display_off_after_minutes", "idle.display_off_after_minutes",
                       config.idle.display_off_after_minutes, 0, 1440);
+            v.boolean(*table, "app_inhibitors", "idle.app_inhibitors", config.idle.app_inhibitors);
+            v.boolean(*table, "media_keeps_awake", "idle.media_keeps_awake",
+                      config.idle.media_keeps_awake);
+            v.boolean(*table, "games_keep_awake", "idle.games_keep_awake",
+                      config.idle.games_keep_awake);
+            v.boolean(*table, "gamepad_activity", "idle.gamepad_activity",
+                      config.idle.gamepad_activity);
+            if (auto *node = table->get("game_app_ids")) {
+                auto *array = node->as_array();
+                if (!array || array->size() > 64) {
+                    v.fail(node, "idle.game_app_ids", "Expected at most 64 app ID patterns");
+                } else {
+                    config.idle.game_app_ids.clear();
+                    for (const auto &item : *array) {
+                        auto value = v.string(&item, "idle.game_app_ids");
+                        if (value && !value->empty() && value->size() <= 256)
+                            config.idle.game_app_ids.push_back(std::move(*value));
+                        else
+                            v.fail(&item, "idle.game_app_ids",
+                                   "Expected a nonempty pattern of at most 256 bytes");
+                    }
+                }
+            }
         }
         if (auto *table = v.table(parsed, "render", "render")) {
             v.keys(*table,

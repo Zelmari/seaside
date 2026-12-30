@@ -284,6 +284,7 @@ IpcJson SessionControl::window_row(WindowId id, const WindowState &window) const
     row.update(window_metadata(id).json());
     row["identifier"] = state.identifier.empty() ? Json(nullptr) : Json(state.identifier);
     row["sandbox"] = window_sandbox(id);
+    row["last_focused"] = nullable(desktop_.windows().last_focused(id));
     return row;
 }
 

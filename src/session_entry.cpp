@@ -3,6 +3,8 @@
 #include "build_info.hpp"
 #include "cursor_theme.hpp"
 #include "file_limit.hpp"
+#include "gamepad_activity.hpp"
+#include "idle_policy.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
 #include "lock_policy.hpp"
@@ -12,6 +14,7 @@
 #include "render_assets.hpp"
 #include "satellite.hpp"
 #include "scene.hpp"
+#include "selection_keeper.hpp"
 #include "server.hpp"
 #include "service_retry.hpp"
 #include "session_activation.hpp"
@@ -19,6 +22,7 @@
 #include "session_commands.hpp"
 #include "session_control.hpp"
 #include "session_environment.hpp"
+#include "session_idle.hpp"
 #include "session_lock.hpp"
 #include "session_portal.hpp"
 #include "session_preferences.hpp"
@@ -45,6 +49,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -159,14 +164,16 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 return true;
             },
             [this](wlr_surface *surface) { return scene_.visible_output(surface); },
-            [this](wlr_output *output) {
-                // A hidden game must not keep a locked display on.
-                return !locked() && desktop_.fullscreen_inhibits_idle(output);
-            });
+            [this](wlr_output *output) { return keeps_awake(output); });
         if (!idle_) {
             return false;
         }
         idle_->set_seat(input_->seat());
+        selections_ = seaside::SelectionKeeper::create(loop_, input_->seat(),
+                                                       selection_options(config.config));
+        if (!selections_) {
+            return false;
+        }
         auto capture = seaside::OutputCapture::create(server_.display());
         if (!capture) {
             return false;
@@ -221,6 +228,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         input_->set_inverse_scroll(config.config.input.mouse.scroll_direction ==
                                    seaside::ScrollDirection::inverse);
         input_->set_auto_center_on_lock(config.config.input.mouse.auto_center_on_lock);
+        selections_->set_options(selection_options(config.config)); // After any recovery.
         attaching_startup_ = false;
         const auto attach = [this](const seaside::OutputConfig::Output &output) {
             const auto &state = output.status;
@@ -419,6 +427,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
         desktop_.on_metadata([this](seaside::WindowId id) {
             window_list_->update_metadata(id);
+            // An app ID can name a game.
+            idle_->visibility_changed();
             if (ipc_ && !stopping_ && !locked()) {
                 control_.publish_metadata(*ipc_, id);
             }
@@ -471,6 +481,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         systemd_.reset();
         pipewire_.reset();
         media_.reset();
+        idle_bus_.reset();
+        gamepads_.reset();
         power_.stop();
         if (activation_) {
             // Waiting for the private units also dispatches the Wayland loop.
@@ -937,7 +949,14 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         input_->set_inverse_scroll(candidate.input.mouse.scroll_direction ==
                                    seaside::ScrollDirection::inverse);
         input_->set_auto_center_on_lock(candidate.input.mouse.auto_center_on_lock);
+        selections_->set_options(selection_options(candidate));
         return {};
+    }
+
+    static seaside::SelectionKeeperOptions selection_options(const seaside::Config &config) {
+        return {.clipboard = config.clipboard.persist,
+                .primary = config.clipboard.persist_primary,
+                .max_bytes = static_cast<std::size_t>(config.clipboard.persist_max_mb) << 20};
     }
 
     void show_config_error(const seaside::Diagnostic &diagnostic) {
@@ -990,8 +1009,59 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void apply_idle_timeout() {
-        idle_->set_timeout(
-            std::chrono::minutes(config_->transaction().active().idle.display_off_after_minutes));
+        const auto &idle = config_->transaction().active().idle;
+        idle_->set_timeout(std::chrono::minutes(idle.display_off_after_minutes));
+        if (!idle.gamepad_activity) {
+            gamepads_.reset();
+        } else if (!gamepads_) {
+            gamepads_ = seaside::GamepadActivity::start(loop_, [this] { input_activity(false); });
+            if (!gamepads_) {
+                std::fputs("seaside: could not watch game controllers\n", stderr);
+            }
+        }
+        idle_->visibility_changed();
+    }
+
+    // Whether something on this output keeps the displays on. A hidden game
+    // must not keep a locked display on, so nothing here counts while locked.
+    bool keeps_awake(wlr_output *output) {
+        if (locked()) {
+            return false;
+        }
+        if (desktop_.fullscreen_inhibits_idle(output)) {
+            return true;
+        }
+        const auto &idle = config_->transaction().active().idle;
+        if (idle.app_inhibitors && idle_bus_ && idle_bus_->inhibited()) {
+            return true;
+        }
+        std::set<pid_t> playing;
+        if (idle.media_keeps_awake && idle_bus_) {
+            playing = idle_bus_->playing();
+        }
+        if (!idle.games_keep_awake && playing.empty()) {
+            return false;
+        }
+        const seaside::IdleRules rules{.games = idle.games_keep_awake,
+                                       .game_app_ids = idle.game_app_ids,
+                                       .media = !playing.empty(),
+                                       .playing = &playing};
+        const auto bounds = desktop_.output_bounds(output);
+        for (const auto id : desktop_.visible_windows(output)) {
+            const auto view = desktop_.windows().view(id);
+            const auto metadata = scene_.window_metadata(id);
+            const seaside::IdleWindow window{
+                .app_id = metadata.app_id ? metadata.app_id : "",
+                .pid = playing.empty() ? 0 : scene_.window_pid(id),
+                .geometry = view.geometry,
+                .fullscreen = view.fullscreen,
+                .floating = !view.tiled && !view.maximized,
+            };
+            if (seaside::window_keeps_awake(rules, window, bounds)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void use_cursor(const seaside::Config::Cursor &requested) {
@@ -1596,12 +1666,16 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
             settings_.reset();
             media_.reset();
+            idle_bus_.reset();
             bus_ = std::move(*replacement);
             bus_->on_lost([this] {
                 report_external_fault(StartupService::systemd_user,
                                       {ServiceFailure::disconnected, -ENOTCONN});
             });
             media_ = seaside::MediaPlayback::start(*bus_);
+            idle_bus_ =
+                seaside::IdleBus::start(*bus_, {.changed = [this] { idle_->visibility_changed(); },
+                                                .activity = [this] { input_activity(false); }});
         }
         if (!settings_) {
             settings_ = seaside::SettingsPortal::start(*bus_, appearance());
@@ -1808,6 +1882,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::SessionControl control_;
     std::unique_ptr<LiveConfig> config_;
     std::unique_ptr<seaside::IdlePower> idle_;
+    std::unique_ptr<seaside::SelectionKeeper> selections_;
     std::unique_ptr<seaside::Trace> trace_;
     std::unique_ptr<seaside::IpcServer> ipc_;
     seaside::ConfigStore browser_store_;
@@ -1833,6 +1908,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::optional<seaside::OutputCapture> capture_;
     std::unique_ptr<seaside::SessionBus> bus_;
     std::unique_ptr<seaside::MediaPlayback> media_;
+    std::unique_ptr<seaside::IdleBus> idle_bus_;
+    std::unique_ptr<seaside::GamepadActivity> gamepads_;
     std::unique_ptr<seaside::SettingsPortal> settings_;
     seaside::PowerProfiles power_;
     std::unique_ptr<seaside::SystemdUserProbe> systemd_;
