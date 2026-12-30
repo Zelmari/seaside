@@ -202,7 +202,8 @@ TEST(Part5WindowManager, FloatingEdgeDropMovesTheWindowFamilyToTheShownWorkspace
     ASSERT_TRUE(windows.add_output("main", output, output));
     constexpr WindowRect second{1000, 100, 700, 500};
     ASSERT_TRUE(windows.add_output("second", second, second));
-    ASSERT_TRUE(windows.select_workspace(8));
+    const auto destination = *windows.workspace_on("second", 8);
+    ASSERT_TRUE(windows.select_workspace(destination));
     ASSERT_TRUE(windows.select_workspace(1));
 
     const auto window = open(windows);
@@ -217,10 +218,10 @@ TEST(Part5WindowManager, FloatingEdgeDropMovesTheWindowFamilyToTheShownWorkspace
     EXPECT_EQ(windows.view(*dialog).geometry.x, 1180);
     EXPECT_EQ(windows.state().window(window)->home_workspace, 1u);
     ASSERT_TRUE(windows.finish_move(window, 1150, 300));
-    EXPECT_EQ(windows.state().window(window)->home_workspace, 8u);
-    EXPECT_EQ(windows.state().window(*dialog)->home_workspace, 8u);
+    EXPECT_EQ(windows.state().window(window)->home_workspace, destination);
+    EXPECT_EQ(windows.state().window(*dialog)->home_workspace, destination);
     EXPECT_EQ(windows.view(window).geometry.x, 1100);
-    EXPECT_EQ(windows.focused_workspace(), 8);
+    EXPECT_EQ(windows.focused_workspace(), destination);
     EXPECT_EQ(windows.focused_window(), window);
     EXPECT_TRUE(windows.state().valid());
 }

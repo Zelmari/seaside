@@ -5,8 +5,9 @@
 #include "wlr_compat.hpp"
 
 #include <algorithm>
-#include <array>
+#include <map>
 #include <new>
+#include <set>
 #include <string>
 
 extern "C" {
@@ -42,29 +43,44 @@ struct WorkspaceListState {
         Listener<WorkspaceListState>::from(listener).detach();
     }
 
-    bool create_workspaces() {
-        for (WorkspaceId id = 1; id <= workspace_count; ++id) {
-            const auto number = std::to_string(id);
-            auto *workspace = wlr_ext_workspace_handle_v1_create(
-                manager, number.c_str(), EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE);
-            if (!workspace) {
-                return false;
-            }
-            workspaces[id - 1] = workspace;
-            wlr_ext_workspace_handle_v1_set_name(workspace, number.c_str());
-            // Sorted as text, 10 comes before 2.
-            wlr_ext_workspace_handle_v1_set_coordinates(workspace, &id, 1);
+    // A monitor's workspaces exist while it is plugged in. Bars sort them by
+    // their coordinate, since 10 comes before 2 as text.
+    wlr_ext_workspace_handle_v1 *handle_for(WorkspaceId id) {
+        if (const auto found = workspaces.find(id); found != workspaces.end()) {
+            return found->second;
         }
-        return true;
+        const auto number = workspace_number(id);
+        const auto name = std::to_string(number);
+        // Unique, and the plain number on the first monitor as before.
+        const auto stable = std::to_string(id);
+        auto *workspace = wlr_ext_workspace_handle_v1_create(
+            manager, stable.c_str(), EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE);
+        if (!workspace) {
+            return nullptr;
+        }
+        workspaces.emplace(id, workspace);
+        wlr_ext_workspace_handle_v1_set_name(workspace, name.c_str());
+        wlr_ext_workspace_handle_v1_set_coordinates(workspace, &number, 1);
+        return workspace;
     }
 
     void activate(const wlr_ext_workspace_handle_v1 *workspace) const noexcept {
-        const auto found = std::ranges::find(workspaces, workspace);
-        if (workspace && found != workspaces.end()) {
+        const auto found =
+            std::ranges::find(workspaces, workspace, &decltype(workspaces)::value_type::second);
+        if (!workspace || found == workspaces.end()) {
+            return;
+        }
+        const auto owner = desktop.windows().workspace_owner(found->first);
+        if (!owner) {
+            return;
+        }
+        try {
             Action action{};
             action.kind = ActionKind::workspace;
-            action.argument = static_cast<int>(found - workspaces.begin()) + 1;
+            action.argument = workspace_number(found->first);
+            action.text = std::string(*owner);
             (void)desktop.dispatch(action);
+        } catch (...) {
         }
     }
 
@@ -89,8 +105,8 @@ struct WorkspaceListState {
     void remove_empty_groups() const noexcept {
         wlr_ext_workspace_group_handle_v1 *group, *next;
         wl_list_for_each_safe(group, next, &manager->groups, link) {
-            if (std::ranges::none_of(workspaces, [&](const auto *workspace) {
-                    return workspace && workspace->group == group;
+            if (std::ranges::none_of(workspaces, [&](const auto &workspace) {
+                    return workspace.second->group == group;
                 })) {
                 wlr_ext_workspace_group_handle_v1_destroy(group);
             }
@@ -100,9 +116,10 @@ struct WorkspaceListState {
     // The display owns the manager and can go first.
     void detach() noexcept {
         if (manager) {
-            for (auto &workspace : workspaces) {
-                wlr_ext_workspace_handle_v1_destroy(std::exchange(workspace, nullptr));
+            for (const auto &[id, workspace] : workspaces) {
+                wlr_ext_workspace_handle_v1_destroy(workspace);
             }
+            workspaces.clear();
             remove_empty_groups();
             wl_list_remove(&commit.listener.link);
             wl_list_remove(&manager_destroy.listener.link);
@@ -113,8 +130,7 @@ struct WorkspaceListState {
     Desktop &desktop;
     std::function<bool()> accepts_requests;
     wlr_ext_workspace_manager_v1 *manager;
-    // Workspace 1 comes first.
-    std::array<wlr_ext_workspace_handle_v1 *, workspace_count> workspaces{};
+    std::map<WorkspaceId, wlr_ext_workspace_handle_v1 *> workspaces;
     Listener<WorkspaceListState> commit, manager_destroy;
 };
 
@@ -132,41 +148,49 @@ WorkspaceList::create(wl_display *display, Desktop &desktop,
     }
     auto list = std::unique_ptr<WorkspaceList>(new WorkspaceList(
         std::make_unique<WorkspaceListState>(desktop, manager, std::move(accepts_requests))));
-    if (!list->state_->create_workspaces()) {
-        return nullptr;
-    }
     list->sync();
     return list;
 } catch (...) {
     return nullptr;
 }
 
-void WorkspaceList::sync() noexcept {
+void WorkspaceList::sync() noexcept try {
     if (!state_->manager) {
         return;
     }
     const auto &desktop = state_->desktop;
     const auto &windows = desktop.windows();
-    std::array<bool, workspace_count> urgent{};
+    std::set<WorkspaceId> urgent;
     for (const auto &[id, window] : windows.state().windows()) {
         if (window.mapped && window.home_workspace != scratchpad_workspace &&
             windows.window_flags(id).attention) {
-            urgent[window.home_workspace - 1] = true;
+            urgent.insert(window.home_workspace);
         }
     }
-    for (WorkspaceId id = 1; id <= workspace_count; ++id) {
-        auto *workspace = state_->workspaces[id - 1];
+    for (const auto &[id, workspace] : windows.state().workspaces()) {
         auto *output = desktop.workspace_output_handle(id);
-        auto *group = state_->group_on(output);
-        if (group) {
-            wlr_ext_workspace_group_handle_v1_output_enter(group, output);
+        const auto owner = windows.workspace_owner(id);
+        if (!output || !owner) {
+            // Gone with its monitor, which takes its windows elsewhere.
+            if (const auto found = state_->workspaces.find(id); found != state_->workspaces.end()) {
+                wlr_ext_workspace_handle_v1_destroy(found->second);
+                state_->workspaces.erase(found);
+            }
+            continue;
         }
-        wlr_ext_workspace_handle_v1_set_group(workspace, group);
-        wlr_ext_workspace_handle_v1_set_active(workspace, windows.workspace_visible(id));
-        wlr_ext_workspace_handle_v1_set_urgent(workspace, urgent[id - 1]);
+        auto *handle = state_->handle_for(id);
+        auto *group = state_->group_on(output);
+        if (!handle || !group) {
+            continue;
+        }
+        wlr_ext_workspace_group_handle_v1_output_enter(group, output);
+        wlr_ext_workspace_handle_v1_set_group(handle, group);
+        wlr_ext_workspace_handle_v1_set_active(handle, windows.workspace_visible(id));
+        wlr_ext_workspace_handle_v1_set_urgent(handle, urgent.contains(id));
     }
     // Only now, so no workspace is ever left in a removed group.
     state_->remove_empty_groups();
+} catch (...) {
 }
 
 } // namespace seaside

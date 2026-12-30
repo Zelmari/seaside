@@ -17,8 +17,22 @@ using OutputId = std::string;
 // The scratchpad uses an internal ID outside the public numbered range.
 inline constexpr WorkspaceId scratchpad_workspace = 0;
 inline constexpr std::string_view scratchpad_name = "scratchpad";
+// Every monitor has its own numbered workspaces 1 to workspace_count. A
+// WorkspaceId counts on through the monitors in the order they first appeared:
+// the first monitor has IDs 1 to 10, the second 11 to 20. Users and IPC only
+// ever see the number within the monitor.
 inline constexpr WorkspaceId workspace_count = 10;
-inline constexpr WorkspaceId primary_workspace_count = workspace_count / 2;
+// Monitors get a slot the first time they appear and keep it for the session.
+inline constexpr WorkspaceId workspace_slot_limit = 64;
+inline constexpr WorkspaceId workspace_number(WorkspaceId id) noexcept {
+    return id == scratchpad_workspace ? 0 : (id - 1) % workspace_count + 1;
+}
+inline constexpr WorkspaceId workspace_slot(WorkspaceId id) noexcept {
+    return id == scratchpad_workspace ? 0 : (id - 1) / workspace_count;
+}
+inline constexpr WorkspaceId slot_workspace(WorkspaceId slot, WorkspaceId number) noexcept {
+    return slot * workspace_count + number;
+}
 
 enum class StateError {
     invalid_id,

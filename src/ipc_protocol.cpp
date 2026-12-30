@@ -66,6 +66,7 @@ enum Parameter : unsigned {
     steps = 1 << 13,
     relative = 1 << 15,
     events = 1 << 16,
+    output = 1 << 17,
 };
 
 constexpr auto frame_point = frame | x | y;
@@ -98,11 +99,13 @@ constexpr std::array methods{
     Method{"query.colors"},
     Method{"action.focus", direction},
     Method{"action.cycle_focus_mru"},
-    Method{"action.workspace_select", workspace},
+    Method{"action.workspace_select", workspace, output},
+    Method{"action.output_focus", output},
     Method{"action.window_focus", window},
-    Method{"action.window_to_workspace", workspace, window},
-    Method{"action.window_move_background", workspace | window},
-    Method{"action.launch_workspace", workspace | argv},
+    Method{"action.window_to_workspace", workspace, window | output},
+    Method{"action.window_to_output", output, window},
+    Method{"action.window_move_background", workspace | window, output},
+    Method{"action.launch_workspace", workspace | argv, output},
     Method{"action.scratchpad_toggle"},
     Method{"action.window_to_scratchpad", 0, window},
     Method{"action.window_toggle_tiling", 0, window},
@@ -146,6 +149,7 @@ struct Field {
 constexpr std::array fields{
     Field{"direction", direction, "Expected direction left, right, up or down"},
     Field{"workspace_id", workspace, "Expected workspace_id in 1..10"},
+    Field{"output_id", output, "Expected an output ID such as out-1"},
     Field{"window_id", window, "Expected window_id in 1..9007199254740991"},
     Field{"delta", delta, "Expected delta in 1..2147483647 logical pixels"},
     Field{"enabled", enabled, "Expected enabled to be a boolean"},
@@ -176,6 +180,10 @@ bool valid_field(Parameter field, const IpcJson &value) {
         return value == "left" || value == "right" || value == "up" || value == "down";
     case workspace:
         return integer_in_range(value, 1, workspace_count);
+    case output:
+        return value.is_string() && !value.get_ref<const std::string &>().empty() &&
+               value.get_ref<const std::string &>().size() <= 64 &&
+               value.get_ref<const std::string &>().find('\0') == std::string::npos;
     case delta:
         return integer_in_range(value, 1, logical_limit);
     case window:

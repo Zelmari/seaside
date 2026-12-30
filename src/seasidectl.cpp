@@ -30,16 +30,18 @@ constexpr std::string_view usage =
     "       seasidectl events [NAME ...]\n"
     "       seasidectl outputs --focused-connector\n"
     "       seasidectl focus [left|right|up|down]\n"
-    "       seasidectl workspace ID\n"
-    "       seasidectl launch --workspace ID -- COMMAND [ARG ...]\n"
+    "       seasidectl workspace ID [--monitor OUTPUT_ID]\n"
+    "       seasidectl monitor focus OUTPUT_ID\n"
+    "       seasidectl launch --workspace ID [--monitor OUTPUT_ID] -- COMMAND [ARG ...]\n"
     "       seasidectl scratchpad toggle\n"
     "       seasidectl window toggle-tiling|toggle-pin|toggle-maximize|toggle-fullscreen|close\n"
     "       seasidectl window toggle-always-on-top [ID]\n"
     "       seasidectl window focus ID\n"
     "       seasidectl window move|swap DIR\n"
     "       seasidectl window resize DIR [DELTA]\n"
-    "       seasidectl window to-workspace ID | to-scratchpad\n"
-    "       seasidectl window move-background WINDOW_ID --workspace ID\n"
+    "       seasidectl window to-workspace ID [--monitor OUTPUT_ID] | to-scratchpad\n"
+    "       seasidectl window to-monitor OUTPUT_ID\n"
+    "       seasidectl window move-background WINDOW_ID --workspace ID [--monitor OUTPUT_ID]\n"
     "       seasidectl window icon ID\n"
     "       seasidectl window screenshot ID --output FILE\n"
     "       seasidectl night-light status|on|off|toggle\n"
@@ -60,10 +62,25 @@ IpcJson integer(std::string_view input) {
     return value;
 }
 
+// Takes a trailing --monitor OUTPUT_ID off the arguments.
+Args take_monitor(Args args, IpcJson &params) {
+    if (args.size() >= 2 && std::string_view(args[args.size() - 2]) == "--monitor") {
+        params["output_id"] = args.back();
+        return args.first(args.size() - 2);
+    }
+    return args;
+}
+
 std::optional<Command> window_command(Args args) {
     if (args.empty()) {
         return {};
     }
+    IpcJson monitor = IpcJson::object();
+    args = take_monitor(args, monitor);
+    const auto with_monitor = [&](IpcJson params) {
+        params.update(monitor);
+        return params;
+    };
     constexpr std::pair<std::string_view, std::string_view> simple[]{
         {"toggle-tiling", "action.window_toggle_tiling"},
         {"toggle-pin", "action.window_toggle_pin"},
@@ -99,12 +116,20 @@ std::optional<Command> window_command(Args args) {
         return Command{"action.window_resize", std::move(params)};
     }
     if (args.size() == 2 && operation == "to-workspace") {
-        return Command{"action.window_to_workspace", IpcJson{{"workspace_id", integer(args[1])}}};
+        return Command{"action.window_to_workspace",
+                       with_monitor(IpcJson{{"workspace_id", integer(args[1])}})};
     }
     if (args.size() == 4 && operation == "move-background" &&
         std::string_view(args[2]) == "--workspace") {
-        return Command{"action.window_move_background",
-                       {{"window_id", integer(args[1])}, {"workspace_id", integer(args[3])}}};
+        return Command{
+            "action.window_move_background",
+            with_monitor({{"window_id", integer(args[1])}, {"workspace_id", integer(args[3])}})};
+    }
+    if (!monitor.empty()) {
+        return {};
+    }
+    if (args.size() == 2 && operation == "to-monitor") {
+        return Command{"action.window_to_output", IpcJson{{"output_id", args[1]}}};
     }
     if (args.size() == 2 && operation == "focus") {
         return Command{"action.window_focus", IpcJson{{"window_id", integer(args[1])}}};
@@ -185,14 +210,29 @@ std::optional<Command> command(Args args) {
         }
         return {};
     }
-    if (group == "launch" && args.size() >= 5 && std::string_view(args[1]) == "--workspace" &&
-        std::string_view(args[3]) == "--") {
-        auto argv = IpcJson::array();
-        for (const auto *argument : args.subspan(4)) {
-            argv.push_back(argument);
+    if (group == "launch" && args.size() >= 5 && std::string_view(args[1]) == "--workspace") {
+        IpcJson params{{"workspace_id", integer(args[2])}};
+        std::size_t command = 3;
+        if (args.size() >= 7 && std::string_view(args[3]) == "--monitor") {
+            params["output_id"] = args[4];
+            command = 5;
         }
-        return Command{"action.launch_workspace",
-                       {{"workspace_id", integer(args[2])}, {"argv", std::move(argv)}}};
+        if (std::string_view(args[command]) == "--" && args.size() > command + 1) {
+            auto argv = IpcJson::array();
+            for (const auto *argument : args.subspan(command + 1)) {
+                argv.push_back(argument);
+            }
+            params["argv"] = std::move(argv);
+            return Command{"action.launch_workspace", std::move(params)};
+        }
+        return {};
+    }
+    if (group == "workspace" && args.size() == 4 && std::string_view(args[2]) == "--monitor") {
+        return Command{"action.workspace_select",
+                       IpcJson{{"workspace_id", integer(args[1])}, {"output_id", args[3]}}};
+    }
+    if (group == "monitor" && args.size() == 3 && std::string_view(args[1]) == "focus") {
+        return Command{"action.output_focus", IpcJson{{"output_id", args[2]}}};
     }
     if (group == "window") {
         return window_command(args.subspan(1));

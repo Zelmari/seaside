@@ -442,9 +442,11 @@ until it observes a completed save.
 | Super+D | Toggle tiling for the focused window |
 | Super+F | Maximize the focused window within the configured outer gaps |
 | Super+Shift+F | Toggle fullscreen without outer gaps |
-| Super+1 through Super+9, Super+0 | Switch to workspaces 1 through 9, then 10 |
-| Super+grave (backtick) | Show or hide the scratchpad on the primary monitor |
-| Super+Shift+1 through Super+Shift+9, Super+Shift+0 | Move the focused window to workspaces 1 through 9, then 10, and follow it |
+| Super+1 through Super+9, Super+0 | Switch to workspaces 1 through 9, then 10, of the focused monitor |
+| Super+grave (backtick) | Show or hide the scratchpad on the focused monitor |
+| Super+Shift+1 through Super+Shift+9, Super+Shift+0 | Move the focused window to workspaces 1 through 9, then 10, of its monitor, and follow it |
+| Super+comma, Super+period | Focus the previous or next monitor, from left to right |
+| Super+Shift+comma, Super+Shift+period | Move the focused window to the previous or next monitor, and follow it |
 | Super+arrow keys | Focus a window in that direction |
 | Super+Shift+arrow keys | Move the focused tile in that direction. Scrolling columns move left or right. |
 | Alt+Tab | Cycle through recently focused windows on the workspaces currently displayed on all outputs |
@@ -573,17 +575,46 @@ If you already have a config with a `[keybinds]` table, add the shortcut to it:
 
 ```toml
 "Super+V" = "exec seaside-clipboard pick"
+"Super+comma" = "focus_monitor previous"
+"Super+period" = "focus_monitor next"
+"Super+Shift+comma" = "move_to_monitor previous"
+"Super+Shift+period" = "move_to_monitor next"
 ```
+
+### Workspaces on several monitors
+
+Every monitor has its own workspaces 1 to 10. Super+1 through Super+0 switch
+among those of the focused monitor, and Super+Shift+1 through Super+Shift+0
+move a window between them. With one monitor, that is all there is.
+
+To work on another monitor, focus it with Super+comma or Super+period, or click
+it. `focus_monitor` and `move_to_monitor` take `left`, `right`, `up` or
+`down` for the monitor in that direction, or `next` and `previous` to go
+through them from left to right and wrap around. For example:
+
+```toml
+"Super+Ctrl+Alt+Left" = "focus_monitor left"
+"Super+Ctrl+Alt+Shift+Left" = "move_to_monitor left"
+```
+
+`move_to_monitor` puts the window on the workspace the other monitor shows.
+
+When you unplug a monitor, its windows wait on the workspaces with the same
+numbers of the primary monitor: a window from workspace 3 goes to workspace 3
+there. When the monitor comes back, it shows the workspace it showed before and
+gets its windows back, except those you moved yourself in the meantime. A
+different monitor starts with ten empty workspaces of its own.
 
 ### Scratchpad
 
-Press **Super+grave** from either monitor to show the scratchpad on the
-primary monitor and focus it. You can launch apps there and arrange them with
-the same layout controls used on numbered workspaces. Press the shortcut
-again to restore the numbered workspace and its previous focus. If you close
-the scratchpad while the secondary monitor has keyboard focus, that monitor
-keeps focus. Selecting a numbered workspace on the primary also hides the
-scratchpad. A change of primary monitor hides it until you open it again.
+Press **Super+grave** to show the scratchpad on the focused monitor and focus
+it. You can launch apps there and arrange them with the same layout controls
+used on numbered workspaces. Press the shortcut again to restore the numbered
+workspace and its previous focus. If the scratchpad is open on the other
+monitor, the shortcut moves it to the focused one. If you close the scratchpad
+while the other monitor has keyboard focus, that monitor keeps focus.
+Selecting a numbered workspace on the monitor that shows it also hides the
+scratchpad, and so does unplugging that monitor.
 
 Use `seasidectl window to-scratchpad` to move the focused window and its
 dialogs into the scratchpad, or bind `move_to_scratchpad` to a shortcut.
@@ -605,17 +636,17 @@ write an override. Seaside selects the closest advertised refresh at the
 requested resolution within 0.5 Hz. For example, 60 Hz can select 59.951 Hz.
 
 Set `left_to_right = ["connector:HDMI-A-1", "connector:DP-1"]` in
-`[monitors]` to put HDMI-A-1 on the left. The list affects placement while
-`primary` still controls workspace ownership and which monitor shows the
-scratchpad. Seaside skips absent displays and appends unlisted displays in
+`[monitors]` to put HDMI-A-1 on the left. The list affects placement and the
+order of `focus_monitor next`, while `primary` controls where the windows of
+an unplugged monitor wait. Seaside skips absent displays and appends unlisted displays in
 its usual automatic order. Each selector must identify at most one active
 display, and each display can appear only once. Use `position = "auto"`
 for all active displays with `left_to_right`. Saving the file applies a valid
 new order without restarting the session.
 
-One monitor owns workspaces 1–10. With two monitors, the primary owns 1–5
-and the secondary owns 6–10. A third connected monitor stays disabled until
-a slot opens. The pointer crosses anywhere along a side-by-side edge at the
+Each monitor has its own workspaces 1–10, as described in
+[Workspaces on several monitors](#workspaces-on-several-monitors). A third
+connected monitor stays disabled until a slot opens. The pointer crosses anywhere along a side-by-side edge at the
 matching percentage of the other monitor's height.
 
 The `power_state` field shows whether the monitor is awake, asleep, or
@@ -765,7 +796,9 @@ prints a JSON response. An error response includes a code and message.
 | `seasidectl window icon ID` | Read an app-supplied icon name or base64 PNG bitmap |
 | `seasidectl window screenshot ID --output FILE` | Save a mapped window as a PNG using its ID |
 | `seasidectl focus` | Inspect the focused output, workspace, and window |
-| `seasidectl workspace 2` | Show workspace 2 |
+| `seasidectl workspace 2` | Show workspace 2 of the focused monitor. Add `--monitor out-2` for another monitor's. |
+| `seasidectl monitor focus out-2` | Focus monitor `out-2`. `seasidectl outputs` lists the IDs. |
+| `seasidectl window to-monitor out-2` | Move the focused window to what monitor `out-2` shows, and follow it |
 | `seasidectl window focus 42` | Focus window 42, first showing its workspace or the scratchpad if hidden |
 | `seasidectl window to-workspace 2` | Move the focused window to workspace 2 and follow it |
 | `seasidectl window move-background 42 --workspace 2` | Move window 42 and its dialog family between hidden workspaces |
@@ -1025,7 +1058,8 @@ Waybar's taskbar to `~/.config/waybar/config.jsonc`:
 - **What they see.** The title, app ID, monitor and parent window of every
   mapped window, and whether it is active, maximized or fullscreen. A window on
   a hidden workspace belongs to the monitor that owns the workspace, and a
-  scratchpad window to the primary monitor. Waybar shows only the windows of its
+  scratchpad window to the monitor that shows the scratchpad, or else the
+  focused one. Waybar shows only the windows of its
   own monitor unless you set `"all-outputs": true`.
 - **What they can do.** Focus or close a window, and turn maximize and
   fullscreen on or off. Focusing works like `seasidectl window focus`: it shows
@@ -1053,15 +1087,16 @@ Seaside. For example, add Waybar's workspace buttons to
 }
 ```
 
-- **What they see.** Workspaces 1 to 10, the monitor each one belongs to, which
-  are shown right now, and which have a window that asked for attention. With two
-  monitors each shows one workspace. Waybar shows only the workspaces of its own
-  monitor unless you set `"all-outputs": true`.
-- **What they can do.** Switch to a workspace, like `seasidectl workspace N`. The
-  ten workspaces are fixed, so bars cannot add, remove or move them.
+- **What they see.** One group for each monitor with its workspaces 1 to 10,
+  which are shown right now, and which have a window that asked for attention.
+  Waybar shows only the workspaces of its own monitor unless you set
+  `"all-outputs": true`. An unplugged monitor's workspaces go away with it.
+- **What they can do.** Switch to a workspace, like
+  `seasidectl workspace N --monitor OUTPUT_ID`. The ten workspaces are fixed,
+  so bars cannot add, remove or move them.
 - **Not included.** The scratchpad, and which workspaces have windows. Use
   `seasidectl workspaces` and `seasidectl windows` for those. While the scratchpad
-  is open, no workspace of the primary monitor counts as shown.
+  is open, no workspace of the monitor that shows it counts as shown.
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks).
 

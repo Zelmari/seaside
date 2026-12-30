@@ -284,7 +284,8 @@ temperature_kelvin = 4500
 "Super+D" = "toggle_window_tiling"
 "Super+F" = "toggle_window_maximize"
 "Super+Shift+F" = "toggle_window_fullscreen"
-# Switch to workspaces 1 through 10. Use 0 for workspace 10.
+# Every monitor has its own workspaces 1 through 10. These switch among those
+# of the focused monitor. Use 0 for workspace 10.
 "Super+1" = "workspace 1"
 "Super+2" = "workspace 2"
 "Super+3" = "workspace 3"
@@ -295,7 +296,7 @@ temperature_kelvin = 4500
 "Super+8" = "workspace 8"
 "Super+9" = "workspace 9"
 "Super+0" = "workspace 10"
-# Move the focused window to a workspace and follow it there.
+# Move the focused window to a workspace of its monitor and follow it there.
 "Super+Shift+1" = "move_to_workspace 1"
 "Super+Shift+2" = "move_to_workspace 2"
 "Super+Shift+3" = "move_to_workspace 3"
@@ -314,8 +315,14 @@ temperature_kelvin = 4500
 "Super+Shift+Right" = "move_window right"
 "Super+Shift+Up" = "move_window up"
 "Super+Shift+Down" = "move_window down"
+# Focus the monitor before or after this one, left to right, then Super+1
+# through Super+0 switch its workspaces. Shift moves the focused window there.
+"Super+comma" = "focus_monitor previous"
+"Super+period" = "focus_monitor next"
+"Super+Shift+comma" = "move_to_monitor previous"
+"Super+Shift+period" = "move_to_monitor next"
 "Alt+Tab" = "cycle_focus_mru"
-# Show or hide the named scratchpad on the primary monitor.
+# Show or hide the named scratchpad on the focused monitor.
 "Super+grave" = "toggle_scratchpad"
 "Super+MouseLeftDrag" = "move_window"
 "Super+MouseRightDrag" = "resize_window"
@@ -335,6 +342,7 @@ temperature_kelvin = 4500
 #   move_window (mouse drag only); resize_window (mouse drag only)
 #   move_window DIR; swap_window DIR; resize_window DIR [DISTANCE]
 #   workspace ID; move_to_workspace ID; toggle_scratchpad; move_to_scratchpad
+#   focus_monitor DIR|next|previous; move_to_monitor DIR|next|previous
 #   toggle_window_pin; toggle_window_maximize; toggle_window_fullscreen
 #   toggle_window_always_on_top
 #   close_window; night_light on; night_light off; night_light toggle
@@ -350,6 +358,7 @@ temperature_kelvin = 4500
 # "Super+Shift+grave" = "move_to_scratchpad"
 # "Super+A" = "toggle_window_always_on_top"
 # "Super+Alt+Left" = "swap_window left"
+# "Super+Ctrl+Alt+Left" = "focus_monitor left"
 # "Super+Ctrl+Left" = "resize_window left 32"
 # "Super+N" = "night_light toggle"
 # "Super+Y" = "adaptive_sync toggle"

@@ -900,9 +900,27 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 desktop_.focus_window(params.at("window_id").get<seaside::WindowId>()));
         }
         if (method == "action.window_move_background") {
-            return seaside::desktop_action_result(desktop_.move_background_window(
-                params.at("window_id").get<seaside::WindowId>(),
-                params.at("workspace_id").get<seaside::WorkspaceId>()));
+            // The number counts on the window's own monitor unless output_id names one.
+            const auto window = params.at("window_id").get<seaside::WindowId>();
+            const auto output = params.contains("output_id")
+                                    ? std::optional<std::string>(params.at("output_id"))
+                                    : desktop_.windows().window_output(window).transform(
+                                          [](std::string_view id) { return std::string(id); });
+            if (!desktop_.windows().state().window(window)) {
+                return seaside::desktop_action_result(
+                    std::unexpected(seaside::DesktopActionError::not_found));
+            }
+            const auto workspace =
+                output ? desktop_.workspace_on(
+                             *output, params.at("workspace_id").get<seaside::WorkspaceId>())
+                       : std::nullopt;
+            if (!workspace) {
+                return seaside::desktop_action_result(
+                    std::unexpected(output ? seaside::DesktopActionError::not_found
+                                           : seaside::DesktopActionError::invalid_state));
+            }
+            return seaside::desktop_action_result(
+                desktop_.move_background_window(window, *workspace));
         }
         const auto decoded = seaside::decode_ipc_action(method, params);
         return seaside::desktop_action_result(act(decoded.action, 0, decoded.window));
@@ -1421,10 +1439,22 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
 
     std::optional<IpcResult> launch_workspace(const IpcJson &params,
                                               seaside::IpcServer::Completion done) {
-        const auto workspace = params.at("workspace_id").get<seaside::WorkspaceId>();
+        const auto number = params.at("workspace_id").get<seaside::WorkspaceId>();
         const auto error = [](const char *code, std::string message) -> std::optional<IpcResult> {
             return std::unexpected(IpcError{code, std::move(message)});
         };
+        // The number counts on the focused monitor unless output_id names one.
+        const auto focused = desktop_.windows().focused_output();
+        const std::string output = params.contains("output_id")
+                                       ? params.at("output_id").get<std::string>()
+                                       : std::string(focused.value_or(""));
+        const auto found = desktop_.workspace_on(output, number);
+        if (!found) {
+            return params.contains("output_id")
+                       ? error("not_found", "The requested monitor is unavailable")
+                       : error("no_target", "There is no monitor");
+        }
+        const auto workspace = *found;
         if (desktop_.windows().workspace_visible(workspace)) {
             return error("workspace_visible", "The requested workspace is already visible");
         }
@@ -1447,11 +1477,12 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         if (!pid) {
             return error("launch_failed", std::strerror(pid.error()));
         }
-        const auto complete = [done = std::move(done), workspace,
+        const auto complete = [done = std::move(done), number, output,
                                pid = *pid](seaside::WorkspaceLaunchResult result) {
             if (result) {
                 done(IpcJson{{"accepted", true},
-                             {"workspace_id", workspace},
+                             {"workspace_id", number},
+                             {"output_id", output},
                              {"pid", pid},
                              {"window_id", *result}});
             } else if (result.error() == seaside::WorkspaceLaunchError::workspace_visible) {

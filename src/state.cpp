@@ -30,7 +30,7 @@ std::expected<void, StateError> State::remove_output(std::string_view id) noexce
     return {};
 }
 std::expected<void, StateError> State::add_workspace(WorkspaceId id) noexcept {
-    if (id == 0 || id > workspace_count) {
+    if (id == 0 || id > workspace_count * workspace_slot_limit) {
         return std::unexpected(StateError::invalid_id);
     }
     try {

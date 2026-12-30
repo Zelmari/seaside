@@ -53,6 +53,14 @@ class WindowManager final {
     std::optional<std::string_view> focused_output() const noexcept;
     std::optional<WindowRect> output_bounds(std::string_view id) const noexcept;
     std::optional<WorkspaceId> focused_workspace() const noexcept;
+    // The workspace with this number (1 to 10) on a monitor, also an unplugged one.
+    std::optional<WorkspaceId> workspace_on(std::string_view output,
+                                            WorkspaceId number) const noexcept;
+    // The nearest connected monitor in a direction from the focused one.
+    std::optional<std::string_view> output_in(Direction direction) const noexcept;
+    // Steps through connected monitors from left to right, then top to bottom,
+    // and wraps around. Empty with fewer than two monitors.
+    std::optional<std::string_view> next_output(int step) const noexcept;
     std::optional<std::string_view> workspace_output(WorkspaceId id) const noexcept;
     std::optional<std::string_view> workspace_owner(WorkspaceId id) const noexcept;
     bool workspace_visible(WorkspaceId id) const noexcept;
@@ -94,6 +102,8 @@ class WindowManager final {
     bool select_workspace(WorkspaceId id);
     bool move_to_workspace(WindowId id, WorkspaceId destination);
     bool move_background_window(WindowId id, WorkspaceId destination);
+    // Moves the window to the workspace that the monitor shows, and follows it.
+    bool move_to_output(WindowId id, std::string_view output);
     bool toggle_scratchpad();
     bool move_to_scratchpad(WindowId id);
 
@@ -125,6 +135,7 @@ class WindowManager final {
     struct Output {
         WindowRect bounds;
         WindowRect usable;
+        WorkspaceId slot = 0;
         bool connected = false;
     };
 
@@ -154,6 +165,8 @@ class WindowManager final {
         // Whether the size limits fixed both dimensions to a size that fit
         // the monitor when the window mapped. Later limit changes leave it.
         bool fixed_size = false;
+        // Set while the window waits on another monitor for its own to come back.
+        std::optional<OutputId> return_output;
     };
 
     struct FocusCycle {
@@ -176,9 +189,12 @@ class WindowManager final {
     };
 
     bool show_workspace(std::string_view output, WorkspaceId workspace);
-    bool show_scratchpad();
+    bool show_scratchpad(std::string_view output);
     WorkspaceId numbered_focus() const noexcept;
-    bool reconcile_workspaces(WorkspaceId previous_workspace, bool scratchpad_focused);
+    bool connected(std::string_view output) const noexcept;
+    bool add_workspaces(WorkspaceId slot);
+    WorkspaceId recent_workspace(WorkspaceId slot, WorkspaceId fallback) const noexcept;
+    bool reconcile_outputs();
     bool set_focused_output(std::string_view id);
     bool focus_on_output(std::string_view id, bool restore_workspace_focus = false);
     bool relocate_window(WindowId id, WorkspaceId workspace, WorkspaceLayout *prepared = nullptr,
@@ -226,8 +242,14 @@ class WindowManager final {
     std::map<WindowId, Window> windows_;
     std::optional<std::string_view> focused_output_;
     std::optional<std::string_view> primary_output_;
+    WorkspaceId next_slot_ = 0;
     WorkspaceId disconnected_workspace_ = 1;
+    // While the scratchpad is shown: the monitor showing it and the workspace
+    // it covers there.
+    std::optional<std::string_view> scratchpad_output_;
     std::optional<WorkspaceId> scratchpad_restore_;
+    // Moves made while monitors come and go keep each window's return_output.
+    bool migrating_ = false;
     std::optional<WindowId> focused_window_;
     std::optional<WindowId> seat_focus_window_;
     std::optional<FocusCycle> cycle_;

@@ -378,7 +378,13 @@ TEST_F(OutputTrial, ReportsScratchpadByNameAndKeepsNumberedWorkspaceQueriesStabl
         return control.query(method, *live, *trace, paths.user.string(), "ready", nullptr).value();
     };
     const auto initial = query("query.workspaces");
-    EXPECT_EQ(initial["workspaces"].size(), workspace_count);
+    // Ten for each monitor, numbered 1 to 10 on both.
+    ASSERT_EQ(initial["workspaces"].size(), workspace_count * 2);
+    EXPECT_EQ(initial["workspaces"][0]["id"], 1);
+    EXPECT_EQ(initial["workspaces"][0]["owner_output_id"], "out-1");
+    EXPECT_EQ(initial["workspaces"][workspace_count]["id"], 1);
+    EXPECT_EQ(initial["workspaces"][workspace_count]["owner_output_id"], "out-2");
+    EXPECT_TRUE(initial["workspaces"][workspace_count]["visible"].get<bool>());
     EXPECT_EQ(initial["scratchpad"]["name"], "scratchpad");
     EXPECT_FALSE(initial["scratchpad"]["visible"].get<bool>());
     EXPECT_TRUE(initial["scratchpad"]["output_id"].is_null());
@@ -389,7 +395,7 @@ TEST_F(OutputTrial, ReportsScratchpadByNameAndKeepsNumberedWorkspaceQueriesStabl
     ASSERT_EQ(toggle.action.kind, ActionKind::toggle_scratchpad);
     ASSERT_TRUE(desktop->dispatch(toggle.action).value_or(false));
     const auto displayed = query("query.workspaces");
-    EXPECT_EQ(displayed["workspaces"].size(), workspace_count);
+    EXPECT_EQ(displayed["workspaces"].size(), workspace_count * 2);
     EXPECT_TRUE(displayed["scratchpad"]["visible"].get<bool>());
     EXPECT_TRUE(displayed["scratchpad"]["focused"].get<bool>());
     EXPECT_EQ(displayed["scratchpad"]["output_id"], normal_focus["output_id"]);
@@ -403,7 +409,7 @@ TEST_F(OutputTrial, ReportsScratchpadByNameAndKeepsNumberedWorkspaceQueriesStabl
             EXPECT_EQ(output["workspace_name"], "scratchpad");
             EXPECT_TRUE(output["workspace_id"].is_null());
         } else {
-            EXPECT_EQ(output["workspace_id"], 6);
+            EXPECT_EQ(output["workspace_id"], 1);
         }
     }
     ASSERT_TRUE(desktop->dispatch(toggle.action).value_or(false));
@@ -485,15 +491,20 @@ TEST_F(OutputTrial, RanksActiveMonitorsAndIgnoresGeometryOnParkedConnectors) {
     EXPECT_EQ(connected("d-newcomer").disabled_reason, "two-display limit");
     EXPECT_EQ(desktop->windows().state().output_count(), 2U);
 
+    const auto &windows = desktop->windows();
+    const auto larger_workspace = *windows.workspace_on(connected("c-larger").id, 10);
     detach(larger, "c-larger");
-    EXPECT_EQ(desktop->windows().workspace_output(10), connected("b-smaller").id);
+    // An unplugged monitor keeps its workspaces until it comes back.
+    EXPECT_FALSE(windows.workspace_output(larger_workspace));
+    EXPECT_EQ(windows.workspace_output(1), connected("b-smaller").id);
     config.monitors.output.clear();
     ASSERT_NO_FATAL_FAILURE(attach(newcomer.get(), "d-newcomer", 160, {}, fastest_mode));
     ASSERT_TRUE(outputs->apply(config));
     EXPECT_EQ(outputs->primary()->connector, "d-newcomer");
     EXPECT_TRUE(connected("d-newcomer").disabled_reason.empty());
-    EXPECT_EQ(desktop->windows().workspace_output(1), connected("d-newcomer").id);
-    EXPECT_EQ(desktop->windows().workspace_output(6), connected("b-smaller").id);
+    const auto newcomer_id = connected("d-newcomer").id;
+    EXPECT_EQ(windows.workspace_output(*windows.workspace_on(newcomer_id, 1)), newcomer_id);
+    EXPECT_EQ(windows.workspace_output(1), connected("b-smaller").id);
     config.monitors.primary = OutputSelector{SelectorKind::connector, "b-smaller"};
     ASSERT_TRUE(outputs->apply(config));
     EXPECT_EQ(outputs->primary()->connector, "b-smaller");
@@ -515,8 +526,9 @@ TEST_F(OutputTrial, RestoresThePhysicalMonitorAndWorkspaceAcrossConnectorChanges
     ASSERT_TRUE(workspace);
 
     detach(right, "right");
-    EXPECT_EQ(windows.workspace_output(*workspace), left_id);
-    EXPECT_EQ(windows.workspace_owner(*workspace), left_id);
+    EXPECT_FALSE(windows.workspace_output(*workspace));
+    EXPECT_EQ(windows.workspace_owner(*workspace), right_id);
+    EXPECT_EQ(windows.focused_output(), left_id);
     right = make_output();
     ASSERT_TRUE(right);
     ASSERT_NO_FATAL_FAILURE(attach(right.get(), "other-connector", 160, "panel-b"));
@@ -612,6 +624,7 @@ TEST_F(OutputTrial, ReloadsRowOrderWithoutChangingPrimaryWorkspaces) {
     const auto primary_id = connected("DP-1").id;
     const auto secondary_id = connected("HDMI-A-1").id;
     const auto &windows = desktop->windows();
+    const auto side_workspace = *windows.workspace_on(secondary_id, 1);
     const std::string header = "[monitors]\nprimary='connector:DP-1'\n";
     const std::string scaled =
         "[[monitors.output]]\nmatch='identity:side'\nscale=1.25\nrotation=90\n";
@@ -625,7 +638,7 @@ TEST_F(OutputTrial, ReloadsRowOrderWithoutChangingPrimaryWorkspaces) {
     EXPECT_EQ(desktop->output_bounds(primary_handle), (WindowRect{96, 0, 160, 90}));
     EXPECT_EQ(windows.focused_output(), primary_id);
     EXPECT_EQ(windows.workspace_owner(1), primary_id);
-    EXPECT_EQ(windows.workspace_owner(6), secondary_id);
+    EXPECT_EQ(windows.workspace_owner(side_workspace), secondary_id);
 
     const auto bounds = [this](wlr_output *handle) {
         const auto rect = desktop->output_bounds(handle);
@@ -642,8 +655,9 @@ TEST_F(OutputTrial, ReloadsRowOrderWithoutChangingPrimaryWorkspaces) {
     desktop->button(0, BTN_LEFT, true, 0, west.x, west.y);
     EXPECT_EQ(windows.focused_output(), secondary_id);
     const auto toggle = decode_ipc_action("action.scratchpad_toggle", IpcJson::object());
+    // The scratchpad opens on the focused monitor.
     ASSERT_TRUE(desktop->dispatch(toggle.action).value_or(false));
-    EXPECT_EQ(windows.focused_output(), primary_id);
+    EXPECT_EQ(windows.focused_output(), secondary_id);
     EXPECT_EQ(windows.focused_workspace(), scratchpad_workspace);
     ASSERT_TRUE(desktop->dispatch(toggle.action).value_or(false));
 
@@ -663,14 +677,15 @@ TEST_F(OutputTrial, ReloadsRowOrderWithoutChangingPrimaryWorkspaces) {
     detach(secondary, "HDMI-A-1");
     ASSERT_TRUE(outputs->apply(live->transaction().active()));
     EXPECT_EQ(desktop->output_bounds(primary_handle).x, 0);
-    EXPECT_EQ(windows.workspace_owner(6), primary_id);
+    EXPECT_EQ(windows.workspace_owner(side_workspace), secondary_id);
+    EXPECT_FALSE(windows.workspace_output(side_workspace));
     secondary = make_output();
     ASSERT_TRUE(secondary);
     ASSERT_NO_FATAL_FAILURE(attach(secondary.get(), "HDMI-A-2", 160, "side", secondary_mode));
     secondary_handle = part3_output_handle(secondary.get());
     ASSERT_TRUE(outputs->apply(live->transaction().active()));
     EXPECT_EQ(connected("HDMI-A-2").id, secondary_id);
-    EXPECT_EQ(windows.workspace_owner(6), secondary_id);
+    EXPECT_EQ(windows.workspace_owner(side_workspace), secondary_id);
     EXPECT_EQ(desktop->output_bounds(primary_handle).x, 96);
 
     const auto primary_first = header + "left_to_right=['connector:DP-1']\n" + scaled;
@@ -679,7 +694,7 @@ TEST_F(OutputTrial, ReloadsRowOrderWithoutChangingPrimaryWorkspaces) {
     EXPECT_EQ(desktop->output_bounds(secondary_handle).x, 160);
     EXPECT_EQ(outputs->primary()->id, primary_id);
     EXPECT_EQ(windows.workspace_owner(1), primary_id);
-    EXPECT_EQ(windows.workspace_owner(6), secondary_id);
+    EXPECT_EQ(windows.workspace_owner(side_workspace), secondary_id);
 
     ASSERT_NO_FATAL_FAILURE(replace(header + scaled + "position=[-96,0]\n"));
     ASSERT_TRUE(wait([&] { return desktop->output_bounds(secondary_handle).x == -96; }));

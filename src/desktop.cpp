@@ -165,6 +165,28 @@ wlr_output *Desktop::window_output_handle(WindowId id) const noexcept {
     return window ? workspace_output_handle(window->home_workspace) : nullptr;
 }
 
+std::optional<WorkspaceId> Desktop::workspace_on(std::string_view output,
+                                                 WorkspaceId number) const noexcept {
+    if (!windows_.output_bounds(output)) {
+        return {};
+    }
+    return windows_.workspace_on(output, number);
+}
+
+std::optional<std::string_view> Desktop::monitor_target(const Action &action) const noexcept {
+    if (!action.text.empty()) {
+        if (!windows_.output_bounds(action.text)) {
+            return {};
+        }
+        // The stored key, which outlives the action.
+        return windows_.state().output(action.text)->id;
+    }
+    if (action.direction != Direction::none) {
+        return windows_.output_in(action.direction);
+    }
+    return windows_.next_output(static_cast<int>(action.argument));
+}
+
 wlr_output *Desktop::workspace_output_handle(WorkspaceId id) const noexcept {
     const auto output = windows_.workspace_output(id);
     const auto found = std::ranges::find_if(
@@ -1078,19 +1100,37 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
         if (action.argument <= 0 || action.argument > workspace_count) {
             return std::unexpected(Error::invalid_state);
         }
-        const auto destination = static_cast<WorkspaceId>(action.argument);
         if (!current_workspace) {
             return std::unexpected(Error::no_target);
+        }
+        // The number counts on the focused monitor unless the action names one.
+        const auto destination = workspace_on(action.text.empty() ? *windows_.focused_output()
+                                                                  : std::string_view(action.text),
+                                              static_cast<WorkspaceId>(action.argument));
+        if (!destination) {
+            return std::unexpected(Error::not_found);
         }
         if (current_workspace == destination) {
             return false;
         }
         discard_drag();
-        changed = windows_.select_workspace(destination);
+        changed = windows_.select_workspace(*destination);
+        break;
+    }
+    case ActionKind::focus_monitor: {
+        const auto output = monitor_target(action);
+        if (!output) {
+            return std::unexpected(action.text.empty() ? Error::no_target : Error::not_found);
+        }
+        if (windows_.focused_output() == output) {
+            return false;
+        }
+        discard_drag();
+        changed = windows_.focus_output(*output);
         break;
     }
     case ActionKind::toggle_scratchpad:
-        if (!windows_.primary_output()) {
+        if (!windows_.focused_output()) {
             return std::unexpected(Error::no_target);
         }
         discard_drag();
@@ -1134,13 +1174,46 @@ std::expected<bool, DesktopActionError> Desktop::dispatch(const Action &action,
             if (action.argument <= 0 || action.argument > workspace_count) {
                 return reject();
             }
-            const auto destination = static_cast<WorkspaceId>(action.argument);
+            // The number counts on the window's own monitor unless the action names one.
+            const auto output = action.text.empty() ? windows_.window_output(id)
+                                                    : std::optional<std::string_view>(action.text);
+            const auto found =
+                output ? workspace_on(*output, static_cast<WorkspaceId>(action.argument))
+                       : std::nullopt;
+            if (!found) {
+                if (restore_drag) {
+                    project();
+                }
+                return std::unexpected(output ? Error::not_found : Error::invalid_state);
+            }
+            const auto destination = *found;
             const bool would_change = entry->home_workspace != destination || id != focused ||
                                       current_workspace != destination;
             if (!windows_.move_to_workspace(id, destination)) {
                 return reject();
             }
             changed = would_change;
+            break;
+        }
+        case ActionKind::move_to_monitor: {
+            const auto output = monitor_target(action);
+            if (!output) {
+                if (restore_drag) {
+                    project();
+                }
+                return std::unexpected(action.text.empty() ? Error::no_target : Error::not_found);
+            }
+            if (windows_.window_output(id) == output &&
+                entry->home_workspace != scratchpad_workspace) {
+                if (restore_drag) {
+                    project_window(id);
+                }
+                return false;
+            }
+            if (!windows_.move_to_output(id, *output)) {
+                return reject();
+            }
+            changed = true;
             break;
         }
         case ActionKind::move_to_scratchpad:

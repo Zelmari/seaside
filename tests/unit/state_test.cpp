@@ -32,7 +32,9 @@ class StateTest : public testing::Test {
 TEST_F(StateTest, ValidatesWorkspaceBoundsAndOpaqueOutputIdentity) {
     State state;
     expect_error(state.add_workspace(0), StateError::invalid_id);
-    expect_error(state.add_workspace(seaside::workspace_count + 1), StateError::invalid_id);
+    constexpr auto last = seaside::workspace_count * seaside::workspace_slot_limit;
+    expect_error(state.add_workspace(last + 1), StateError::invalid_id);
+    ASSERT_TRUE(state.add_workspace(last));
     ASSERT_TRUE(state.add_workspace(seaside::workspace_count));
     expect_error(state.add_workspace(seaside::workspace_count), StateError::duplicate);
     expect_error(state.add_output(""), StateError::invalid_id);
