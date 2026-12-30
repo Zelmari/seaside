@@ -12,6 +12,20 @@ commands = []
 # Uses fixed aspect-preserving cover/crop; no wallpaper fit option in v1.
 path = "/usr/share/seaside/wallpapers/black.png"
 
+[colors]
+# Seaside picks colors from the wallpaper and writes them, for other apps, to
+# ~/.cache/seaside/colors/ ($XDG_CACHE_HOME): colors.json, colors.sh,
+# colors.css, colors-gtk.css, foot.ini, kitty.conf and alacritty.toml.
+# Names: background, surface, surface_variant, foreground, foreground_muted,
+# accent, accent_variant, on_accent, color0..color15 (terminal colors) and
+# accent_100..accent_900 (light to dark). They follow [appearance].color_scheme.
+# false = no colors; "colors:NAME" settings then use their fallback.
+enabled = true
+# Files to fill in after each change, as { input = "/path", output = "/path" }.
+# In the input, {{accent}} becomes #rrggbb, {{accent.hex}} rrggbb and
+# {{accent.rgb}} "r, g, b". {{dark.accent}} and {{light.accent}} pick a scheme.
+templates = []
+
 [window]
 # true = globally tile ordinary windows; false = globally float.
 # Changing tiling or layout clears temporary per-window tiling overrides.
@@ -23,7 +37,9 @@ layout = "dwindle"
 gaps_outer = 10
 gaps_inner = 5
 border_width = 2
-# Quoted RGB hex colors, in the form "#RRGGBB".
+# Quoted RGB hex colors, in the form "#RRGGBB", or "colors:NAME" for a color
+# from the wallpaper (see [colors]), such as "colors:accent". If [colors] is
+# off, those use the defaults #BFBFBF and #595959.
 active_border_color = "#BFBFBF"
 inactive_border_color = "#595959"
 # false hides title bars in apps that support Wayland decoration negotiation.

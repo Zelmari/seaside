@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "cursor_art.hpp"
+#include "palette.hpp"
 #include "state.hpp"
 
 #include <algorithm>
@@ -272,10 +273,19 @@ class Validator {
         return result;
     }
 
-    void rgb_color(const toml::node *node, std::string_view field, std::uint32_t &target) {
+    void rgb_color(const toml::node *node, std::string_view field, std::uint32_t &target,
+                   std::optional<std::string> *role = nullptr) {
         const auto value = string(node, field);
         if (!value)
             return;
+        if (role && value->starts_with(palette_reference_prefix)) {
+            const auto name = std::string_view(*value).substr(palette_reference_prefix.size());
+            if (is_palette_role(name))
+                *role = std::string(name);
+            else
+                fail(node, field, "Unknown wallpaper color; see [colors] for the names");
+            return;
+        }
         if (value->size() == 7 && value->front() == '#') {
             std::uint32_t color;
             const auto end = value->data() + value->size();
@@ -285,7 +295,9 @@ class Validator {
                 return;
             }
         }
-        fail(node, field, "Expected a quoted #RRGGBB hex color");
+        fail(node, field,
+             role ? "Expected a quoted #RRGGBB hex color or colors:NAME"
+                  : "Expected a quoted #RRGGBB hex color");
     }
 
     std::optional<std::string> audio_node(const toml::node *node, std::string_view field) {
@@ -668,9 +680,9 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         Validator v(path);
         Config config = default_config();
         v.keys(parsed,
-               {"autostart", "wallpaper", "window", "appearance", "cursor", "applications",
-                "clipboard", "audio", "power", "workspaces", "monitors", "dwindle", "scrolling",
-                "input", "idle", "render", "night_light", "keybinds"},
+               {"autostart", "wallpaper", "colors", "window", "appearance", "cursor",
+                "applications", "clipboard", "audio", "power", "workspaces", "monitors", "dwindle",
+                "scrolling", "input", "idle", "render", "night_light", "keybinds"},
                "");
         if (auto *table = v.table(parsed, "autostart", "autostart")) {
             v.keys(*table, {"commands"}, "autostart");
@@ -699,6 +711,38 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
                     config.wallpaper.path = std::move(*value);
             }
         }
+        if (auto *table = v.table(parsed, "colors", "colors")) {
+            v.keys(*table, {"enabled", "templates"}, "colors");
+            v.boolean(*table, "enabled", "colors.enabled", config.colors.enabled);
+            if (auto *node = table->get("templates")) {
+                auto *array = node->as_array();
+                if (!array || array->size() > 64)
+                    v.fail(node, "colors.templates", "Expected at most 64 templates");
+                else
+                    for (const auto &item : *array) {
+                        auto *entry = item.as_table();
+                        if (!entry) {
+                            v.fail(&item, "colors.templates",
+                                   "Expected { input = \"/path\", output = \"/path\" }");
+                            break;
+                        }
+                        v.keys(*entry, {"input", "output"}, "colors.templates");
+                        Config::Colors::Template result;
+                        for (auto [key, target] : {std::pair{"input", &result.input},
+                                                   std::pair{"output", &result.output}}) {
+                            const auto field = std::string("colors.templates.") + key;
+                            auto value = v.string(entry->get(key), field);
+                            if (!value || value->empty() || value->front() != '/' ||
+                                value->size() > 4096)
+                                v.fail(entry->get(key) ? entry->get(key) : &item, field,
+                                       "Expected an absolute path of at most 4096 bytes");
+                            else
+                                *target = std::move(*value);
+                        }
+                        config.colors.templates.push_back(std::move(result));
+                    }
+            }
+        }
         if (auto *table = v.table(parsed, "window", "window")) {
             v.keys(*table,
                    {"tiling", "titlebars", "allow_edge_drag", "float_fixed_size", "layout",
@@ -718,9 +762,9 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
             v.integer(*table, "border_width", "window.border_width", config.window.border_width, 0,
                       64);
             v.rgb_color(table->get("active_border_color"), "window.active_border_color",
-                        config.window.active_border_color);
+                        config.window.active_border_color, &config.window.active_border_role);
             v.rgb_color(table->get("inactive_border_color"), "window.inactive_border_color",
-                        config.window.inactive_border_color);
+                        config.window.inactive_border_color, &config.window.inactive_border_role);
         }
         if (auto *table = v.table(parsed, "appearance", "appearance")) {
             v.keys(*table, {"color_scheme"}, "appearance");

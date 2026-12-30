@@ -116,6 +116,29 @@ TEST_F(ConfigTest, ClipboardHistoryIsAnOnOffSetting) {
     EXPECT_FALSE(seaside::parse_config("[clipboard]\nsize = 5\n"));
 }
 
+TEST_F(ConfigTest, BorderColorsCanNameWallpaperColors) {
+    auto parsed = seaside::parse_config("[window]\nactive_border_color = 'colors:accent'\n"
+                                        "inactive_border_color = 'colors:accent_700'\n"
+                                        "[colors]\nenabled = false\n"
+                                        "templates = [{ input = '/a', output = '/b' }]\n");
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    EXPECT_EQ(parsed->window.active_border_role, "accent");
+    EXPECT_EQ(parsed->window.inactive_border_role, "accent_700");
+    // The fixed colors stay as the fallback.
+    EXPECT_EQ(parsed->window.active_border_color, 0xbfbfbfU);
+    EXPECT_FALSE(parsed->colors.enabled);
+    ASSERT_EQ(parsed->colors.templates.size(), 1U);
+    EXPECT_EQ(parsed->colors.templates[0].input, "/a");
+    EXPECT_EQ(parsed->colors.templates[0].output, "/b");
+    for (const auto *text : {"[window]\nactive_border_color = 'colors:nope'",
+                             "[colors]\ntemplates = [{ input = 'a', output = '/b' }]",
+                             "[colors]\ntemplates = [{ input = '/a' }]",
+                             "[colors]\ntemplates = [{ input = '/a', output = '/b', x = 1 }]",
+                             "[colors]\ntemplates = ['/a']"}) {
+        EXPECT_FALSE(seaside::parse_config(text)) << text;
+    }
+}
+
 TEST_F(ConfigTest, ClipboardPersistenceDefaultsToTheClipboardOnly) {
     const auto defaults = seaside::parse_config("[clipboard]\n").value().clipboard;
     EXPECT_TRUE(defaults.persist);

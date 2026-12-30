@@ -83,8 +83,23 @@ struct Config {
         std::int32_t border_width = 2;
         std::uint32_t active_border_color = 0xbfbfbf;
         std::uint32_t inactive_border_color = 0x595959;
+        // Set by "colors:ROLE": the color comes from the wallpaper colors,
+        // and the fixed color above is the fallback.
+        std::optional<std::string> active_border_role;
+        std::optional<std::string> inactive_border_role;
         bool operator==(const Window &) const = default;
     } window;
+    struct Colors {
+        // Colors are taken from the wallpaper and written to files.
+        bool enabled = true;
+        struct Template {
+            std::string input;
+            std::string output;
+            bool operator==(const Template &) const = default;
+        };
+        std::vector<Template> templates;
+        bool operator==(const Colors &) const = default;
+    } colors;
     struct Appearance {
         ColorScheme color_scheme = ColorScheme::dark;
         bool operator==(const Appearance &) const = default;

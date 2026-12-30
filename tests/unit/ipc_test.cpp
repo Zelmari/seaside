@@ -1010,14 +1010,14 @@ TEST_F(IpcFixture, LockedSessionRefusesEveryMethodThatIsNotOnItsShortList) {
     server->set_locked(true);
     for (const auto method : ipc::method_names()) {
         const auto answer = ask(method);
-        const bool works =
-            method == "query.version" || method == "query.status" || method == "events.subscribe";
+        const bool works = method == "query.version" || method == "query.status" ||
+                           method == "query.colors" || method == "events.subscribe";
         EXPECT_EQ(answer["ok"], works) << method;
         if (!works) {
             EXPECT_EQ(answer["error"]["code"], "locked") << method;
         }
     }
-    EXPECT_EQ(calls, 2) << "Only the two allowed queries reached the session";
+    EXPECT_EQ(calls, 3) << "Only the three allowed queries reached the session";
     EXPECT_EQ(deferred, 0);
     EXPECT_EQ(automation, 0);
     EXPECT_EQ(exits, 0);

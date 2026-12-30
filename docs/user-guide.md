@@ -175,7 +175,87 @@ Set `[appearance].color_scheme` to `"dark"` or `"light"`. Dark is the default.
 Seaside publishes the preference through the Settings portal. Apps that offer
 their own appearance setting can override the session preference. Set
 `[window].active_border_color` and `inactive_border_color` to quoted
-`"#RRGGBB"` hex colors.
+`"#RRGGBB"` hex colors, or to a [color from the wallpaper](#colors-from-the-wallpaper).
+
+### Colors from the wallpaper
+
+Seaside picks a few colors from the wallpaper, works out a readable color
+scheme from them, and writes it to files that other apps can read. Nothing else
+has to be installed. They change when the wallpaper or `[appearance].color_scheme`
+changes, and are worked out once for each wallpaper, away from drawing the screen.
+
+| Name | What it is |
+|---|---|
+| `background`, `surface`, `surface_variant` | Backgrounds, from the darkest (light: lightest) up |
+| `foreground`, `foreground_muted` | Text. `foreground` has a contrast of at least 7:1 on `background`, `foreground_muted` and the accents at least 4.5:1. |
+| `accent`, `accent_variant` | The most striking color of the image, and a second one of another hue |
+| `on_accent` | Text on `accent` |
+| `color0` to `color15` | Terminal colors: black, red, green, yellow, blue, magenta, cyan, white, then the bright ones |
+| `accent_100` to `accent_900` | The hue of the accent, from light to dark, the same in both schemes |
+
+Use them for borders with `colors:NAME`:
+
+```toml
+[window]
+active_border_color = "colors:accent"
+inactive_border_color = "colors:surface_variant"
+```
+
+The files are in `~/.cache/seaside/colors/`, or `$XDG_CACHE_HOME/seaside/colors/`:
+
+| File | For |
+|---|---|
+| `colors.json` | Programs, bars and Quickshell. Has the active scheme in `colors`, both schemes in `dark` and `light`, and the main colors of the image in `extracted`. |
+| `colors.sh` | Shell scripts: `. ~/.cache/seaside/colors/colors.sh; echo "$accent"` |
+| `colors.css` | CSS variables such as `var(--seaside-accent)` |
+| `colors-gtk.css` | `@define-color accent ...;` for GTK, Waybar and wofi: `@import url("file:///home/sam/.cache/seaside/colors/colors-gtk.css");` |
+| `foot.ini`, `kitty.conf`, `alacritty.toml` | Terminals |
+
+Include the file in your terminal's config:
+
+```ini
+# ~/.config/foot/foot.ini
+[main]
+include=~/.cache/seaside/colors/foot.ini
+```
+
+```sh
+# ~/.config/kitty/kitty.conf
+include ~/.cache/seaside/colors/kitty.conf
+```
+
+```toml
+# ~/.config/alacritty/alacritty.toml
+[general]
+import = ["~/.cache/seaside/colors/alacritty.toml"]
+```
+
+`foot.ini` has both schemes, and foot 1.22 or newer switches between them with
+the color scheme. foot and kitty read the file when they start. kitty can reload open windows with
+`kill -SIGUSR1 $(pidof kitty)`, and alacritty reloads by itself.
+
+For any other app, write a template. Seaside fills it in after every change:
+
+```toml
+[colors]
+templates = [
+  { input = "/home/sam/.config/seaside/hyprlock.conf.in", output = "/home/sam/.config/hypr/colors.conf" },
+]
+```
+
+In the input, `{{accent}}` becomes `#rrggbb`, `{{accent.hex}}` becomes
+`rrggbb` and `{{accent.rgb}}` becomes `r, g, b`. `{{dark.accent}}` and
+`{{light.accent}}` pick a scheme, and `{{wallpaper}}` is the path of the image.
+
+A shell or a bar can also ask Seaside: `seasidectl colors` prints the same as
+`colors.json`, and `seasidectl events colors.changed` reports each change. See
+[`query.colors`](ipc.md#querycolors). Minnow can read `colors.sh` with
+`minnow.files`, and updates when it changes (see "Colors from the wallpaper" in
+Minnow's example configs). Quickshell can read `colors.json` with a `FileView`
+that watches it, or follow the `colors.changed` event on the socket.
+
+Set `[colors].enabled = false` to turn this off. `colors:NAME` borders then use
+the default border colors.
 
 ### Change the pointer
 

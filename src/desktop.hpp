@@ -1,6 +1,7 @@
 #ifndef SEASIDE_DESKTOP_HPP
 #define SEASIDE_DESKTOP_HPP
 
+#include "palette.hpp"
 #include "scene.hpp"
 #include "update_limiter.hpp"
 #include "window_manager.hpp"
@@ -34,6 +35,8 @@ class Desktop final {
     bool update_output(wlr_output *output, WindowRect bounds) noexcept;
     void set_primary_output(std::string_view id) noexcept;
     void apply_config(const Config &config) noexcept;
+    // Colors for "colors:NAME" settings. Null uses their fixed colors.
+    void set_palette(std::shared_ptr<const Palette> palette) noexcept;
     void on_projection(std::function<void()> notify) { projected_ = std::move(notify); }
     void on_attention(std::function<void(WindowId, WorkspaceId)> notify) {
         attention_ = std::move(notify);
@@ -79,6 +82,7 @@ class Desktop final {
     bool failed() const noexcept { return failed_; }
 
   private:
+    void apply_border_colors() noexcept;
     struct Output {
         std::string id;
         WindowRect work;
@@ -159,6 +163,9 @@ class Desktop final {
     std::function<void()> failure_;
     UpdateLimiter metadata_limiter_{[this](WindowId id) { publish_metadata(id); }};
     FullscreenAspect fullscreen_aspect_ = FullscreenAspect::preserve;
+    Config::Window border_;
+    ColorScheme color_scheme_ = ColorScheme::dark;
+    std::shared_ptr<const Palette> palette_;
     std::map<wlr_output *, Output> outputs_;
     std::map<WindowId, PresentedWindow> presented_;
     std::map<WorkspaceId, OpeningWindow> opening_;

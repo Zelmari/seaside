@@ -803,7 +803,7 @@ test('part12-open-with', python,
 )
 
 seaside = executable(
-  'seaside', ['src/session_entry.cpp', 'src/session_environment.cpp', 'src/session_control.cpp', 'src/session_browser.cpp', 'src/output_config.cpp', build_info],
+  'seaside', ['src/session_entry.cpp', 'src/palette.cpp', 'src/session_environment.cpp', 'src/session_control.cpp', 'src/session_browser.cpp', 'src/output_config.cpp', build_info],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm, systemd, pipewire, xkbcommon, xau, threads, nlohmann_json, gio_unix],
   link_with: [core, tty_foundation, config_foundation, capture_foundation, session_foundation,
@@ -1025,6 +1025,15 @@ appearance_tests = executable(
   include_directories: include_directories('src', 'tests/unit', 'tests/integration'),
   dependencies: [gtest, wlroots, wayland_server, pixman, libdrm, libpng, turbojpeg, libwebp],
   link_with: core, install: false,
+)
+palette_tests = executable(
+  'seaside-palette-tests', ['tests/unit/palette_test.cpp', 'src/palette.cpp'],
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, nlohmann_json, wayland_server, xkbcommon],
+  install: false,
+)
+test('part6-palette', palette_tests, suite: ['unit', 'part6'], timeout: 20,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '12.2b'},
 )
 test('part6-scene-appearance', appearance_tests, suite: ['integration', 'part6'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '2,8.1,12.2b'},
