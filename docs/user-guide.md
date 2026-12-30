@@ -428,6 +428,29 @@ The setting updates open windows when you save the file. Set it to `true`
 to restore app-drawn title bars. Seaside's focus border is controlled by
 `border_width`. Apps that draw a header as part of their content can keep it.
 
+### Paste after closing the app
+
+What you copy stays pasteable after you close the app you copied it from, as
+long as you have not copied something else since. On plain Wayland and X11, the
+copy goes away with its app. Seaside instead takes its own copy of the text,
+one image (PNG if the app offers it) and copied files each time you copy, and
+offers that once the app is gone. It does this for Wayland and X11 apps alike.
+
+The copy stays in memory only. Seaside leaves out copies that a password manager
+marks as private, as KeePassXC does, and an app that clears the clipboard
+clears it for good. A copy larger than `persist_max_mb` in total keeps only the
+types that fit.
+
+```toml
+[clipboard]
+persist = true          # Keep the clipboard (default)
+persist_primary = false # Also keep the middle-click selection
+persist_max_mb = 16     # Most a single copy may hold, from 1 to 1024
+```
+
+The primary selection, the text you select and paste with the middle mouse
+button, changes every time you select something. It is not kept by default.
+
 ### Keep a clipboard history
 
 Clipboard history is off by default. Press Super+V and choose **Turn on
@@ -816,7 +839,8 @@ asked for exclusive keyboard use.
 - **Clipboard.** Local Wayland clients running as your user, except
   [sandboxed apps](#sandboxed-apps), can read and replace clipboard and primary
   selections in the background. Use `wl-copy` and
-  `wl-paste` for command-line transfers. Seaside can
+  `wl-paste` for command-line transfers. Seaside keeps a copy
+  [after its app closes](#paste-after-closing-the-app) and can
   [keep a history](#keep-a-clipboard-history). A background X11 app can also
   exchange either selection with a Wayland app while your current window keeps
   keyboard focus. For example, text copied with `xclip -selection clipboard`
@@ -914,6 +938,36 @@ Seaside. For example, add Waybar's workspace buttons to
   is open, no workspace of the primary monitor counts as shown.
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks).
+
+### Alt+Tab in a shell
+
+A shell such as Minnow or Quickshell can draw its own window switcher. Bind
+Alt+Tab to a command of the shell instead of `cycle_focus_mru`, for Minnow:
+
+```toml
+"Alt+Tab" = "exec minnowctl call switcher"
+"Alt+Shift+Tab" = "exec minnowctl call switcher-back"
+```
+
+The shell decides what `switcher` and `switcher-back` do.
+
+- **Which windows, in which order.** [`query.windows`](ipc.md#querywindows)
+  lists every window with its workspace and monitor. Sort by `last_focused`,
+  highest first, to put the window you used last first. After that, a
+  [`window.focused`](ipc.md#windowfocused) event makes its window the most
+  recent one.
+- **Pictures.** Each row has an `identifier`, the window's ID in
+  `ext_foreign_toplevel_list_v1`. Capture it with
+  `ext_foreign_toplevel_image_capture_source_manager_v1` and
+  `ext_image_copy_capture_manager_v1`. This works for windows on hidden
+  workspaces too.
+- **Hold Alt, press Tab.** Open the switcher as a layer surface that takes the
+  keyboard. Seaside still runs the binding each time Tab is pressed while Alt is
+  held, so make the command move to the next window when the switcher is
+  already open. The switcher gets the release of Alt: focus the chosen window
+  then, with `action.window_focus` or the window list protocol. Alt may already
+  be up when the switcher gets the keyboard, so check the modifiers it gets
+  with the keyboard too.
 
 ### Blur behind bars and menus
 

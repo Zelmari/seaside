@@ -116,6 +116,23 @@ TEST_F(ConfigTest, ClipboardHistoryIsAnOnOffSetting) {
     EXPECT_FALSE(seaside::parse_config("[clipboard]\nsize = 5\n"));
 }
 
+TEST_F(ConfigTest, ClipboardPersistenceDefaultsToTheClipboardOnly) {
+    const auto defaults = seaside::parse_config("[clipboard]\n").value().clipboard;
+    EXPECT_TRUE(defaults.persist);
+    EXPECT_FALSE(defaults.persist_primary);
+    EXPECT_EQ(defaults.persist_max_mb, 16);
+    const auto set = seaside::parse_config("[clipboard]\npersist = false\npersist_primary = true\n"
+                                           "persist_max_mb = 64\n")
+                         .value()
+                         .clipboard;
+    EXPECT_FALSE(set.persist);
+    EXPECT_TRUE(set.persist_primary);
+    EXPECT_EQ(set.persist_max_mb, 64);
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\npersist = 1\n"));
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\npersist_max_mb = 0\n"));
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\npersist_max_mb = 2048\n"));
+}
+
 TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {
     using seaside::TearingMode;
     const struct {

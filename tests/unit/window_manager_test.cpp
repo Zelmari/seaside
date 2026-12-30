@@ -122,6 +122,30 @@ TEST(WindowManager, KeepsTenWorkspacesAndAdmitsAtMostTwoOutputs) {
     EXPECT_TRUE(manager.state().valid());
 }
 
+TEST(WindowManager, LastFocusedOrdersWindowsByKeyboardUse) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    const auto first = open_window(manager);
+    const auto second = open_window(manager);
+    const auto third = open_window(manager);
+    manager.record_seat_focus(first);
+    manager.record_seat_focus(third);
+    manager.record_seat_focus(second);
+    ASSERT_TRUE(manager.last_focused(first) && manager.last_focused(second) &&
+                manager.last_focused(third));
+    EXPECT_GT(*manager.last_focused(second), *manager.last_focused(third));
+    EXPECT_GT(*manager.last_focused(third), *manager.last_focused(first));
+    // A panel takes the keyboard, then the same window gets it back.
+    manager.record_seat_focus(std::nullopt);
+    const auto before = *manager.last_focused(second);
+    manager.record_seat_focus(second);
+    EXPECT_GT(*manager.last_focused(second), before);
+    // A window that maps again starts without a history.
+    ASSERT_TRUE(manager.unmap_window(first));
+    EXPECT_FALSE(manager.last_focused(first));
+    EXPECT_FALSE(manager.last_focused(9999));
+}
+
 TEST(WindowManager, TogglesPrimaryScratchpadAndRestoresFocusOnBothOutputs) {
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left, true));
