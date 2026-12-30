@@ -424,7 +424,7 @@ This reply is shortened to two methods and two events.
 
 ```json
 {"v":1,"id":15,"seq":57,"ok":true,"result":{
-  "version":"2.3.0",
+  "version":"2.4.0",
   "revision":"5ce98c9f4b1f0c5d3a7e2b8c6d9f0a1b2c3d4e5f",
   "protocol":1,
   "methods":["query.status","query.version"],
