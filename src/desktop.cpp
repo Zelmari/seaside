@@ -70,6 +70,44 @@ std::uint32_t resize_edges_toward(int dx, int dy, std::uint32_t available) noexc
     }
     return edges;
 }
+
+seaside_scene_animations scene_animations(const Config::Animations &animations) {
+    const auto duration = [&](std::optional<std::uint32_t> ms) {
+        return ms.value_or(animations.duration_ms);
+    };
+    seaside_scene_animations result{};
+    result.enabled = animations.enabled;
+    result.speed = animations.speed;
+    result.window_ms = duration(animations.window_ms);
+    result.layout_ms = duration(animations.layout_ms);
+    result.workspace_ms = duration(animations.workspace_ms);
+    switch (animations.curve) {
+    case AnimationCurve::linear:
+        result.curve = SEASIDE_ANIMATION_LINEAR;
+        break;
+    case AnimationCurve::ease_out_cubic:
+        result.curve = SEASIDE_ANIMATION_EASE_OUT_CUBIC;
+        break;
+    case AnimationCurve::ease_out_quint:
+        result.curve = SEASIDE_ANIMATION_EASE_OUT_QUINT;
+        break;
+    case AnimationCurve::ease_out_expo:
+        result.curve = SEASIDE_ANIMATION_EASE_OUT_EXPO;
+        break;
+    }
+    switch (animations.workspace) {
+    case WorkspaceAnimation::slide:
+        result.workspace = SEASIDE_WORKSPACE_SLIDE;
+        break;
+    case WorkspaceAnimation::slide_vertical:
+        result.workspace = SEASIDE_WORKSPACE_SLIDE_VERTICAL;
+        break;
+    case WorkspaceAnimation::fade:
+        result.workspace = SEASIDE_WORKSPACE_FADE;
+        break;
+    }
+    return result;
+}
 } // namespace
 
 Desktop::Desktop(Scene &scene, const Config &config)
@@ -80,6 +118,7 @@ Desktop::Desktop(Scene &scene, const Config &config)
                              config.window.inactive_border_color);
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
     scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
+    scene_.set_animations(scene_animations(config.animations));
     scene_.set_window_handler(on_window, this);
     scene_.set_layer_handler(
         [](void *self) { return static_cast<Desktop *>(self)->focused_output_handle(); },
@@ -267,6 +306,7 @@ void Desktop::apply_config(const Config &config) noexcept try {
                              config.window.inactive_border_color);
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
     scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
+    scene_.set_animations(scene_animations(config.animations));
     if (windows_.apply_layout_config(config)) {
         opening_.clear();
     }
@@ -404,6 +444,15 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
             record.work = work;
         }
     }
+    for (auto &[handle, record] : outputs_) {
+        const auto bounds = windows_.output_bounds(record.id);
+        const auto shown =
+            bounds ? windows_.state().output(record.id)->shown : std::optional<WorkspaceId>{};
+        if (shown && record.shown && *shown != *record.shown) {
+            scene_.begin_workspace_switch(to_scene(*bounds), *shown > *record.shown ? 1 : -1);
+        }
+        record.shown = shown;
+    }
     const WindowId focused = seat_focus_candidate();
     const auto *resized = windows_.state().window(resize);
     const auto *dragged =
@@ -430,6 +479,7 @@ void Desktop::project(WindowId resize, WindowId root, WindowId previous_focus) {
             place(state);
         }
     }
+    scene_.end_workspace_switch();
     update_keyboard_focus(layer_focus, focused);
     if (input_) {
         input_->refresh_pointer();
@@ -543,6 +593,8 @@ void Desktop::place_window(const WindowState &state, bool activated, const Windo
                 dragged && (dragged == &state || (fitted && view.tile_layout &&
                                                   state.home_workspace == dragged->home_workspace)),
             .unclipped_move = view.unclipped_move,
+            // The pointer moves or resizes windows without animation.
+            .instant = drag_ && drag_->started,
         });
     if (view.visible) {
         presented_[id] = {geometry, *workspace};

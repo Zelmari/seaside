@@ -80,6 +80,8 @@ class Desktop final {
         std::string id;
         WindowRect work;
         bool fullscreen = false;
+        // The workspace shown at the last projection, to see switches.
+        std::optional<WorkspaceId> shown{};
     };
     struct PointerPosition {
         double x, y;

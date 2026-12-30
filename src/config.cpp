@@ -670,7 +670,7 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
         v.keys(parsed,
                {"autostart", "wallpaper", "window", "appearance", "cursor", "applications",
                 "clipboard", "audio", "power", "workspaces", "monitors", "dwindle", "scrolling",
-                "input", "idle", "render", "night_light", "keybinds"},
+                "input", "idle", "render", "animations", "night_light", "keybinds"},
                "");
         if (auto *table = v.table(parsed, "autostart", "autostart")) {
             v.keys(*table, {"commands"}, "autostart");
@@ -863,6 +863,40 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
                     config.render.blur.strength = *strength;
                 v.integer(*blur, "passes", "render.blur.passes", config.render.blur.passes, 1, 4);
             }
+        }
+        if (auto *table = v.table(parsed, "animations", "animations")) {
+            auto &animations = config.animations;
+            v.keys(*table,
+                   {"enabled", "speed", "duration_ms", "window_ms", "layout_ms", "workspace_ms",
+                    "curve", "workspace"},
+                   "animations");
+            v.boolean(*table, "enabled", "animations.enabled", animations.enabled);
+            if (auto speed = v.number(table->get("speed"), "animations.speed", 0.1, 10))
+                animations.speed = *speed;
+            const auto milliseconds = [&](std::string_view key, std::string_view field,
+                                          std::optional<std::uint32_t> &target) {
+                if (!table->contains(key))
+                    return;
+                std::int32_t value = 0;
+                v.integer(*table, key, field, value, 0, 2000);
+                target = static_cast<std::uint32_t>(value);
+            };
+            std::optional<std::uint32_t> duration;
+            milliseconds("duration_ms", "animations.duration_ms", duration);
+            animations.duration_ms = duration.value_or(animations.duration_ms);
+            milliseconds("window_ms", "animations.window_ms", animations.window_ms);
+            milliseconds("layout_ms", "animations.layout_ms", animations.layout_ms);
+            milliseconds("workspace_ms", "animations.workspace_ms", animations.workspace_ms);
+            v.enumeration<AnimationCurve>(*table, "curve", "animations.curve", animations.curve,
+                                          {{"linear", AnimationCurve::linear},
+                                           {"ease-out-cubic", AnimationCurve::ease_out_cubic},
+                                           {"ease-out-quint", AnimationCurve::ease_out_quint},
+                                           {"ease-out-expo", AnimationCurve::ease_out_expo}});
+            v.enumeration<WorkspaceAnimation>(
+                *table, "workspace", "animations.workspace", animations.workspace,
+                {{"slide", WorkspaceAnimation::slide},
+                 {"slide-vertical", WorkspaceAnimation::slide_vertical},
+                 {"fade", WorkspaceAnimation::fade}});
         }
         if (auto *table = v.table(parsed, "night_light", "night_light")) {
             v.keys(*table, {"enabled", "temperature_kelvin"}, "night_light");

@@ -564,6 +564,39 @@ itself always show.
 
 A launcher or menu that asks for the keyboard shows with either setting.
 
+### Animations
+
+Seaside can animate windows, in the style of Hyprland and niri. Animations are
+off by default. Turn them on in your config:
+
+```toml
+[animations]
+enabled = true
+```
+
+- **What animates.** Windows fade and zoom in slightly when they open and out
+  when they close. Tiles glide to their new places when the layout changes, the
+  scrolling layout scrolls smoothly, and maximize, fullscreen and keyboard moves
+  or resizes of floating windows move smoothly too. Switching workspaces slides
+  the old one out and the new one in on that monitor.
+- **Speed.** `duration_ms` (180 by default) sets how long each animation takes,
+  and `speed` divides every duration, so `speed = 2.0` is twice as fast. Set
+  `window_ms`, `layout_ms` or `workspace_ms` for one kind only; 0 turns that kind
+  off. `curve` is `"ease-out-cubic"` (default), `"ease-out-quint"`,
+  `"ease-out-expo"` for the snappiest start, or `"linear"`.
+- **Workspace style.** `workspace = "slide"` (default) slides sideways,
+  `"slide-vertical"` up and down, and `"fade"` cross-fades.
+- **Nothing waits for it.** Focus, the layout and the pointer change at once.
+  A click lands where the window is going, not where it is drawn. A new change
+  starts from what is on screen, so animations never jump.
+- **What does not animate.** Dragging with the pointer, fullscreen games (they
+  ask for tearing or mark their content as a game), and the lock screen.
+- **What it costs.** Only while something moves. Seaside scales the window's
+  last frame during the animation instead of asking the app to redraw at every
+  size, and draws nothing extra when idle or with animations off.
+
+Saving the file applies changes at once. [Animation settings](config.example.toml)
+
 ## Control the session
 
 Run `seasidectl` in `foot` or another terminal launched inside the running

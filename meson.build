@@ -285,7 +285,7 @@ endif
 core = static_library(
   'seaside-core',
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
-   'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/lock_scene.cpp', 'src/popup_grab.cpp', layer_server,
+   'src/animation.cpp', 'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/lock_scene.cpp', 'src/popup_grab.cpp', layer_server,
    'src/background_effect.cpp', background_effect_server, display_protocols['ext-background-effect-v1'][1],
    'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'] + blur_gpu_sources,
   include_directories: include_directories('src'),
@@ -490,6 +490,15 @@ update_limiter_tests = executable(
 )
 test('part13-update-limiter', update_limiter_tests, suite: ['unit', 'part13'], timeout: 15,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '13', 'SEASIDE_REQUIREMENTS': '11'},
+)
+
+animation_tests = executable(
+  'seaside-animation-tests', ['tests/unit/animation_test.cpp', 'src/animation.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: gtest, install: false,
+)
+test('part5-animation', animation_tests, suite: ['unit', 'part5'], timeout: 15,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '5', 'SEASIDE_REQUIREMENTS': '4.5'},
 )
 
 window_manager_tests = executable(
