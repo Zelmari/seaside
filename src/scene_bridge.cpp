@@ -4479,6 +4479,16 @@ seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t i
     };
 }
 
+pid_t seaside_scene_window_pid(struct seaside_scene_bridge *scene, uint64_t id) {
+    struct scene_view *view = find_view(scene, id);
+    if (!view || !view->toplevel->base->client) {
+        return 0;
+    }
+    pid_t pid = 0;
+    wl_client_get_credentials(view->toplevel->base->client->client, &pid, nullptr, nullptr);
+    return pid;
+}
+
 void seaside_scene_publish_window_text(struct seaside_scene_bridge *scene, uint64_t id) {
     if (struct scene_view *view = find_view(scene, id)) {
         seaside_window_capture_update_text(view->capture);

@@ -495,6 +495,10 @@ seaside_scene_window_metadata Scene::window_metadata(std::uint64_t id) noexcept 
     return seaside_scene_get_window_metadata(bridge_.get(), id);
 }
 
+pid_t Scene::window_pid(std::uint64_t id) noexcept {
+    return seaside_scene_window_pid(bridge_.get(), id);
+}
+
 bool Scene::window_at(double x, double y, seaside_scene_target &target) noexcept {
     return seaside_scene_window_at(bridge_.get(), x, y, &target);
 }

@@ -207,11 +207,12 @@ while True:
 A lock screen hides the desktop. From that moment until it is unlocked, the
 socket gives away nothing about your windows and changes nothing:
 
-- These methods still work: `query.status`, `query.version` and
-  `events.subscribe`. Every other one fails with `locked`, also `action.exit`.
+- These methods still work: `query.status`, `query.version`, `query.colors`
+  and `events.subscribe`. Every other one fails with `locked`, also `action.exit`.
 - These events are still sent: `session.lock_changed`, `settings.changed`,
   `settings.effective_changed`, `config.error`, `config.recovered`,
-  `integration.failed` and `integration.recovered`. All others wait.
+  `integration.failed`, `integration.recovered` and `colors.changed`. All
+  others wait.
 - When the session is unlocked, `session.lock_changed` comes first. Then come
   the events for what has changed behind the lock. A window that asked for
   attention shows that in `window.changed` only. There is no `window.attention` for it.
@@ -308,8 +309,8 @@ make decisions from them, unless this page lists their values.
 
 Queries read the state and change nothing. They work from the moment the socket
 exists until the session has ended. While the session is
-[locked](#while-the-session-is-locked), only `query.status` and `query.version`
-do.
+[locked](#while-the-session-is-locked), only `query.status`, `query.version`
+and `query.colors` do.
 
 ### `query.status`
 
@@ -532,6 +533,46 @@ for each configured file type, with the type as the key. Each has these fields:
       "effective":"org.gnome.Evince.desktop","message":null}}}}}
 ```
 
+### `query.colors`
+
+Reads the colors that Seaside took from the wallpaper. They are the same as in
+`colors.json` in `directory`. See
+[Colors from the wallpaper](user-guide.md#colors-from-the-wallpaper).
+
+No parameters. Command: `seasidectl colors`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `enabled` | boolean | Whether `[colors].enabled` is on. If not, the colors are null. |
+| `directory` | string | The folder with the generated files |
+| `version` | integer | Version of this layout, always `1` |
+| `wallpaper` | string or null | The wallpaper the colors come from. Null for the bundled one. |
+| `scheme` | string or null | `dark` or `light`, from `[appearance].color_scheme` |
+| `colors` | object or null | Each name, such as `accent`, with its `#rrggbb` color in this scheme |
+| `dark` | object or null | The same names, always for a dark scheme |
+| `light` | object or null | The same names, always for a light scheme |
+| `extracted` | array | The main colors of the image, most common first |
+| `extracted[].color` | string | `#rrggbb` |
+| `extracted[].weight` | number | Its share of the image, from 0 to 1 |
+
+The names are `background`, `surface`, `surface_variant`, `foreground`,
+`foreground_muted`, `accent`, `accent_variant`, `on_accent`, the terminal
+colors `color0` to `color15`, and `accent_100` to `accent_900`, from light to
+dark.
+
+```json
+{"v":1,"id":12,"method":"query.colors","params":{}}
+```
+
+```json
+{"v":1,"id":12,"seq":57,"ok":true,"result":{
+  "enabled":true,"directory":"/home/sam/.cache/seaside/colors","version":1,
+  "wallpaper":"/home/sam/Pictures/beach.jpg","scheme":"dark",
+  "colors":{"background":"#170d05","foreground":"#eee6e0","accent":"#d9821e","...":"..."},
+  "dark":{"background":"#170d05","...":"..."},"light":{"background":"#fdf5ee","...":"..."},
+  "extracted":[{"color":"#348d7b","weight":0.261},{"color":"#d9821e","weight":0.162}]}}
+```
+
 ### `query.bindings`
 
 Lists the active keyboard and mouse shortcuts.
@@ -669,12 +710,19 @@ No parameters. Command: `seasidectl windows`
 | `windows[].pinned` | boolean | Whether it stays visible on every workspace of its monitor |
 | `windows[].always_on_top` | boolean | Whether it stays above other windows |
 | `windows[].attention` | boolean | Whether the app asked for attention and you have not looked yet |
+| `windows[].last_focused` | integer or null | When the window last had the keyboard. A higher number means more recently. Null if it has not had the keyboard since it was mapped. |
 
 `sandbox` has two fields: `engine`, such as `org.flatpak`, and `app_id`, the
 name the sandbox knows the app by. The sandbox sets them, so the app cannot fake
 them, unlike the `app_id` of the window. A null `sandbox` does not prove that an
 app is not sandboxed. A sandboxed app that connects over X11 is not recognised,
 for example.
+
+Sort by `last_focused`, highest first, for the order of a window switcher such
+as Alt+Tab. The numbers only compare with each other. After a
+[`window.focused`](#windowfocused) event, the window it names is the most
+recent one: no `window.changed` event is sent for this field. See
+[Alt+Tab in a shell](user-guide.md#alttab-in-a-shell).
 
 ```json
 {"v":1,"id":7,"method":"query.windows","params":{}}
@@ -697,7 +745,8 @@ for example.
   "maximized":false,
   "pinned":false,
   "always_on_top":false,
-  "attention":false}]}}
+  "attention":false,
+  "last_focused":41}]}}
 ```
 
 ### `query.window_icon`
@@ -1835,7 +1884,8 @@ The same window can appear and disappear several times.
   "maximized":false,
   "pinned":false,
   "always_on_top":false,
-  "attention":false}}
+  "attention":false,
+  "last_focused":null}}
 ```
 
 ### `window.unmapped`
@@ -2103,4 +2153,22 @@ A service is available again after an `integration.failed`.
 
 ```json
 {"v":1,"event":"integration.recovered","seq":72,"data":{"name":"pipewire"}}
+```
+
+### `colors.changed`
+
+The colors from the wallpaper have changed, because the wallpaper, the color
+scheme or `[colors]` changed. The files in `directory` are rewritten shortly
+after.
+
+| Field | Type | Meaning |
+|---|---|---|
+| all | | The whole result of [`query.colors`](#querycolors) |
+
+```json
+{"v":1,"event":"colors.changed","seq":73,"data":{
+  "enabled":true,"directory":"/home/sam/.cache/seaside/colors","version":1,
+  "wallpaper":"/home/sam/Pictures/beach.jpg","scheme":"dark",
+  "colors":{"accent":"#d9821e","...":"..."},"dark":{"...":"..."},"light":{"...":"..."},
+  "extracted":[{"color":"#348d7b","weight":0.261}]}}
 ```

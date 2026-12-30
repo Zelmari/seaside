@@ -549,7 +549,8 @@ bridge_version = run_command(bridge_program, '-version', check: false)
 bridge_patches = files('packaging/xwayland-bridge/data-control.patch',
   'packaging/xwayland-bridge/tearing-control.patch', 'packaging/xwayland-bridge/background-input.patch',
   'packaging/xwayland-bridge/active-window.patch',
-  'packaging/xwayland-bridge/unparented-popups.patch')
+  'packaging/xwayland-bridge/unparented-popups.patch',
+  'packaging/xwayland-bridge/selection-owner.patch')
 # Track each input so Meson rechecks even a user-supplied helper when a patch changes.
 patch_hashes = []
 foreach patch : bridge_patches
@@ -573,8 +574,8 @@ bridge_paths = configure_file(output: 'bridge_paths.hpp', configuration: bridge_
 
 session_foundation = static_library(
   'seaside-session-foundation',
-  ['src/deadline.cpp', 'src/file_limit.cpp', 'src/media_playback.cpp', 'src/service_retry.cpp', 'src/session_activation.cpp',
-   'src/session_bus.cpp', 'src/session_pipewire.cpp',
+  ['src/deadline.cpp', 'src/file_limit.cpp', 'src/idle_policy.cpp', 'src/media_playback.cpp', 'src/service_retry.cpp', 'src/session_activation.cpp',
+   'src/session_bus.cpp', 'src/session_idle.cpp', 'src/session_pipewire.cpp',
    'src/session_portal.cpp', 'src/session_preferences.cpp', 'src/session_services.cpp', 'src/session_systemd.cpp',
    'src/session_commands.cpp', 'src/startup_gate.cpp', 'src/satellite.cpp', bridge_paths],
   include_directories: include_directories('src'),
@@ -734,7 +735,8 @@ test('part6-cli', python, args: [files('tests/integration/test_seasidectl.py'), 
 )
 
 idle_foundation = static_library(
-  'seaside-idle-foundation', 'src/idle_power.cpp',
+  'seaside-idle-foundation', ['src/idle_power.cpp', 'src/gamepad_activity.cpp',
+    'src/selection_keeper.cpp'],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server], install: false,
 )
@@ -746,8 +748,26 @@ idle_tests = executable(
   dependencies: [gtest, wlroots, wayland_server, wayland_client],
   link_with: [idle_foundation, core], install: false,
 )
+idle_policy_tests = executable(
+  'seaside-part9-idle-policy-tests', 'tests/unit/idle_policy_test.cpp',
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, systemd, wlroots, wayland_server, threads],
+  link_with: [session_foundation, idle_foundation], install: false,
+)
+test('part9-idle-policy', idle_policy_tests, suite: ['unit', 'part9'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '7.4,12.2b'},
+)
 test('part9-idle-power', idle_tests, suite: ['unit', 'part9'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '7.4,11,12.2b'},
+)
+selection_keeper_tests = executable(
+  'seaside-selection-keeper-tests', 'tests/unit/selection_keeper_test.cpp',
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, wlroots, wayland_server],
+  link_with: [idle_foundation], install: false,
+)
+test('part12-selection-keeper', selection_keeper_tests, suite: ['unit', 'part12'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '12'},
 )
 
 trace_foundation = static_library(
@@ -795,7 +815,7 @@ test('part12-open-with', python,
 )
 
 seaside = executable(
-  'seaside', ['src/session_entry.cpp', 'src/session_environment.cpp', 'src/session_control.cpp', 'src/session_browser.cpp', 'src/output_config.cpp', build_info],
+  'seaside', ['src/session_entry.cpp', 'src/palette.cpp', 'src/session_environment.cpp', 'src/session_control.cpp', 'src/session_browser.cpp', 'src/output_config.cpp', build_info],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, libdrm, systemd, pipewire, xkbcommon, xau, threads, nlohmann_json, gio_unix],
   link_with: [core, tty_foundation, config_foundation, capture_foundation, session_foundation,
@@ -1017,6 +1037,15 @@ appearance_tests = executable(
   include_directories: include_directories('src', 'tests/unit', 'tests/integration'),
   dependencies: [gtest, wlroots, wayland_server, pixman, libdrm, libpng, turbojpeg, libwebp],
   link_with: core, install: false,
+)
+palette_tests = executable(
+  'seaside-palette-tests', ['tests/unit/palette_test.cpp', 'src/palette.cpp'],
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, nlohmann_json, wayland_server, xkbcommon],
+  install: false,
+)
+test('part6-palette', palette_tests, suite: ['unit', 'part6'], timeout: 20,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '12.2b'},
 )
 test('part6-scene-appearance', appearance_tests, suite: ['integration', 'part6'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '2,8.1,12.2b'},

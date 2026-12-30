@@ -1,0 +1,15 @@
+diff --git a/src/server/selection.rs b/src/server/selection.rs
+--- a/src/server/selection.rs
++++ b/src/server/selection.rs
+@@ -181,6 +181,11 @@
+                         data.write_to(&mime, fd);
+                     }
+                 }
++            } else if matches!(source.inner, SelectionSource::Control { .. }) {
++                // The X11 owner is gone. Withdraw its offer rather than leave one
++                // that sends nothing, so the compositor may keep a copy of it.
++                state.source = None;
++                return;
+             }
+             if !source_events.cancelled.contains(&id) {
+                 return;
