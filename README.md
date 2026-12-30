@@ -1,9 +1,9 @@
 # Seaside
 
 A tiling-first Wayland compositor for Linux. Seaside starts from a text
-console and gives you tiling or floating windows, workspaces, a scrolling
-layout, live TOML configuration, and a command-line control client,
-`seasidectl`.
+console and gives you tiling or floating windows, workspaces on every
+monitor, a scrolling layout, optional animations, live TOML configuration, and
+a command-line control client, `seasidectl`.
 
 ![Seaside with Neovim, btop and terminals tiled on one workspace](docs/assets/hero.png)
 
@@ -33,15 +33,22 @@ checksums. [What the installer does, manual install and uninstall](docs/user-gui
 
 ## Features
 
+The recordings below have animations turned on. They are off by default:
+turn them on with `enabled = true` in `[animations]`, and make them faster or
+slower with `speed` or `duration_ms`.
+[Animations](docs/user-guide.md#animations)
+
 **Tiling that stays out of the way.** New windows split the focused tile
-(dwindle). Move focus and windows with the arrow keys, and maximize or close
-them from the keyboard.
+(dwindle). Move focus and windows with the arrow keys, resize them with
+**Super+Ctrl+arrow keys**, and maximize or close them from the keyboard.
 
 ![Opening, moving and closing tiled terminals](docs/assets/tiling.gif)
 
-**Workspaces.** Ten of them, switched with **Super+1…0** and shared out
-between your monitors. Send the focused
-window to another workspace with **Super+Shift+number**.
+**Workspaces on every monitor.** Each monitor has its own ten, switched with
+**Super+1…0**. Send the focused window to another workspace with
+**Super+Shift+number**. **Super+comma** and **Super+period** move to the
+previous or next monitor, and with **Shift** the window comes along.
+[Workspaces on several monitors](docs/user-guide.md#workspaces-on-several-monitors)
 
 ![Switching workspaces and moving a window between them](docs/assets/workspaces.gif)
 
@@ -56,6 +63,17 @@ endless row of columns instead of splitting the screen.
 
 ![The scrolling layout moving focus across columns](docs/assets/scrolling.gif)
 
+**Animations, fast and optional.** Windows fade in and out, tiles glide to
+their new places, and workspaces slide. They take 180 ms by default, nothing
+waits for them, and fullscreen games are never animated. The speed, the curve
+and the workspace style are yours to choose, or leave them off.
+
+**Colors from your wallpaper.** Seaside picks a color scheme from the
+wallpaper, with readable text and terminal colors, in dark and light versions.
+Use it for window borders, include the generated files in foot, kitty or
+alacritty, or read it from Minnow, Quickshell and scripts.
+[Colors from the wallpaper](docs/user-guide.md#colors-from-the-wallpaper)
+
 **And also:**
 
 - Live configuration: save `~/.config/seaside/config.toml` and changes apply
@@ -65,7 +83,11 @@ endless row of columns instead of splitting the screen.
   screenshots.
 - An application launcher (Wofi) on **Super+Space**, and region or whole-monitor
   screenshots on **Super+S** and **Super+Shift+S**.
-- An optional clipboard history on **Super+V**, kept in memory only.
+- What you copy stays pasteable after the app you copied it from closes, and
+  an optional clipboard history on **Super+V** is kept in memory only.
+- Videos, games and game controllers keep the displays on, also when the app
+  does not ask for it.
+- Rounded window corners, with borders that follow the curve.
 - X11 apps through Xwayland, screen sharing and screenshots through the
   desktop portals, and media keys through PipeWire and MPRIS.
 - Low-latency input, tearing for fullscreen games, adaptive sync, night light,
@@ -75,9 +97,10 @@ endless row of columns instead of splitting the screen.
   while your own keyboard and mouse stay with you.
 - Its own cursor set, drawn sharply at every display scale, or any XCursor
   theme you prefer.
-- Works with your own Wayland panel, taskbar, workspace buttons, launcher,
-  notifications, lock screen and idle tools such as `swaylock` and `swayidle`,
-  or none at all.
+- Works with your own Wayland panel, taskbar, workspace buttons, Alt+Tab
+  switcher, launcher, notifications, lock screen and idle tools such as
+  `swaylock` and `swayidle`, or none at all. Shells such as Minnow and
+  Quickshell get window lists, thumbnails and the most recently used order.
 
 ![The Wofi launcher over tiled windows](docs/assets/launcher.png)
 
@@ -93,8 +116,11 @@ Windows key.
 | Super+Q | Close the focused window |
 | Super+arrow keys | Move focus |
 | Super+Shift+arrow keys | Move the focused window |
-| Super+1…9, 0 | Switch workspace |
+| Super+Ctrl+arrow keys | Resize the focused window |
+| Super+1…9, 0 | Switch workspace on the focused monitor |
 | Super+Shift+1…9, 0 | Move the focused window to a workspace |
+| Super+comma / Super+period | Focus the previous / next monitor |
+| Super+Shift+comma / period | Move the focused window to the previous / next monitor |
 | Super+D | Toggle tiling or floating for the focused window |
 | Super+F / Super+Shift+F | Maximize / fullscreen |
 | Super+P | Pin the focused window to every workspace |
@@ -126,7 +152,13 @@ layout = "dwindle"          # or "scrolling"
 gaps_outer = 16
 gaps_inner = 8
 border_width = 2
+corner_radius = 10          # 0 keeps corners square
+active_border_color = "colors:accent"  # a color from the wallpaper
 titlebars = true
+
+[animations]
+enabled = true              # off by default
+speed = 1.5                 # higher is faster
 
 [render.blur]
 enabled = true
