@@ -142,6 +142,8 @@ IpcAction decode_ipc_action(std::string_view method, const IpcJson &params) {
         {"action.cycle_focus_mru", ActionKind::cycle_focus_mru},
         {"action.workspace_select", ActionKind::workspace},
         {"action.window_to_workspace", ActionKind::move_to_workspace},
+        {"action.output_focus", ActionKind::focus_monitor},
+        {"action.window_to_output", ActionKind::move_to_monitor},
         {"action.scratchpad_toggle", ActionKind::toggle_scratchpad},
         {"action.window_to_scratchpad", ActionKind::move_to_scratchpad},
         {"action.window_toggle_tiling", ActionKind::toggle_window_tiling},
@@ -181,6 +183,9 @@ IpcAction decode_ipc_action(std::string_view method, const IpcJson &params) {
     if (params.contains("workspace_id")) {
         request.action.argument = params.at("workspace_id").get<WorkspaceId>();
     }
+    if (params.contains("output_id")) {
+        request.action.text = params.at("output_id").get<std::string>();
+    }
     if (request.action.kind == ActionKind::resize_window) {
         request.action.argument = params.value("delta", 32);
     }
@@ -188,7 +193,10 @@ IpcAction decode_ipc_action(std::string_view method, const IpcJson &params) {
 }
 
 IpcJson ipc_workspace_reference(std::optional<WorkspaceId> workspace, IpcJson data) {
-    data["workspace_id"] = workspace == scratchpad_workspace ? Json(nullptr) : nullable(workspace);
+    // The number within its monitor. The monitor is in output_id.
+    data["workspace_id"] = workspace == scratchpad_workspace
+                               ? Json(nullptr)
+                               : nullable(workspace.transform(workspace_number));
     if (workspace == scratchpad_workspace) {
         data["workspace_name"] = scratchpad_name;
     }
@@ -225,7 +233,7 @@ IpcJson SessionControl::workspaces() const {
     auto result = Json::array();
     for (const auto &[id, workspace] : desktop.state().workspaces()) {
         const auto state = workspace_state(id);
-        result.push_back({{"id", id},
+        result.push_back({{"id", workspace_number(id)},
                           {"owner_output_id", nullable(state.owner)},
                           {"output_id", nullable(state.output)},
                           {"visible", state.visible},
@@ -617,8 +625,9 @@ void SessionControl::publish(IpcServer &ipc) {
         auto [previous, inserted] = published_workspaces_.try_emplace(id, next);
         if (inserted || previous->second != next) {
             ipc.event("workspace.changed",
-                      ipc_workspace_reference(
-                          id, {{"output_id", nullable(next.output)}, {"visible", next.visible}}));
+                      ipc_workspace_reference(id, {{"output_id", nullable(next.output)},
+                                                   {"owner_output_id", nullable(next.owner)},
+                                                   {"visible", next.visible}}));
             previous->second = next;
         }
     };

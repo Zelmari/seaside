@@ -984,6 +984,22 @@ bool hit(seaside::Scene &scene, WindowRect geometry, WindowId id) {
            target.surface == scene.window_surface(id) && target.sx == 3.0 && target.sy == 3.0;
 }
 
+Action monitor_action(ActionKind kind, std::int64_t step) {
+    Action result{};
+    result.kind = kind;
+    result.argument = step;
+    return result;
+}
+
+// The workspace number on a named monitor, as IPC and bars ask for it.
+Action workspace_on(ActionKind kind, std::int64_t number, std::string output) {
+    Action result{};
+    result.kind = kind;
+    result.argument = number;
+    result.text = std::move(output);
+    return result;
+}
+
 Action action(ActionKind kind, std::int64_t argument = 0) {
     Action result{};
     result.kind = kind;
@@ -1069,8 +1085,10 @@ bool run_workspace_launch(const Fixture &fixture) {
     REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
     REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", {160, 0, 160, 90}));
     const auto &windows = desktop.windows();
-    REQUIRE(windows.workspace_visible(1) && windows.workspace_visible(6));
-    REQUIRE(!windows.workspace_visible(2) && !windows.workspace_visible(8));
+    const auto right_1 = *windows.workspace_on("right", 1);
+    const auto right_3 = *windows.workspace_on("right", 3);
+    REQUIRE(windows.workspace_visible(1) && windows.workspace_visible(right_1));
+    REQUIRE(!windows.workspace_visible(2) && !windows.workspace_visible(right_3));
 
     Connection connection(fixture.display);
     Client foreground;
@@ -1139,22 +1157,22 @@ bool run_workspace_launch(const Fixture &fixture) {
     REQUIRE(windows.is_descendant(child, window));
     REQUIRE(windows.state().window(child)->home_workspace == 2);
     REQUIRE(!windows.view(child).visible && desktop.keyboard_window() == foreground_id);
-    const auto denied = desktop.move_background_window(child, 6);
+    const auto denied = desktop.move_background_window(child, right_1);
     REQUIRE(!denied && denied.error() == seaside::DesktopActionError::invalid_state);
-    REQUIRE(desktop.move_background_window(child, 8).value_or(false));
-    REQUIRE(windows.state().window(window)->home_workspace == 8);
-    REQUIRE(windows.state().window(child)->home_workspace == 8);
+    REQUIRE(desktop.move_background_window(child, right_3).value_or(false));
+    REQUIRE(windows.state().window(window)->home_workspace == right_3);
+    REQUIRE(windows.state().window(child)->home_workspace == right_3);
     REQUIRE(desktop.keyboard_window() == foreground_id);
 
     Popup hidden_popup;
     REQUIRE(connection.open_popup(app, hidden_popup));
     REQUIRE(desktop.keyboard_window() == foreground_id);
-    REQUIRE(desktop.action(action(ActionKind::workspace, 8)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 3, "right")));
     REQUIRE(windows.view(window).visible && windows.view(child).visible);
     Popup visible_popup;
     REQUIRE(!connection.open_popup(app, visible_popup) && visible_popup.dismissed);
-    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
-    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "right")));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "left")));
     REQUIRE(desktop.keyboard_window() == foreground_id);
 
     wl_surface_attach(app.surface, nullptr, 0, 0);
@@ -1164,7 +1182,7 @@ bool run_workspace_launch(const Fixture &fixture) {
     wl_surface_commit(app.surface);
     REQUIRE(connection.wait(app, [&] { return app.configures > earlier_configure; }));
     REQUIRE(connection.attach(app, ordinary_width, ordinary_height));
-    REQUIRE(windows.state().window(window)->home_workspace == 8);
+    REQUIRE(windows.state().window(window)->home_workspace == right_3);
     REQUIRE(!windows.view(window).visible && desktop.keyboard_window() == foreground_id);
 
     auto late_result = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
@@ -1435,11 +1453,17 @@ bool run_workspace_topology(const Fixture &fixture) {
                                   output_bounds.height};
     REQUIRE(desktop.add_output(part3_output_handle(left.get()), "left", output_bounds));
     REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", right_bounds));
-    REQUIRE(windows.state().workspaces().size() == seaside::workspace_count);
+    // Each monitor has its own ten, and Super+N counts on the focused one.
+    REQUIRE(windows.state().workspaces().size() == seaside::workspace_count * 2);
+    const auto right_8 = *windows.workspace_on("right", 8);
     REQUIRE(windows.state().output("left")->shown == 1);
-    REQUIRE(windows.state().output("right")->shown == 6);
-    REQUIRE(desktop.dispatch(action(ActionKind::workspace, 8)).value_or(false));
+    REQUIRE(windows.state().output("right")->shown == windows.workspace_on("right", 1));
+    REQUIRE(!desktop.dispatch(action(ActionKind::workspace, 1)).value_or(true));
+    REQUIRE(desktop.dispatch(monitor_action(ActionKind::focus_monitor, 1)).value_or(false));
     REQUIRE(windows.focused_output() == "right");
+    REQUIRE(desktop.dispatch(action(ActionKind::workspace, 8)).value_or(false));
+    REQUIRE(windows.focused_workspace() == right_8);
+    REQUIRE(windows.state().output("left")->shown == 1);
     Connection connection(fixture.display);
     Client client;
     REQUIRE(connection.connect(client) && connection.open(client));
@@ -1448,27 +1472,45 @@ bool run_workspace_topology(const Fixture &fixture) {
     REQUIRE(window);
     REQUIRE(windows.view(*window).geometry.x >= right_bounds.x);
 
+    // Without its monitor, the window waits on the left one's workspace 8.
     desktop.remove_output(part3_output_handle(right.get()));
     right.reset();
-    REQUIRE(windows.workspace_output(8) == "left");
-    REQUIRE(windows.workspace_owner(8) == "left");
-    REQUIRE(windows.focused_workspace() == 8);
+    REQUIRE(!windows.workspace_output(right_8));
+    REQUIRE(windows.workspace_owner(right_8) == "right");
+    REQUIRE(windows.state().window(*window)->home_workspace == 8);
+    REQUIRE(windows.focused_workspace() == 1);
     REQUIRE(windows.focused_output() == "left");
+    REQUIRE(desktop.dispatch(action(ActionKind::workspace, 8)).value_or(false));
     REQUIRE(desktop.keyboard_window() == window);
+    REQUIRE(windows.view(*window).geometry.x < right_bounds.x);
 
+    // And goes back with it.
     right = fixture.output();
     REQUIRE(right);
     REQUIRE(desktop.add_output(part3_output_handle(right.get()), "right", right_bounds));
-    REQUIRE(windows.workspace_output(8) == "right");
-    REQUIRE(windows.state().output("left")->shown == 1);
-    REQUIRE(windows.focused_workspace() == 8);
-    REQUIRE(windows.focused_output() == "right");
-    REQUIRE(windows.view(*window).geometry.x >= right_bounds.x);
-    desktop.set_primary_output("right");
-    REQUIRE(windows.state().output("right")->shown == 1);
+    REQUIRE(windows.workspace_output(right_8) == "right");
+    REQUIRE(windows.state().window(*window)->home_workspace == right_8);
+    REQUIRE(windows.state().output("right")->shown == right_8);
     REQUIRE(windows.state().output("left")->shown == 8);
+    // The keyboard stays with the window it was typing into.
+    REQUIRE(windows.focused_output() == "right");
+    REQUIRE(desktop.keyboard_window() == window);
+    REQUIRE(windows.view(*window).geometry.x >= right_bounds.x);
+    REQUIRE(desktop.dispatch(monitor_action(ActionKind::focus_monitor, -1)).value_or(false));
+    REQUIRE(windows.focused_output() == "left" && !desktop.keyboard_window());
+    REQUIRE(desktop.dispatch(monitor_action(ActionKind::focus_monitor, 1)).value_or(false));
+    REQUIRE(windows.focused_output() == "right");
+    REQUIRE(desktop.keyboard_window() == window);
+    // The primary changes nothing that is shown.
+    desktop.set_primary_output("right");
+    REQUIRE(windows.state().output("right")->shown == right_8);
+    REQUIRE(windows.state().output("left")->shown == 8);
+    REQUIRE(windows.focused_output() == "right");
+    REQUIRE(desktop.keyboard_window() == window);
+    // Super+Shift+Comma takes the window over to the left monitor.
+    REQUIRE(desktop.dispatch(monitor_action(ActionKind::move_to_monitor, 1)).value_or(false));
+    REQUIRE(windows.state().window(*window)->home_workspace == 8);
     REQUIRE(windows.focused_output() == "left");
-    REQUIRE(windows.focused_workspace() == 8);
     REQUIRE(desktop.keyboard_window() == window);
     REQUIRE(windows.view(*window).geometry.x < right_bounds.x);
     REQUIRE(hit(fixture.scene, windows.view(*window).geometry, *window));
@@ -1610,7 +1652,7 @@ bool run_edge_drag(const Fixture &fixture) {
     REQUIRE(fixture.scene.window_at(190, 45, preview) && preview.id == tiled);
 
     desktop.button(0, BTN_LEFT, false, super, 185, 45);
-    REQUIRE(windows.state().window(tiled)->home_workspace == 6);
+    REQUIRE(windows.state().window(tiled)->home_workspace == windows.workspace_on("right", 1));
     REQUIRE(windows.focused_window() == tiled && windows.focused_output() == "right");
     REQUIRE(windows.view(tiled).tile_layout && windows.view(tiled).geometry == right_bounds);
     REQUIRE(wait_tiled(connection, client, 160, 90));
@@ -1632,7 +1674,7 @@ bool run_edge_drag(const Fixture &fixture) {
     REQUIRE(wait_pixel(connection, client, left.get(), 120, 45, 0));
     REQUIRE(wait_pixel(connection, client, right.get(), 150, 45, red));
     desktop.button(0, BTN_LEFT, false, super, 145, 45);
-    REQUIRE(windows.state().window(tiled)->home_workspace == 6);
+    REQUIRE(windows.state().window(tiled)->home_workspace == windows.workspace_on("right", 1));
     REQUIRE(windows.view(tiled).tile_layout && windows.view(tiled).geometry == right_bounds);
     REQUIRE(desktop.update_output(part3_output_handle(left.get()), right_bounds));
     REQUIRE(desktop.update_output(part3_output_handle(right.get()), output_bounds));
@@ -2067,7 +2109,7 @@ bool run_remote_workspace_during_opening(const Fixture &fixture, seaside::Config
     monitor.rotation = 90;
     desktop.apply_config(config);
     REQUIRE(desktop.keyboard_window() == old && deadline.timers.size() == 1);
-    REQUIRE(desktop.dispatch(action(ActionKind::workspace, 7)).value_or(false));
+    REQUIRE(desktop.dispatch(workspace_on(ActionKind::workspace, 2, "right")).value_or(false));
     REQUIRE(!desktop.keyboard_window() && deadline.timers.size() == 1 && deadline.arms == 1);
     seaside_scene_target hit{};
     REQUIRE(fixture.scene.window_at(110, 45, hit) && hit.id == old);
@@ -2592,7 +2634,7 @@ bool run_cross_output_cycle(const Fixture &fixture) {
     REQUIRE(remote.keys == remote_keys + 1 && first.keys == first_keys);
     REQUIRE(first.pointer_surface == first.surface && !remote.pointer_surface);
     REQUIRE(windows.state().output("left")->shown == 1);
-    REQUIRE(windows.state().output("right")->shown == 6);
+    REQUIRE(windows.state().output("right")->shown == windows.workspace_on("right", 1));
 
     seat.key_state(KEY_LEFTALT, true);
     seat.key(KEY_TAB);
@@ -2606,7 +2648,9 @@ bool run_cross_output_cycle(const Fixture &fixture) {
     const auto second_keys = second.keys;
     seat.key(KEY_B);
     REQUIRE(connection.roundtrip(second) && second.keys == second_keys + 1);
-    REQUIRE(windows.state().output("left")->shown == 1 && !windows.view(*c).visible);
+    // The window of the unplugged monitor waits on the same number here.
+    REQUIRE(windows.state().output("left")->shown == 1 && windows.view(*c).visible);
+    REQUIRE(windows.state().window(*c)->home_workspace == 1);
     REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
     desktop.remove_output(left_output);
     return true;
@@ -2640,6 +2684,10 @@ bool run_scratchpad(const Fixture &fixture) {
         seat.key(KEY_GRAVE);
         seat.key_state(KEY_LEFTMETA, false);
     };
+    // The scratchpad opens on the focused monitor.
+    const auto normal_box = windows.view(*a).geometry;
+    seat.click(normal_box.x + 1, normal_box.y + 1);
+    REQUIRE(desktop.keyboard_window() == a);
     toggle();
     REQUIRE(desktop.focused_output_handle() == left_output && !desktop.keyboard_window());
     REQUIRE(!windows.view(*a).visible);
@@ -2656,9 +2704,14 @@ bool run_scratchpad(const Fixture &fixture) {
     seat.key(KEY_TAB);
     seat.key_state(KEY_LEFTALT, false);
     REQUIRE(desktop.keyboard_window() == b && desktop.focused_output_handle() == right_output);
+    // From the other monitor the toggle brings the scratchpad over, then hides it.
+    toggle();
+    REQUIRE(desktop.keyboard_window() == s && desktop.focused_output_handle() == right_output);
+    REQUIRE(windows.state().output("left")->shown == 1 && windows.view(*s).visible);
+    REQUIRE(windows.state().output("right")->shown == seaside::scratchpad_workspace);
     toggle();
     REQUIRE(desktop.keyboard_window() == b && desktop.focused_output_handle() == right_output);
-    REQUIRE(windows.state().output("left")->shown == 1 && !windows.view(*s).visible);
+    REQUIRE(!windows.view(*s).visible);
     REQUIRE(connection.roundtrip(scratch) && connection.roundtrip(secondary));
     const auto scratch_keys = scratch.keys;
     const auto secondary_keys = secondary.keys;
@@ -2671,7 +2724,6 @@ bool run_scratchpad(const Fixture &fixture) {
     seat.key_state(KEY_LEFTALT, false);
     REQUIRE(desktop.keyboard_window() == a);
 
-    seat.click(200, 45);
     toggle();
     REQUIRE(desktop.keyboard_window() == s && desktop.focused_output_handle() == left_output);
     REQUIRE(windows.view(*s).geometry == scratch_box);
@@ -2683,7 +2735,8 @@ bool run_scratchpad(const Fixture &fixture) {
     toggle();
     REQUIRE(desktop.keyboard_window() == s);
     desktop.set_primary_output("right");
-    REQUIRE(!windows.view(*s).visible);
+    REQUIRE(windows.view(*s).visible && desktop.keyboard_window() == s);
+    seat.click(200, 45);
     toggle();
     REQUIRE(desktop.keyboard_window() == s && desktop.focused_output_handle() == right_output);
     desktop.remove_output(right_output);
@@ -3191,12 +3244,16 @@ template <OpeningFinish finish> bool run_overlapping_openings(const Fixture &fix
         REQUIRE(connection.attach(c, 80, 90, false, green));
         REQUIRE(desktop.keyboard_window() == right_new);
     } else if constexpr (finish == OpeningFinish::remove_left) {
+        // The left windows wait on the right monitor's workspace 1, which it shows.
         desktop.remove_output(part3_output_handle(left.get()));
-        REQUIRE(target(110) == 0 && target(270) == right_old);
+        const auto &windows = desktop.windows();
+        const auto right_1 = windows.workspace_on("right", 1);
+        REQUIRE(target(110) == 0);
+        REQUIRE(windows.state().window(left_old)->home_workspace == right_1);
+        REQUIRE(windows.state().window(*left_new)->home_workspace == right_1);
         REQUIRE(connection.attach(c, 80, 90, false, green));
-        REQUIRE(desktop.keyboard_window() == right_old && target(270) == right_old);
         REQUIRE(connection.attach(d, 80, 90, false, green));
-        REQUIRE(desktop.keyboard_window() == right_new && target(270) == *right_new);
+        REQUIRE(windows.view(*left_new).visible && windows.view(*right_new).visible);
         desktop.remove_output(part3_output_handle(right.get()));
         return !desktop.failed();
     } else if constexpr (finish == OpeningFinish::right_ready) {
@@ -5741,7 +5798,7 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     }
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
 
-    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 6)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::move_to_workspace, 1, "landscape")));
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
     REQUIRE(connection.wait(game, [&] {
         return game.configured.fullscreen && game.configured.width == 160 &&
@@ -5750,7 +5807,7 @@ bool run_scanout_transform(const Fixture &fixture, unsigned version) {
     REQUIRE(connection.paint_corners(game, true) && presented(landscape, "scanout"));
     REQUIRE(wait_pixel(connection, game, right.get(), 2, 3, red));
     REQUIRE(wait_pixel(connection, game, right.get(), 157, 86, 0xffffff));
-    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 1)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::move_to_workspace, 1, "portrait")));
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_270));
     fixture.scene.set_render_policy(false, SEASIDE_TEARING_OFF, false, 4500);
     REQUIRE(hint(WL_OUTPUT_TRANSFORM_NORMAL));
@@ -5926,7 +5983,7 @@ bool run_monitor_screenshot(const Fixture &fixture, const std::filesystem::path 
     // Crossing to the other monitor moves neither the keyboard nor the target.
     REQUIRE(seat.place_pointer(170, 50));
     REQUIRE(shows(red, left_size));
-    REQUIRE(desktop.action(action(ActionKind::workspace, 6), 0));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "right"), 0));
     REQUIRE(desktop.focused_output_handle() == right_output && shows(blue, right_size));
 
     // Both monitors are drawn at the larger of their two scales.
@@ -6328,7 +6385,8 @@ bool run_background_acceptance(const Fixture &fixture) {
         return desktop.keyboard_window() == foreground_id &&
                desktop.focused_output_handle() == left_output &&
                windows.state().output("left")->shown == 1 &&
-               windows.state().output("right")->shown == 6 && !windows.workspace_visible(8) &&
+               windows.state().output("right")->shown == seaside::slot_workspace(1, 1) &&
+               !windows.workspace_visible(seaside::slot_workspace(1, 3)) &&
                physical->selection_source == &selection.source &&
                std::pair{seat.x, seat.y} == physical_position;
     };
@@ -6345,13 +6403,16 @@ bool run_background_acceptance(const Fixture &fixture) {
 
     auto launched = std::make_shared<std::optional<seaside::WorkspaceLaunchResult>>();
     Client app;
-    REQUIRE(connection.connect_background(app, 8, [launched](auto answer) { *launched = answer; }));
+    REQUIRE(connection.connect_background(app, seaside::slot_workspace(1, 3),
+                                          [launched](auto answer) { *launched = answer; }));
     REQUIRE(connection.open(app));
-    REQUIRE(!launched->has_value() && windows.state().workspace(8)->windows.size() == 1);
+    REQUIRE(!launched->has_value() &&
+            windows.state().workspace(seaside::slot_workspace(1, 3))->windows.size() == 1);
     REQUIRE(connection.attach(app, 52, 36, true, green));
     REQUIRE(launched->has_value() && launched->value());
     const auto id = *launched->value();
-    REQUIRE(windows.state().window(id)->home_workspace == 8 && !windows.view(id).visible);
+    REQUIRE(windows.state().window(id)->home_workspace == seaside::slot_workspace(1, 3) &&
+            !windows.view(id).visible);
 
     const auto info = scene.window_capture_info(id);
     REQUIRE(info && info->width == 52 && info->height == 36);
@@ -6483,7 +6544,7 @@ bool run_background_automation(const Fixture &fixture) {
     };
     const IpcJson open{{"window_id", background_id}};
     REQUIRE(failed(request("automation.open", open), "paused"));
-    REQUIRE(desktop.action(action(ActionKind::workspace, 7)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 2, "right")));
     seat.click(foreground_geometry.x + 5, foreground_geometry.y + 5);
     REQUIRE(desktop.keyboard_window() == foreground_id);
     REQUIRE(request("automation.open", open) && status("awaiting_devices"));
@@ -6539,12 +6600,12 @@ bool run_background_automation(const Fixture &fixture) {
 
     // Showing the target on the other output pauses routing immediately,
     // releases both devices, and leaves it ready to resume when hidden again.
-    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "right")));
     REQUIRE(status("paused") && failed(request("automation.key", shift), "paused"));
     REQUIRE(connection.roundtrip(automated) && automated.key_releases == 1 &&
             automated.button_releases == 2 && automated.depressed_modifiers == 0 &&
             !automated.keyboard_surface && !automated.pointer_surface);
-    REQUIRE(desktop.action(action(ActionKind::workspace, 7)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 2, "right")));
     seat.click(foreground_geometry.x + 5, foreground_geometry.y + 5);
     REQUIRE(status("ready"));
 
@@ -6822,7 +6883,7 @@ bool run_x11_automation(const Fixture &fixture, const char *bridge, const char *
     REQUIRE(user.start(x11_client, "user", "60x40", display, satellite.authority_path()));
     REQUIRE(wait([&] { return desktop.keyboard_window().value_or(target_id) != target_id; }));
     const auto user_id = *desktop.keyboard_window();
-    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "left")));
     REQUIRE(connection.open(typist) && connection.attach(typist, 56, 44, true, red));
     const auto typist_id = desktop.keyboard_window();
     REQUIRE(typist_id && *typist_id != target_id && *typist_id != user_id);
@@ -8042,7 +8103,20 @@ struct WorkspaceBar {
     std::size_t open_groups() const {
         return std::ranges::count(groups, false, [](const auto &entry) { return entry->removed; });
     }
-    const Workspace &at(std::size_t id) const { return *workspaces.at(id - 1); }
+    // The workspace with this WorkspaceId, which Seaside also sends as its ID.
+    const Workspace *find(std::size_t id) const {
+        const auto found = std::ranges::find_if(workspaces, [&](const auto &entry) {
+            return !entry->removed && entry->id == std::to_string(id);
+        });
+        return found == workspaces.end() ? nullptr : found->get();
+    }
+    const Workspace &at(std::size_t id) const {
+        const auto *found = find(id);
+        if (!found) {
+            throw std::out_of_range("No workspace " + std::to_string(id));
+        }
+        return *found;
+    }
     void activate(std::size_t id) const { ext_workspace_handle_v1_activate(at(id).handle); }
 
     WorkspaceBar &changed() {
@@ -8377,9 +8451,9 @@ bool run_window_list_monitors(const Fixture &fixture) {
     REQUIRE(!desktop.windows().view(one_id).visible && test.wait_agreement(bar));
     REQUIRE(on("one", 0) && on("two", 0) && bar.active() == 0);
     REQUIRE(desktop.focus_window(two_id));
-    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 8)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::move_to_workspace, 3, "right")));
     REQUIRE(test.wait_agreement(bar) && on("one", 0) && on("two", 1));
-    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "right")));
     REQUIRE(!desktop.windows().view(two_id).visible && test.wait_agreement(bar) && on("two", 1));
 
     // Unplug and replug the right monitor, then both.
@@ -8424,9 +8498,9 @@ bool run_window_list_requests(const Fixture &fixture) {
     WindowId hidden_id{}, remote_id{}, front_id{};
     REQUIRE(desktop.action(action(ActionKind::workspace, 3)));
     REQUIRE(test.map(hidden, hidden_id, "hidden"));
-    REQUIRE(desktop.action(action(ActionKind::workspace, 6)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "right")));
     REQUIRE(test.map(remote, remote_id, "remote"));
-    REQUIRE(desktop.action(action(ActionKind::workspace, 1)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 1, "left")));
     REQUIRE(test.map(front, front_id, "front"));
     Taskbar bar;
     REQUIRE(test.start_bar(bar) && bar.open() == 3);
@@ -8493,7 +8567,8 @@ bool run_window_list_requests(const Fixture &fixture) {
                 REQUIRE(windows.window_flags(id).*mode.flag == enabled);
                 REQUIRE(!repeated || fixture.scene.snapshot().window_placements == placements);
                 REQUIRE(desktop.keyboard_window() == front_id && windows.focused_workspace() == 1);
-                REQUIRE(windows.workspace_visible(6) && !windows.workspace_visible(3));
+                REQUIRE(windows.workspace_visible(*windows.workspace_on("right", 1)) &&
+                        !windows.workspace_visible(3));
             }
         }
     }
@@ -8531,7 +8606,7 @@ bool run_window_list_requests(const Fixture &fixture) {
     // An automated app gets a private seat. It cannot use it to take the screen.
     seaside::Automation automation(fixture.display, desktop, fixture.scene, {},
                                    test.seat.input.get());
-    REQUIRE(desktop.action(action(ActionKind::workspace, 7)) && activate("front"));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 2, "right")) && activate("front"));
     REQUIRE(automation.request(42, "automation.open", {{"window_id", remote_id}}));
     Client automated;
     automated.seat_index = 2;
@@ -8560,7 +8635,8 @@ bool run_window_list_requests(const Fixture &fixture) {
     REQUIRE(*launched && launched->value());
     const auto app_id = *launched->value();
     REQUIRE(test.wait_agreement(bar) && bar.open() == 3 && !bar.find("launched")->active());
-    REQUIRE(desktop.move_background_window(app_id, 9).value_or(false));
+    REQUIRE(
+        desktop.move_background_window(app_id, *windows.workspace_on("right", 4)).value_or(false));
     REQUIRE(test.wait_agreement(bar) &&
             bar.find("launched")->outputs == std::set{bar.client.outputs[1]});
     zwlr_foreign_toplevel_handle_v1_set_maximized(bar.handle("launched"));
@@ -9001,8 +9077,9 @@ bool run_socket_rows(const Fixture &fixture) {
         return true;
     };
     test.received.clear();
-    REQUIRE(desktop.action(action(ActionKind::move_to_workspace, 8)) && moved("right"));
-    REQUIRE(desktop.action(action(ActionKind::workspace, 7)));
+    REQUIRE(desktop.action(workspace_on(ActionKind::move_to_workspace, 3, "right")) &&
+            moved("right"));
+    REQUIRE(desktop.action(workspace_on(ActionKind::workspace, 2, "right")));
     REQUIRE(!desktop.windows().view(id).visible && test.row(id)["output_id"] == "right");
     desktop.remove_output(part3_output_handle(test.right.get()));
     REQUIRE(moved("left"));
@@ -9016,7 +9093,7 @@ bool run_socket_rows(const Fixture &fixture) {
     wl_surface_commit(window.surface);
     REQUIRE(connection.roundtrip(window) && test.wait_event("window.unmapped"));
     REQUIRE(test.events("window.unmapped").front() ==
-            (seaside::IpcJson{{"window_id", id}, {"workspace_id", 8}}));
+            (seaside::IpcJson{{"window_id", id}, {"workspace_id", 3}}));
     REQUIRE(test.row(id)["identifier"].is_null() && test.row(id)["mapped"] == false);
     REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
     return true;
@@ -9063,39 +9140,44 @@ bool run_window_list_after_display(const seaside::Config &config) {
 struct WorkspaceListTest : WindowListTest {
     using WindowListTest::WindowListTest;
 
-    // The bar has the ten workspaces, each with its monitor and current state.
+    // The bar has the ten workspaces of each monitor that is plugged in, each
+    // with its monitor and current state.
     bool agrees(const WorkspaceBar &bar) const {
         const auto &windows = desktop.windows();
         std::set<const wlr_output *> owners;
-        for (std::size_t id = 1; id <= seaside::workspace_count; ++id) {
-            const auto number = static_cast<seaside::WorkspaceId>(id);
+        std::size_t listed = 0;
+        for (const auto &[number, workspace] : windows.state().workspaces()) {
             const auto *owner = desktop.workspace_output_handle(number);
-            if (bar.workspaces.size() != seaside::workspace_count) {
-                return false;
+            const auto *shown = bar.find(number);
+            if (!owner || !shown) {
+                if (owner || shown) {
+                    return false;
+                }
+                continue;
             }
-            const auto &shown = bar.at(id);
+            ++listed;
             const bool urgent = std::ranges::any_of(windows.state().windows(), [&](auto &entry) {
                 return entry.second.mapped && entry.second.home_workspace == number &&
                        windows.window_flags(entry.first).attention;
             });
-            if (shown.id != std::to_string(id) || shown.name != shown.id || shown.removed ||
-                shown.coordinates != std::vector{number} ||
-                shown.capabilities != EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE ||
-                shown.active() != windows.workspace_visible(number) || shown.urgent() != urgent ||
-                !shown.group != !owner) {
+            const auto position = seaside::workspace_number(number);
+            if (shown->name != std::to_string(position) ||
+                shown->coordinates != std::vector{position} ||
+                shown->capabilities != EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE ||
+                shown->active() != windows.workspace_visible(number) || shown->urgent() != urgent ||
+                !shown->group) {
                 return false;
             }
-            if (owner) {
-                owners.insert(owner);
-                const auto *monitor =
-                    bar.client.outputs[owner == handle(right) ? right_slot : left_slot];
-                if (!monitor || shown.group->removed || shown.group->capabilities != 0U ||
-                    shown.group->outputs != std::set{const_cast<wl_output *>(monitor)}) {
-                    return false;
-                }
+            owners.insert(owner);
+            const auto *monitor =
+                bar.client.outputs[owner == handle(right) ? right_slot : left_slot];
+            if (!monitor || shown->group->removed || shown->group->capabilities != 0U ||
+                shown->group->outputs != std::set{const_cast<wl_output *>(monitor)}) {
+                return false;
             }
         }
-        return bar.open_groups() == owners.size() && !bar.pending && !bar.broken;
+        return bar.open() == listed && bar.open_groups() == owners.size() && !bar.pending &&
+               !bar.broken;
     }
     bool start_bar(WorkspaceBar &bar) { return bar.start(connection) && wait_agreement(bar); }
     bool wait_agreement(WorkspaceBar &bar) {
@@ -9163,22 +9245,26 @@ bool run_workspace_list_monitors(const Fixture &fixture) {
     REQUIRE(test.seat.start() && test.published.workspaces);
     WorkspaceBar bar;
     const auto group_of = [&](std::size_t id) { return bar.at(id).group; };
+    const auto on = [&](const Output &output, std::size_t number) -> std::size_t {
+        return *windows.workspace_on(&output == &test.left ? "left" : "right",
+                                     static_cast<seaside::WorkspaceId>(number));
+    };
 
-    // Without a monitor the workspaces exist, but in no group.
-    REQUIRE(test.start_bar(bar) && bar.groups.empty());
-    REQUIRE(test.activate(bar, 3) && !windows.focused_workspace());
-    REQUIRE(test.plug(test.left, bar) && bar.open_groups() == 1);
+    // Without a monitor there are no workspaces to show.
+    REQUIRE(test.start_bar(bar) && bar.groups.empty() && bar.open() == 0);
+    REQUIRE(test.plug(test.left, bar) && bar.open_groups() == 1 && bar.open() == 10);
     REQUIRE(bar.at(1).active() && group_of(1) == group_of(10));
 
-    // A second monitor takes the upper half, and the primary keeps the lower.
+    // A second monitor brings ten of its own, in a group of its own.
     REQUIRE(desktop.action(action(ActionKind::workspace, 8)) && test.wait_agreement(bar));
-    REQUIRE(test.plug(test.right, bar) && bar.open_groups() == 2);
-    REQUIRE(group_of(1) == group_of(5) && group_of(6) == group_of(10) &&
-            group_of(5) != group_of(6));
-    REQUIRE(bar.at(1).active() && bar.at(8).active());
+    REQUIRE(test.plug(test.right, bar) && bar.open_groups() == 2 && bar.open() == 20);
+    const auto right_1 = on(test.right, 1);
+    REQUIRE(group_of(1) == group_of(10) && group_of(right_1) == group_of(on(test.right, 10)) &&
+            group_of(1) != group_of(right_1));
+    REQUIRE(bar.at(8).active() && bar.at(right_1).active() && bar.at(right_1).name == "1");
     const auto *lower = group_of(1);
     desktop.set_primary_output("right");
-    REQUIRE(test.wait_agreement(bar) && group_of(6) == lower && group_of(1) != lower);
+    REQUIRE(test.wait_agreement(bar) && group_of(1) == lower);
     desktop.set_primary_output("left");
     REQUIRE(test.wait_agreement(bar) && group_of(1) == lower);
 
@@ -9187,21 +9273,24 @@ bool run_workspace_list_monitors(const Fixture &fixture) {
     REQUIRE(desktop.update_output(test.handle(test.right), {160, 0, 120, 90}));
     REQUIRE(test.connection.roundtrip(bar.client) && bar.dones == dones);
 
+    // An unplugged monitor's workspaces and group go, and come back with it.
     REQUIRE(test.unplug(test.right, bar) && bar.open_groups() == 1 && group_of(8) == lower);
-    REQUIRE(test.plug(test.right, bar) && test.unplug(test.left, bar) && bar.open_groups() == 1);
-    REQUIRE(group_of(1) == group_of(10) && lower->removed);
-    REQUIRE(test.unplug(test.right, bar) && bar.open_groups() == 0);
+    REQUIRE(bar.open() == 10 && !bar.find(right_1));
+    REQUIRE(test.plug(test.right, bar) && bar.find(right_1) && test.unplug(test.left, bar));
+    REQUIRE(bar.open_groups() == 1 && bar.open() == 10 && lower->removed && !bar.find(1));
+    REQUIRE(test.unplug(test.right, bar) && bar.open_groups() == 0 && bar.open() == 0);
 
     // Plug, unplug and switch in changing order. A bar started late agrees too.
     for (unsigned round = 0; round < 24; ++round) {
         auto &first = round & 1 ? test.left : test.right;
         auto &second = round & 1 ? test.right : test.left;
-        REQUIRE(test.plug(first, bar) && test.activate(bar, round % 10 + 1));
-        REQUIRE(test.plug(second, bar) && test.activate(bar, (round * 7) % 10 + 1));
+        REQUIRE(test.plug(first, bar) && test.activate(bar, on(first, round % 10 + 1)));
+        REQUIRE(test.plug(second, bar));
+        REQUIRE(test.activate(bar, on(round & 4 ? first : second, (round * 7) % 10 + 1)));
         if (round % 8 == 0) {
             WorkspaceBar late;
             REQUIRE(late.start(test.connection) && test.connection.wait(late.client, [&] {
-                return !late.pending && late.open() == 10 && late.open_groups() == 2;
+                return !late.pending && late.open() == 20 && late.open_groups() == 2;
             }));
         }
         REQUIRE(test.unplug(round & 2 ? first : second, bar));
@@ -9280,24 +9369,28 @@ bool run_workspace_list_requests(const Fixture &fixture) {
     REQUIRE(test.commit(bar) && windows.focused_workspace() == 3 && !desktop.keyboard_window());
     REQUIRE(test.activate(bar, 1) && desktop.keyboard_window() == one_id);
     // The other monitor keeps its workspace, and one commit can set both.
-    REQUIRE(test.activate(bar, 7) && windows.focused_workspace() == 7 && bar.at(1).active());
-    bar.activate(9);
+    const std::size_t right_2 = *windows.workspace_on("right", 2);
+    const std::size_t right_4 = *windows.workspace_on("right", 4);
+    REQUIRE(test.activate(bar, right_2) && windows.focused_workspace() == right_2 &&
+            bar.at(1).active());
+    bar.activate(right_4);
     bar.activate(4);
-    REQUIRE(test.commit(bar) && windows.focused_workspace() == 4 && bar.at(9).active());
+    REQUIRE(test.commit(bar) && windows.focused_workspace() == 4 && bar.at(right_4).active());
     // Activating a shown workspace moves the focus to its monitor.
-    REQUIRE(test.activate(bar, 9) && windows.focused_workspace() == 9 && bar.at(4).active());
+    REQUIRE(test.activate(bar, right_4) && windows.focused_workspace() == right_4 &&
+            bar.at(4).active());
 
     // Nothing else is offered, so nothing else happens.
     const auto dones = bar.dones;
     ext_workspace_handle_v1_deactivate(bar.at(4).handle);
     ext_workspace_handle_v1_remove(bar.at(4).handle);
-    ext_workspace_handle_v1_assign(bar.at(4).handle, bar.at(9).group->handle);
+    ext_workspace_handle_v1_assign(bar.at(4).handle, bar.at(right_4).group->handle);
     ext_workspace_group_handle_v1_create_workspace(bar.at(4).group->handle, "eleventh");
-    REQUIRE(test.commit(bar) && bar.dones == dones && bar.workspaces.size() == 10);
+    REQUIRE(test.commit(bar) && bar.dones == dones && bar.workspaces.size() == 20);
 
     // The session ignores requests while it starts and stops.
     test.published.accepting = false;
-    REQUIRE(test.activate(bar, 2) && windows.focused_workspace() == 9 && bar.dones == dones);
+    REQUIRE(test.activate(bar, 2) && windows.focused_workspace() == right_4 && bar.dones == dones);
     test.published.accepting = true;
     REQUIRE(test.activate(bar, 2) && windows.focused_workspace() == 2);
 
@@ -9306,11 +9399,13 @@ bool run_workspace_list_requests(const Fixture &fixture) {
     REQUIRE(windows.focused_workspace() == seaside::scratchpad_workspace && !bar.at(2).active());
     REQUIRE(test.activate(bar, 2) && windows.focused_workspace() == 2 && bar.at(2).active());
 
-    // The monitor and its group can go while requests wait for their commit.
-    ext_workspace_handle_v1_assign(bar.at(2).handle, bar.at(9).group->handle);
-    bar.activate(8);
+    // The monitor, its group and its workspaces can go while requests wait
+    // for their commit, and then do nothing.
+    const auto &going = bar.at(*windows.workspace_on("right", 3));
+    ext_workspace_handle_v1_assign(bar.at(2).handle, bar.at(right_4).group->handle);
+    ext_workspace_handle_v1_activate(going.handle);
     REQUIRE(connection.roundtrip(bar.client) && test.unplug(test.right, bar));
-    REQUIRE(test.commit(bar) && windows.focused_workspace() == 8 && bar.open_groups() == 1);
+    REQUIRE(test.commit(bar) && windows.focused_workspace() == 2 && bar.open_groups() == 1);
     REQUIRE(!desktop.failed() && !fixture.scene.snapshot().failed);
     return true;
 }
@@ -9338,10 +9433,11 @@ bool run_workspace_list_clients(const Fixture &fixture) {
     // Destroying the list removes everything but leaves the client connected.
     bar.activate(2);
     REQUIRE(connection.roundtrip(bar.client));
+    auto *removed = bar.at(3).handle;
     test.published.clear();
     REQUIRE(connection.wait(
         bar.client, [&] { return bar.open() == 0 && bar.open_groups() == 0 && !bar.pending; }));
-    bar.activate(3);
+    ext_workspace_handle_v1_activate(removed);
     ext_workspace_manager_v1_commit(bar.manager);
     REQUIRE(connection.roundtrip(bar.client) && !bar.broken && windows.focused_workspace() == 4);
     REQUIRE(!test.desktop.failed() && !fixture.scene.snapshot().failed);

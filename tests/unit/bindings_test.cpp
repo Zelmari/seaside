@@ -3,6 +3,7 @@
 #include <array>
 #include <gtest/gtest.h>
 #include <limits>
+#include <tuple>
 
 namespace {
 class BindingsTest : public testing::Test {
@@ -255,7 +256,7 @@ TEST_F(BindingsTest, RetiredWorkspaceTransferIsRejected) {
 
 TEST_F(BindingsTest, DefaultsHaveOnlyTheApprovedBindings) {
     auto map = seaside::default_bindings();
-    ASSERT_EQ(map.size(), 49U);
+    ASSERT_EQ(map.size(), 53U);
     EXPECT_EQ(map.at(seaside::parse_chord("Super+Return").value()).text, "foot");
     const auto &launcher = map.at(seaside::parse_chord("Super+Space").value());
     EXPECT_EQ(launcher.kind, seaside::ActionKind::exec);
@@ -293,6 +294,16 @@ TEST_F(BindingsTest, DefaultsHaveOnlyTheApprovedBindings) {
               seaside::ActionKind::toggle_scratchpad);
     EXPECT_EQ(map.at(seaside::parse_chord("Super+Shift+E").value()).kind,
               seaside::ActionKind::exit);
+    for (const auto &[key, kind, step] :
+         {std::tuple{"Super+comma", seaside::ActionKind::focus_monitor, -1},
+          {"Super+period", seaside::ActionKind::focus_monitor, 1},
+          {"Super+Shift+comma", seaside::ActionKind::move_to_monitor, -1},
+          {"Super+Shift+period", seaside::ActionKind::move_to_monitor, 1}}) {
+        const auto &monitor = map.at(seaside::parse_chord(key).value());
+        EXPECT_EQ(monitor.kind, kind);
+        EXPECT_EQ(monitor.direction, seaside::Direction::none);
+        EXPECT_EQ(monitor.argument, step);
+    }
     for (const auto &[key, direction] : {std::pair{"Left", seaside::Direction::left},
                                          {"Right", seaside::Direction::right},
                                          {"Up", seaside::Direction::up},

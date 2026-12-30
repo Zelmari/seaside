@@ -68,7 +68,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_FALSE(value.night_light.enabled);
     EXPECT_EQ(value.night_light.temperature_kelvin, 4500);
     EXPECT_FALSE(value.clipboard.history);
-    EXPECT_EQ(value.keybinds.size(), 49U);
+    EXPECT_EQ(value.keybinds.size(), 53U);
 }
 
 TEST_F(ConfigTest, CanonicalGenerationMatchesIndependentReferenceAndCompiledDefaults) {
@@ -689,6 +689,10 @@ allow_edge_drag = true
     EXPECT_EQ(parsed->keybinds.begin()->second.argument, 10);
 }
 
+// Shortcuts newer than the stock-table migrations.
+constexpr std::array monitor_chords{"Super+comma", "Super+period", "Super+Shift+comma",
+                                    "Super+Shift+period"};
+
 TEST_F(ConfigTest, AddsDirectionalMovesToAnOldStockMap) {
     auto old = seaside::default_bindings();
     const auto scratchpad = seaside::parse_chord("Super+grave").value();
@@ -699,6 +703,9 @@ TEST_F(ConfigTest, AddsDirectionalMovesToAnOldStockMap) {
     old.erase(seaside::parse_chord("Super+S").value());
     old.erase(seaside::parse_chord("Super+Shift+S").value());
     old.erase(seaside::parse_chord("Super+V").value());
+    for (const auto *monitor : monitor_chords) {
+        old.erase(seaside::parse_chord(monitor).value());
+    }
     std::string text = "[keybinds]\n";
     for (const auto &[chord, action] : old) {
         text += '"' + seaside::format_chord(chord) + "\" = \"" + seaside::format_action(action) +
@@ -731,6 +738,14 @@ TEST_F(ConfigTest, MigratesGeneratedStockAndHonorsScratchpadBindingEdits) {
     auto old_stock = removed;
     ASSERT_NE(old_stock.find(clipboard), std::string::npos);
     old_stock.erase(old_stock.find(clipboard), clipboard.size());
+    // Nor the monitor shortcuts.
+    for (const auto *monitor : monitor_chords) {
+        expected.erase(seaside::parse_chord(monitor).value());
+        const auto key = '"' + std::string(monitor) + "\" = ";
+        const auto start = old_stock.find(key);
+        ASSERT_NE(start, std::string::npos);
+        old_stock.erase(start, old_stock.find('\n', start) + 1 - start);
+    }
     old_stock.replace(old_stock.find(seaside::bindings_comment), seaside::bindings_comment.size(),
                       seaside::legacy_bindings_comment);
     const auto migrated = seaside::parse_config(old_stock);

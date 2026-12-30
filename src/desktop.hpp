@@ -46,6 +46,9 @@ class Desktop final {
     // The monitor that owns the window's workspace, also while it is hidden.
     wlr_output *window_output_handle(WindowId id) const noexcept;
     wlr_output *workspace_output_handle(WorkspaceId id) const noexcept;
+    // The workspace with this number (1 to 10) on a connected monitor, by output ID.
+    std::optional<WorkspaceId> workspace_on(std::string_view output,
+                                            WorkspaceId number) const noexcept;
     WindowRect output_bounds(wlr_output *output) const noexcept;
     bool fullscreen_inhibits_idle(wlr_output *output) const noexcept;
     std::optional<WindowId> keyboard_window() const noexcept { return keyboard_window_; }
@@ -76,6 +79,8 @@ class Desktop final {
     bool failed() const noexcept { return failed_; }
 
   private:
+    // The monitor that focus_monitor or move_to_monitor names.
+    std::optional<std::string_view> monitor_target(const Action &action) const noexcept;
     struct Output {
         std::string id;
         WindowRect work;

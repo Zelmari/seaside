@@ -27,6 +27,8 @@ constexpr std::array actions{
     ActionName{"move_to_workspace", ActionKind::move_to_workspace},
     ActionName{"toggle_scratchpad", ActionKind::toggle_scratchpad},
     ActionName{"move_to_scratchpad", ActionKind::move_to_scratchpad},
+    ActionName{"focus_monitor", ActionKind::focus_monitor},
+    ActionName{"move_to_monitor", ActionKind::move_to_monitor},
     ActionName{"toggle_window_pin", ActionKind::toggle_window_pin},
     ActionName{"toggle_window_always_on_top", ActionKind::toggle_window_always_on_top},
     ActionName{"toggle_window_maximize", ActionKind::toggle_window_maximize},
@@ -216,6 +218,16 @@ std::expected<Action, Diagnostic> parse_action(std::string_view value, const Cho
         result.argument = *number;
         return result;
     }
+    case ActionKind::focus_monitor:
+    case ActionKind::move_to_monitor:
+        if (tokens.size() != 2)
+            break;
+        if (tokens[1] == "next" || tokens[1] == "previous") {
+            result.argument = tokens[1] == "next" ? 1 : -1;
+        } else if ((result.direction = direction(tokens[1])) == Direction::none) {
+            return std::unexpected(error("keybinds", "Expected a direction, next or previous"));
+        }
+        return result;
     case ActionKind::night_light:
         if (tokens.size() != 2)
             break;
@@ -277,8 +289,12 @@ std::string format_action(const Action &action) {
         result += ' ';
         result += named->first;
     }
-    if (action.argument > 0 &&
-        (action.kind != ActionKind::resize_window || action.argument != 32)) {
+    const bool monitor =
+        action.kind == ActionKind::focus_monitor || action.kind == ActionKind::move_to_monitor;
+    if (monitor && action.direction == Direction::none && action.argument != 0) {
+        result += action.argument > 0 ? " next" : " previous";
+    } else if (action.argument > 0 &&
+               (action.kind != ActionKind::resize_window || action.argument != 32)) {
         result += ' ';
         result += std::to_string(action.argument);
     }
@@ -402,7 +418,13 @@ BindingMap default_bindings() {
     auto bindings = legacy_default_bindings();
     bindings.insert(playback_bindings().begin(), playback_bindings().end());
     // Not in the legacy set, which has to match the tables older versions generated.
-    bindings.merge(make_bindings(std::array{std::pair{"Super+V", "exec seaside-clipboard pick"}}));
+    bindings.merge(make_bindings(std::array{
+        std::pair{"Super+V", "exec seaside-clipboard pick"},
+        std::pair{"Super+comma", "focus_monitor previous"},
+        std::pair{"Super+period", "focus_monitor next"},
+        std::pair{"Super+Shift+comma", "move_to_monitor previous"},
+        std::pair{"Super+Shift+period", "move_to_monitor next"},
+    }));
     return bindings;
 }
 

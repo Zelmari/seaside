@@ -957,6 +957,7 @@ TEST_F(IpcFixture, FlushesExitAcknowledgementBeforeRequestingShutdown) {
 TEST_F(IpcFixture, LockedSessionRefusesEveryMethodThatIsNotOnItsShortList) {
     const std::map<std::string_view, IpcJson> samples{{"direction", "left"},
                                                       {"workspace_id", 1},
+                                                      {"output_id", "out-1"},
                                                       {"window_id", 1},
                                                       {"enabled", true},
                                                       {"frame_id", 1},

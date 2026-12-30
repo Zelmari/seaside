@@ -12,6 +12,11 @@ constexpr WindowRect usable = {8, 32, 984, 660};
 constexpr WindowRect maximized = {20, 44, 960, 636};
 constexpr WindowRect client = {0, 0, 320, 200};
 
+// A workspace of the second monitor that a test plugs in.
+constexpr WorkspaceId second(WorkspaceId number) {
+    return slot_workspace(1, number);
+}
+
 WindowId open_window(WindowManager &manager, std::optional<WindowId> parent = {},
                      WindowRect rectangle = client) {
     const auto id = manager.create_window(parent);
@@ -66,26 +71,26 @@ TEST(WindowManager, BackgroundMoveKeepsTheShownWorkspacesAndUnrelatedDrag) {
     ASSERT_TRUE(manager.select_workspace(2));
     const auto parent = open_window(manager);
     const auto dialog = open_window(manager, parent);
-    EXPECT_FALSE(manager.move_background_window(parent, 8));
+    EXPECT_FALSE(manager.move_background_window(parent, second(8)));
     ASSERT_TRUE(manager.select_workspace(1));
     const auto foreground = open_window(manager);
     const auto other = open_window(manager);
     ASSERT_TRUE(manager.begin_move(other));
     ASSERT_TRUE(manager.view(other).unclipped_move);
-    EXPECT_FALSE(manager.move_background_window(dialog, 6));
+    EXPECT_FALSE(manager.move_background_window(dialog, second(1)));
     EXPECT_FALSE(manager.move_background_window(dialog, scratchpad_workspace));
-    ASSERT_TRUE(manager.move_background_window(dialog, 8));
-    EXPECT_EQ(manager.state().window(parent)->home_workspace, 8U);
-    EXPECT_EQ(manager.state().window(dialog)->home_workspace, 8U);
+    ASSERT_TRUE(manager.move_background_window(dialog, second(8)));
+    EXPECT_EQ(manager.state().window(parent)->home_workspace, second(8));
+    EXPECT_EQ(manager.state().window(dialog)->home_workspace, second(8));
     EXPECT_EQ(manager.focused_window(), other);
     EXPECT_EQ(manager.state().output("left")->shown, 1U);
-    EXPECT_EQ(manager.state().output("right")->shown, 6U);
+    EXPECT_EQ(manager.state().output("right")->shown, second(1));
     EXPECT_TRUE(manager.view(other).unclipped_move);
     manager.cancel_move(other);
 
-    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.select_workspace(second(8)));
     ASSERT_TRUE(manager.toggle_pin(parent));
-    ASSERT_TRUE(manager.select_workspace(6));
+    ASSERT_TRUE(manager.select_workspace(second(1)));
     ASSERT_TRUE(manager.select_workspace(1));
     EXPECT_FALSE(manager.move_background_window(dialog, 3));
     EXPECT_TRUE(manager.view(parent).visible);
@@ -94,7 +99,7 @@ TEST(WindowManager, BackgroundMoveKeepsTheShownWorkspacesAndUnrelatedDrag) {
     EXPECT_TRUE(manager.state().valid());
 }
 
-TEST(WindowManager, KeepsTenWorkspacesAndAdmitsAtMostTwoOutputs) {
+TEST(WindowManager, GivesEveryOutputTenWorkspacesAndAdmitsAtMostTwoOutputs) {
     WindowManager manager;
     ASSERT_EQ(manager.state().workspaces().size(), workspace_count);
     for (WorkspaceId id = 1; id <= workspace_count; ++id) {
@@ -106,15 +111,25 @@ TEST(WindowManager, KeepsTenWorkspacesAndAdmitsAtMostTwoOutputs) {
     EXPECT_EQ(manager.focused_workspace(), 1U);
     for (WorkspaceId id = 1; id <= workspace_count; ++id) {
         EXPECT_EQ(manager.workspace_output(id), "left");
+        EXPECT_EQ(manager.workspace_on("left", id), id);
     }
     EXPECT_FALSE(manager.select_workspace(0));
     EXPECT_FALSE(manager.select_workspace(workspace_count + 1));
+    EXPECT_FALSE(manager.workspace_on("left", 0));
+    EXPECT_FALSE(manager.workspace_on("left", workspace_count + 1));
+    EXPECT_FALSE(manager.next_output(1));
 
     ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_EQ(manager.state().workspaces().size(), workspace_count * 2);
     EXPECT_EQ(manager.state().output("left")->shown, 1U);
-    EXPECT_EQ(manager.state().output("right")->shown, primary_workspace_count + 1);
-    for (WorkspaceId id = 1; id <= workspace_count; ++id) {
-        EXPECT_EQ(manager.workspace_output(id), id <= primary_workspace_count ? "left" : "right");
+    EXPECT_EQ(manager.state().output("right")->shown, manager.workspace_on("right", 1));
+    for (WorkspaceId number = 1; number <= workspace_count; ++number) {
+        const auto id = manager.workspace_on("right", number);
+        ASSERT_TRUE(id);
+        EXPECT_EQ(*id, workspace_count + number);
+        EXPECT_EQ(workspace_number(*id), number);
+        EXPECT_EQ(manager.workspace_output(number), "left");
+        EXPECT_EQ(manager.workspace_output(*id), "right");
     }
     EXPECT_FALSE(manager.add_output("top", top, top, true));
     EXPECT_EQ(manager.primary_output(), "left");
@@ -122,15 +137,16 @@ TEST(WindowManager, KeepsTenWorkspacesAndAdmitsAtMostTwoOutputs) {
     EXPECT_TRUE(manager.state().valid());
 }
 
-TEST(WindowManager, TogglesPrimaryScratchpadAndRestoresFocusOnBothOutputs) {
+TEST(WindowManager, TogglesTheScratchpadOnTheFocusedOutputAndRestoresFocus) {
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left, true));
     ASSERT_TRUE(manager.add_output("right", right, right));
     ASSERT_TRUE(manager.select_workspace(3));
     const auto normal = open_window(manager);
-    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.select_workspace(second(8)));
     const auto secondary = open_window(manager);
     ASSERT_FALSE(manager.workspace_owner(scratchpad_workspace));
+    ASSERT_TRUE(manager.focus_output("left"));
     ASSERT_TRUE(manager.toggle_scratchpad());
     EXPECT_EQ(manager.focused_output(), "left");
     EXPECT_EQ(manager.focused_workspace(), scratchpad_workspace);
@@ -143,15 +159,21 @@ TEST(WindowManager, TogglesPrimaryScratchpadAndRestoresFocusOnBothOutputs) {
     EXPECT_EQ(manager.focused_window(), secondary);
     ASSERT_TRUE(manager.cycle_focus(false));
     EXPECT_EQ(manager.focused_window(), scratch);
-    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.select_workspace(second(8)));
     EXPECT_EQ(manager.state().output("left")->shown, scratchpad_workspace);
+    // From the other monitor the toggle brings the scratchpad over.
     ASSERT_TRUE(manager.toggle_scratchpad());
     EXPECT_EQ(manager.focused_output(), "right");
-    EXPECT_EQ(manager.focused_window(), secondary);
+    EXPECT_EQ(manager.focused_window(), scratch);
     EXPECT_EQ(manager.state().output("left")->shown, 3U);
+    EXPECT_EQ(manager.state().output("right")->shown, scratchpad_workspace);
+    ASSERT_TRUE(manager.toggle_scratchpad());
+    EXPECT_EQ(manager.focused_window(), secondary);
+    EXPECT_EQ(manager.state().output("right")->shown, second(8));
     EXPECT_FALSE(manager.view(scratch).visible);
     ASSERT_TRUE(manager.cycle_focus(false));
     EXPECT_EQ(manager.focused_window(), normal);
+    EXPECT_EQ(manager.focused_output(), "left");
     ASSERT_TRUE(manager.toggle_scratchpad());
     EXPECT_EQ(manager.focused_window(), scratch);
     ASSERT_TRUE(manager.select_workspace(2));
@@ -193,16 +215,16 @@ TEST(WindowManager, MovesTransientFamilyIntoScratchpadAndKeepsPinsNumbered) {
     ASSERT_TRUE(manager.toggle_scratchpad());
     EXPECT_EQ(manager.focused_window(), dialog);
     EXPECT_EQ(manager.view(parent).geometry, geometry);
-    ASSERT_TRUE(manager.move_to_workspace(dialog, 8));
+    ASSERT_TRUE(manager.move_to_workspace(dialog, second(8)));
     EXPECT_EQ(manager.focused_output(), "right");
     EXPECT_EQ(manager.focused_window(), dialog);
-    EXPECT_EQ(manager.state().window(parent)->home_workspace, 8U);
-    EXPECT_EQ(manager.state().window(dialog)->home_workspace, 8U);
+    EXPECT_EQ(manager.state().window(parent)->home_workspace, second(8));
+    EXPECT_EQ(manager.state().window(dialog)->home_workspace, second(8));
     EXPECT_EQ(manager.state().output("left")->shown, scratchpad_workspace);
     ASSERT_TRUE(manager.move_to_scratchpad(dialog));
     EXPECT_EQ(manager.focused_output(), "left");
     EXPECT_EQ(manager.focused_window(), dialog);
-    EXPECT_EQ(manager.state().output("right")->shown, 8U);
+    EXPECT_EQ(manager.state().output("right")->shown, second(8));
     EXPECT_TRUE(manager.state().valid());
 }
 
@@ -216,17 +238,22 @@ TEST(WindowManager, KeepsScratchpadClientsWhenThePrimaryChangesOrDisconnects) {
     ASSERT_TRUE(manager.add_output("right", right, right));
     EXPECT_EQ(manager.primary_output(), "left");
     EXPECT_EQ(manager.focused_window(), scratch);
-    EXPECT_EQ(manager.state().output("right")->shown, 8U);
+    EXPECT_EQ(manager.state().output("left")->shown, scratchpad_workspace);
+    EXPECT_EQ(manager.state().output("right")->shown, second(1));
+    // The primary only decides where windows of an unplugged monitor wait.
     ASSERT_TRUE(manager.set_primary_output("right"));
     EXPECT_EQ(manager.primary_output(), "right");
-    EXPECT_EQ(manager.state().output("left")->shown, 8U);
-    EXPECT_EQ(manager.state().output("right")->shown, 1U);
-    EXPECT_FALSE(manager.view(scratch).visible);
-    EXPECT_TRUE(manager.view(normal).visible);
-    EXPECT_FALSE(manager.focused_window());
+    EXPECT_EQ(manager.state().output("left")->shown, scratchpad_workspace);
+    EXPECT_TRUE(manager.view(scratch).visible);
+    EXPECT_EQ(manager.focused_window(), scratch);
+    // Toggling on the other monitor brings the scratchpad over.
+    ASSERT_TRUE(manager.focus_output("right"));
     ASSERT_TRUE(manager.toggle_scratchpad());
+    EXPECT_EQ(manager.state().output("left")->shown, 8U);
+    EXPECT_EQ(manager.state().output("right")->shown, scratchpad_workspace);
     EXPECT_EQ(manager.focused_window(), scratch);
     EXPECT_EQ(manager.window_output(scratch), "right");
+    EXPECT_TRUE(manager.view(normal).visible);
     ASSERT_TRUE(manager.remove_output("right"));
     EXPECT_EQ(manager.primary_output(), "left");
     EXPECT_NE(manager.focused_workspace(), scratchpad_workspace);
@@ -282,7 +309,7 @@ TEST(WindowManager, FocusingAHiddenWindowShowsItsWorkspaceOnItsOwnOutput) {
     const auto dialog = open_window(manager, parent);
     ASSERT_TRUE(manager.select_workspace(2));
     const auto neighbour = open_window(manager);
-    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.select_workspace(second(8)));
     const auto other = open_window(manager);
     ASSERT_FALSE(manager.view(parent).visible);
 
@@ -292,7 +319,7 @@ TEST(WindowManager, FocusingAHiddenWindowShowsItsWorkspaceOnItsOwnOutput) {
     EXPECT_EQ(manager.focused_window(), parent);
     EXPECT_TRUE(manager.view(parent).visible);
     EXPECT_FALSE(manager.view(neighbour).visible);
-    EXPECT_EQ(manager.state().output("right")->shown, 8U);
+    EXPECT_EQ(manager.state().output("right")->shown, second(8));
 
     // An already visible window changes no workspace.
     ASSERT_TRUE(manager.focus_window(other));
@@ -317,18 +344,21 @@ TEST(WindowManager, FocusingAWindowCrossesTheScratchpadInBothDirections) {
     const auto scratch = open_window(manager);
     const auto recent = open_window(manager);
     ASSERT_TRUE(manager.toggle_scratchpad());
-    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.select_workspace(second(8)));
     ASSERT_FALSE(manager.view(scratch).visible);
 
+    // A hidden scratchpad opens on the focused monitor.
     ASSERT_TRUE(manager.focus_window(scratch));
-    EXPECT_EQ(manager.focused_output(), "left");
+    EXPECT_EQ(manager.focused_output(), "right");
     EXPECT_EQ(manager.focused_workspace(), scratchpad_workspace);
     EXPECT_EQ(manager.focused_window(), scratch);
     EXPECT_TRUE(manager.view(recent).visible);
+    EXPECT_EQ(manager.state().output("left")->shown, 3U);
     ASSERT_TRUE(manager.toggle_scratchpad());
-    EXPECT_EQ(manager.focused_workspace(), 3U);
+    EXPECT_EQ(manager.focused_workspace(), second(8));
 
     ASSERT_TRUE(manager.focus_window(scratch));
+    ASSERT_TRUE(manager.select_workspace(second(8)));
     ASSERT_TRUE(manager.focus_window(normal));
     EXPECT_EQ(manager.focused_workspace(), 3U);
     EXPECT_EQ(manager.focused_window(), normal);
@@ -336,6 +366,7 @@ TEST(WindowManager, FocusingAWindowCrossesTheScratchpadInBothDirections) {
     // Leaving through a window still lets the next toggle open the scratchpad.
     ASSERT_TRUE(manager.toggle_scratchpad());
     EXPECT_EQ(manager.focused_window(), scratch);
+    EXPECT_EQ(manager.window_output(scratch), "left");
     EXPECT_TRUE(manager.state().valid());
 }
 
@@ -511,11 +542,11 @@ TEST(WindowManager, CyclesSeatHistoryAcrossDisplayedWorkspacesWithoutChangingThe
                                      {d, "right"},
                                      {c, "right"}}) {
         ASSERT_TRUE(manager.cycle_focus(true));
-        ASSERT_TRUE(manager.move_background_window(background, 8));
+        ASSERT_TRUE(manager.move_background_window(background, second(8)));
         EXPECT_EQ(manager.focused_window(), id);
         EXPECT_EQ(manager.focused_output(), output);
         EXPECT_EQ(manager.state().output("left")->shown, 1U);
-        EXPECT_EQ(manager.state().output("right")->shown, 6U);
+        EXPECT_EQ(manager.state().output("right")->shown, second(1));
     }
     manager.finish_focus_cycle();
     ASSERT_TRUE(manager.cycle_focus(false));
@@ -536,6 +567,7 @@ TEST(WindowManager, RevalidatesHeldCycleAfterMapUnmapAndOutputRemoval) {
     const auto a = open_window(manager);
     const auto b = open_window(manager);
     ASSERT_TRUE(manager.focus_output("right"));
+    ASSERT_TRUE(manager.select_workspace(second(2)));
     const auto c = open_window(manager);
     const auto d = open_window(manager);
     ASSERT_TRUE(manager.click(a));
@@ -546,8 +578,10 @@ TEST(WindowManager, RevalidatesHeldCycleAfterMapUnmapAndOutputRemoval) {
     ASSERT_TRUE(manager.cycle_focus(true));
     EXPECT_EQ(manager.focused_window(), b);
     const auto newcomer = open_window(manager);
+    // d waits on the primary's hidden workspace 2.
     ASSERT_TRUE(manager.remove_output("right"));
     EXPECT_FALSE(manager.view(d).visible);
+    EXPECT_EQ(manager.state().window(d)->home_workspace, 2U);
     ASSERT_TRUE(manager.cycle_focus(true));
     EXPECT_EQ(manager.focused_window(), a);
     ASSERT_TRUE(manager.cycle_focus(true));
@@ -577,7 +611,7 @@ TEST(WindowManager, CyclesAFloatingPinAndFullscreenDialogsAcrossOutputs) {
     }
     EXPECT_TRUE(manager.view(fullscreen).fullscreen);
     EXPECT_EQ(manager.state().output("left")->shown, 3U);
-    EXPECT_EQ(manager.state().output("right")->shown, 6U);
+    EXPECT_EQ(manager.state().output("right")->shown, second(1));
 }
 
 TEST(WindowManager, CyclesVisibleClientsWithoutHistoryInWindowIdOrder) {
@@ -918,28 +952,100 @@ TEST(WindowManager, ZeroOutputsPreserveExistingAndNewClients) {
     EXPECT_TRUE(manager.state().valid());
 }
 
-TEST(WindowManager, RestoresEachWorkspaceRangeAndFocusAfterHotplug) {
+TEST(WindowManager, UnpluggedMonitorsWindowsWaitOnThePrimaryAndGoBack) {
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left, true));
     ASSERT_TRUE(manager.select_workspace(4));
     const auto primary_window = open_window(manager);
     ASSERT_TRUE(manager.add_output("right", right, right));
-    ASSERT_TRUE(manager.select_workspace(8));
-    const auto secondary_window = open_window(manager);
+    ASSERT_TRUE(manager.select_workspace(second(4)));
+    const auto waiting = open_window(manager);
+    ASSERT_TRUE(manager.select_workspace(second(8)));
+    const auto moved = open_window(manager);
+    const auto dialog = open_window(manager, moved);
 
+    // The windows join the same numbers on the primary.
     ASSERT_TRUE(manager.remove_output("right"));
     EXPECT_EQ(manager.focused_output(), "left");
-    EXPECT_EQ(manager.focused_workspace(), 8U);
-    EXPECT_EQ(manager.focused_window(), secondary_window);
-    EXPECT_EQ(manager.workspace_output(8), "left");
+    EXPECT_EQ(manager.focused_workspace(), 4U);
+    EXPECT_EQ(manager.state().window(waiting)->home_workspace, 4U);
+    EXPECT_EQ(manager.state().window(moved)->home_workspace, 8U);
+    EXPECT_EQ(manager.state().window(dialog)->home_workspace, 8U);
+    EXPECT_TRUE(manager.view(waiting).visible);
+    EXPECT_TRUE(manager.view(primary_window).visible);
+    EXPECT_FALSE(manager.workspace_output(second(8)));
+    EXPECT_EQ(manager.workspace_owner(second(8)), "right");
+    // A window moved meanwhile stays where it was put.
+    ASSERT_TRUE(manager.move_to_workspace(waiting, 2));
+
+    // The same monitor takes its windows back and shows what it showed.
+    ASSERT_TRUE(manager.add_output("right", right, right));
+    EXPECT_EQ(manager.state().output("right")->shown, second(8));
+    EXPECT_EQ(manager.state().window(moved)->home_workspace, second(8));
+    EXPECT_EQ(manager.state().window(dialog)->home_workspace, second(8));
+    EXPECT_EQ(manager.state().window(waiting)->home_workspace, 2U);
+    EXPECT_EQ(manager.state().window(primary_window)->home_workspace, 4U);
+    EXPECT_GE(manager.view(moved).geometry.x, right.x);
+
+    // Another monitor gets new workspaces of its own.
+    ASSERT_TRUE(manager.remove_output("right"));
     ASSERT_TRUE(manager.add_output("replacement", right, right));
-    EXPECT_EQ(manager.workspace_output(8), "replacement");
-    EXPECT_EQ(manager.state().output("left")->shown, 4U);
-    EXPECT_EQ(manager.state().output("replacement")->shown, 8U);
-    EXPECT_EQ(manager.focused_output(), "replacement");
-    EXPECT_EQ(manager.focused_window(), secondary_window);
-    ASSERT_TRUE(manager.select_workspace(4));
-    EXPECT_EQ(manager.focused_window(), primary_window);
+    EXPECT_EQ(manager.workspace_on("replacement", 1), slot_workspace(2, 1));
+    EXPECT_EQ(manager.state().output("replacement")->shown, slot_workspace(2, 1));
+    EXPECT_EQ(manager.state().window(moved)->home_workspace, 8U);
+    EXPECT_EQ(manager.focused_output(), "left");
+    EXPECT_TRUE(manager.state().valid());
+}
+
+TEST(WindowManager, WindowsWithoutAnyMonitorGoToTheNextOne) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("left", left, left, true));
+    ASSERT_TRUE(manager.select_workspace(3));
+    const auto window = open_window(manager);
+    ASSERT_TRUE(manager.remove_output("left"));
+    EXPECT_FALSE(manager.focused_output());
+    const auto opened = open_window(manager);
+    EXPECT_EQ(manager.state().window(opened)->home_workspace, 3U);
+
+    // A different monitor shows the same number with both windows.
+    ASSERT_TRUE(manager.add_output("right", right, right));
+    EXPECT_EQ(manager.focused_workspace(), second(3));
+    EXPECT_EQ(manager.state().window(window)->home_workspace, second(3));
+    EXPECT_EQ(manager.state().window(opened)->home_workspace, second(3));
+    EXPECT_TRUE(manager.view(window).visible);
+    // They go home when their own monitor is back.
+    ASSERT_TRUE(manager.add_output("left", left, left));
+    EXPECT_EQ(manager.state().window(window)->home_workspace, 3U);
+    EXPECT_EQ(manager.state().window(opened)->home_workspace, 3U);
+    EXPECT_EQ(manager.state().output("left")->shown, 3U);
+    EXPECT_TRUE(manager.state().valid());
+}
+
+TEST(WindowManager, FindsMonitorsByDirectionAndOrderAndMovesWindowsThere) {
+    WindowManager manager;
+    ASSERT_TRUE(manager.add_output("right", right, right));
+    ASSERT_TRUE(manager.add_output("left", left, left));
+    ASSERT_TRUE(manager.focus_output("left"));
+    EXPECT_EQ(manager.output_in(Direction::right), "right");
+    EXPECT_FALSE(manager.output_in(Direction::left));
+    EXPECT_FALSE(manager.output_in(Direction::up));
+    EXPECT_EQ(manager.next_output(1), "right");
+    EXPECT_EQ(manager.next_output(-1), "right");
+    ASSERT_TRUE(manager.focus_output("right"));
+    EXPECT_EQ(manager.output_in(Direction::left), "left");
+    EXPECT_EQ(manager.next_output(1), "left");
+
+    // Each monitor keeps its own number 3.
+    ASSERT_TRUE(manager.select_workspace(*manager.workspace_on("right", 3)));
+    ASSERT_TRUE(manager.focus_output("left"));
+    ASSERT_TRUE(manager.select_workspace(*manager.workspace_on("left", 5)));
+    const auto window = open_window(manager);
+    ASSERT_TRUE(manager.move_to_output(window, "right"));
+    EXPECT_EQ(manager.state().window(window)->home_workspace, manager.workspace_on("right", 3));
+    EXPECT_EQ(manager.focused_output(), "right");
+    EXPECT_EQ(manager.focused_window(), window);
+    EXPECT_EQ(manager.state().output("left")->shown, manager.workspace_on("left", 5));
+    EXPECT_FALSE(manager.move_to_output(window, "missing"));
     EXPECT_TRUE(manager.state().valid());
 }
 
@@ -958,25 +1064,25 @@ TEST(WindowManager, ParentFollowsTheDialogUntilTheParentIsDestroyed) {
     EXPECT_EQ(manager.parent(dialog), std::nullopt);
 }
 
-TEST(WindowManager, PrimaryChangeSwapsTheRangesWithoutChangingWindowHomes) {
+TEST(WindowManager, PrimaryChangeKeepsEveryMonitorsWorkspacesAndWindows) {
     WindowManager manager;
     ASSERT_TRUE(manager.add_output("left", left, left));
     ASSERT_TRUE(manager.add_output("right", right, right));
-    ASSERT_TRUE(manager.select_workspace(8));
+    ASSERT_TRUE(manager.select_workspace(second(8)));
     const auto secondary_window = open_window(manager);
     ASSERT_TRUE(manager.select_workspace(4));
     const auto primary_window = open_window(manager);
 
     ASSERT_TRUE(manager.set_primary_output("right"));
     EXPECT_EQ(manager.primary_output(), "right");
-    EXPECT_EQ(manager.state().output("right")->shown, 4U);
-    EXPECT_EQ(manager.state().output("left")->shown, 8U);
-    EXPECT_EQ(manager.focused_output(), "right");
+    EXPECT_EQ(manager.state().output("left")->shown, 4U);
+    EXPECT_EQ(manager.state().output("right")->shown, second(8));
+    EXPECT_EQ(manager.focused_output(), "left");
     EXPECT_EQ(manager.focused_window(), primary_window);
     EXPECT_EQ(manager.state().window(primary_window)->home_workspace, 4U);
-    EXPECT_EQ(manager.state().window(secondary_window)->home_workspace, 8U);
-    EXPECT_GE(manager.view(primary_window).geometry.x, right.x);
-    EXPECT_LT(manager.view(secondary_window).geometry.x, right.x);
+    EXPECT_EQ(manager.state().window(secondary_window)->home_workspace, second(8));
+    EXPECT_LT(manager.view(primary_window).geometry.x, right.x);
+    EXPECT_GE(manager.view(secondary_window).geometry.x, right.x);
     EXPECT_FALSE(manager.set_primary_output("right"));
     EXPECT_TRUE(manager.state().valid());
 }

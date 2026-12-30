@@ -47,6 +47,9 @@ enum class ActionKind {
     move_to_workspace,
     toggle_scratchpad,
     move_to_scratchpad,
+    // Direction, or argument 1 for the next monitor and -1 for the previous.
+    focus_monitor,
+    move_to_monitor,
     toggle_window_pin,
     toggle_window_always_on_top,
     toggle_window_maximize,

@@ -11,9 +11,9 @@ namespace seaside {
 class Desktop;
 struct WorkspaceListState;
 
-// Shows the numbered workspaces to bars through ext_workspace_manager_v1, in
-// one group for each monitor that owns some. Their requests go through Desktop,
-// like shortcuts and IPC. Belongs to the display thread. Destroy it before Desktop.
+// Shows the numbered workspaces to bars through ext_workspace_manager_v1: one
+// group for each plugged-in monitor, with that monitor's ten workspaces. Their requests go through
+// Desktop, like shortcuts and IPC. Belongs to the display thread. Destroy it before Desktop.
 class WorkspaceList final {
   public:
     // Requests are ignored while accepts_requests returns false.

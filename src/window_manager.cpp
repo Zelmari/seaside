@@ -31,7 +31,7 @@ int coordinate(std::int64_t value) noexcept {
                                                      std::numeric_limits<int>::max()));
 }
 
-std::int64_t distance(std::int64_t value) noexcept {
+std::int64_t distance_of(std::int64_t value) noexcept {
     return value < 0 ? -value : value;
 }
 
@@ -86,13 +86,25 @@ void promote_focus(std::vector<WindowId> &history, WindowId id) {
 } // namespace
 
 WindowManager::WindowManager(bool tiling) : tiling_(tiling) {
-    for (WorkspaceId id = 1; id <= workspace_count; ++id) {
-        if (!state_.add_workspace(id)) {
-            throw std::bad_alloc{};
-        }
-        workspaces_.try_emplace(id);
+    // Windows can open before the first monitor, which then takes these.
+    if (!add_workspaces(0)) {
+        throw std::bad_alloc{};
     }
     workspaces_.try_emplace(scratchpad_workspace);
+}
+
+bool WindowManager::add_workspaces(WorkspaceId slot) {
+    for (WorkspaceId number = 1; number <= workspace_count; ++number) {
+        const auto id = slot_workspace(slot, number);
+        if (state_.workspace(id)) {
+            continue;
+        }
+        if (!state_.add_workspace(id)) {
+            return false;
+        }
+        workspaces_.try_emplace(id).first->second.layout.set_settings(layout_settings_);
+    }
+    return true;
 }
 
 WindowManager::WindowManager(const Config &config, bool track_keyboard_focus)
@@ -201,7 +213,8 @@ bool WindowManager::show_workspace(std::string_view output, WorkspaceId workspac
     if (!state_.show_workspace(output, workspace)) {
         return false;
     }
-    if (output == primary_output_) {
+    if (output == scratchpad_output_) {
+        scratchpad_output_.reset();
         scratchpad_restore_.reset();
     }
     workspaces_.at(workspace).last_shown = ++sequence_;
@@ -215,51 +228,76 @@ WorkspaceId WindowManager::numbered_focus() const noexcept {
                                              : workspace.value_or(disconnected_workspace_);
 }
 
-bool WindowManager::reconcile_workspaces(WorkspaceId previous_workspace, bool scratchpad_focused) {
+bool WindowManager::connected(std::string_view output) const noexcept {
+    const auto found = outputs_.find(output);
+    return found != outputs_.end() && found->second.connected;
+}
+
+WorkspaceId WindowManager::recent_workspace(WorkspaceId slot, WorkspaceId fallback) const noexcept {
+    auto recent = slot_workspace(slot, fallback);
+    for (WorkspaceId number = 1; number <= workspace_count; ++number) {
+        const auto id = slot_workspace(slot, number);
+        if (workspaces_.at(id).last_shown > workspaces_.at(recent).last_shown) {
+            recent = id;
+        }
+    }
+    return recent;
+}
+
+bool WindowManager::reconcile_outputs() {
+    if (scratchpad_output_ && !connected(*scratchpad_output_)) {
+        scratchpad_output_.reset();
+        scratchpad_restore_.reset();
+    }
     if (!primary_output_) {
-        disconnected_workspace_ = previous_workspace;
         focused_output_.reset();
         restore_focus();
         return true;
     }
-    const auto primary = *primary_output_;
-    const bool keep_scratchpad = scratchpad_restore_.has_value();
-    const auto secondary = std::ranges::find_if(outputs_, [primary](const auto &output) {
-        return output.second.connected && output.first != primary;
-    });
-    const bool split = secondary != outputs_.end();
-    for (const auto &[id, workspace] : state_.workspaces()) {
-        const std::string_view owner =
-            split && id > primary_workspace_count ? std::string_view(secondary->first) : primary;
-        if (!state_.assign_workspace(id, owner)) {
-            return false;
+    const auto primary = outputs_.find(*primary_output_);
+    // Windows of a monitor that is gone wait on the same number of the
+    // primary, and go back when their monitor returns, unless moved meanwhile.
+    std::vector<std::pair<WindowId, WorkspaceId>> moves;
+    for (auto &[id, window] : windows_) {
+        const auto home = state_.window(id)->home_workspace;
+        if (window.parent || home == scratchpad_workspace) {
+            continue;
         }
-    }
-
-    const auto show = [&](std::string_view output, WorkspaceId first, WorkspaceId last) {
-        if (previous_workspace >= first && previous_workspace <= last) {
-            return show_workspace(output, previous_workspace);
-        }
-        // The workspace range keeps its own history while a single output
-        // can switch freely between the two ranges.
-        auto recent = first;
-        for (auto id = first + 1; id <= last; ++id) {
-            if (workspaces_.at(id).last_shown > workspaces_.at(recent).last_shown) {
-                recent = id;
+        const auto number = workspace_number(home);
+        if (window.return_output) {
+            if (const auto back = outputs_.find(*window.return_output);
+                back != outputs_.end() && back->second.connected) {
+                window.return_output.reset();
+                if (workspace_owner(home) != back->first) {
+                    moves.emplace_back(id, slot_workspace(back->second.slot, number));
+                }
+                continue;
             }
         }
-        return show_workspace(output, recent);
-    };
-    if (!show(primary, 1, split ? primary_workspace_count : workspace_count) ||
-        (split && !show(secondary->first, primary_workspace_count + 1, workspace_count))) {
-        return false;
+        const auto owner = workspace_owner(home);
+        if (owner && !connected(*owner)) {
+            if (!window.return_output) {
+                window.return_output = OutputId(*owner);
+            }
+            moves.emplace_back(id, slot_workspace(primary->second.slot, number));
+        }
     }
-    if (keep_scratchpad) {
-        const auto restore = state_.output(primary)->shown;
-        if (!state_.show_scratchpad(primary)) {
+    migrating_ = true;
+    for (const auto &[id, destination] : moves) {
+        if (!relocate_window(id, destination)) {
+            migrating_ = false;
             return false;
         }
-        scratchpad_restore_ = restore;
+    }
+    migrating_ = false;
+    // A new monitor shows its own most recent workspace. A first one shows the
+    // number that was active before every monitor went away.
+    for (const auto &[name, output] : outputs_) {
+        if (output.connected && !state_.output(name)->shown &&
+            !show_workspace(
+                name, recent_workspace(output.slot, workspace_number(disconnected_workspace_)))) {
+            return false;
+        }
     }
     for (auto &[id, window] : windows_) {
         if (state_.window(id)->mapped) {
@@ -267,11 +305,20 @@ bool WindowManager::reconcile_workspaces(WorkspaceId previous_workspace, bool sc
         }
     }
     update_layout_areas();
-    const auto owner = workspace_output(previous_workspace);
-    if (scratchpad_restore_ && (scratchpad_focused || owner == primary)) {
-        return focus_on_output(primary, true);
+    const auto kept = focused_window_;
+    if (!focus_on_output(focused_output_ && connected(*focused_output_) ? *focused_output_
+                                                                        : primary->first,
+                         true)) {
+        return false;
     }
-    return owner && focus_on_output(*owner, true);
+    // The keyboard stays with a window that moved and can still be seen.
+    if (kept && windows_.contains(*kept) && is_visible(*kept) &&
+        std::ranges::contains(moves, transient_root(*kept),
+                              &std::pair<WindowId, WorkspaceId>::first)) {
+        set_focused_output(*window_output(*kept));
+        set_focus(kept);
+    }
+    return true;
 }
 
 bool WindowManager::add_output(std::string_view id, WindowRect bounds, WindowRect usable,
@@ -279,25 +326,35 @@ bool WindowManager::add_output(std::string_view id, WindowRect bounds, WindowRec
     if (!valid_area(bounds, usable) || id.empty() || state_.output_count() >= 2) {
         return false;
     }
-    const bool scratchpad_focused = focused_workspace() == scratchpad_workspace;
-    const auto previous_workspace = numbered_focus();
     cancel_active_move();
     auto [position, inserted] = outputs_.try_emplace(OutputId{id});
     auto &[name, output] = *position;
-    if (output.connected || !state_.add_output(name)) {
+    if (output.connected || (inserted && next_slot_ >= workspace_slot_limit) ||
+        !state_.add_output(name)) {
         if (inserted) {
             outputs_.erase(position);
         }
         return false;
     }
+    if (inserted) {
+        // A monitor keeps its workspaces, and their windows, while unplugged.
+        output.slot = next_slot_++;
+        if (!add_workspaces(output.slot)) {
+            return false;
+        }
+    }
+    for (WorkspaceId number = 1; number <= workspace_count; ++number) {
+        if (!state_.assign_workspace(slot_workspace(output.slot, number), name)) {
+            return false;
+        }
+    }
     output.bounds = bounds;
     output.usable = usable;
     output.connected = true;
     if (!primary_output_ || primary) {
-        scratchpad_restore_.reset();
         primary_output_ = name;
     }
-    return reconcile_workspaces(previous_workspace, scratchpad_focused);
+    return reconcile_outputs();
 }
 
 bool WindowManager::remove_output(std::string_view id) {
@@ -305,7 +362,6 @@ bool WindowManager::remove_output(std::string_view id) {
     if (position == outputs_.end() || !position->second.connected) {
         return false;
     }
-    const bool scratchpad_focused = focused_workspace() == scratchpad_workspace;
     const auto previous_workspace = numbered_focus();
     cancel_active_move();
     auto &[name, output] = *position;
@@ -314,7 +370,6 @@ bool WindowManager::remove_output(std::string_view id) {
     }
     output.connected = false;
     if (primary_output_ == name) {
-        scratchpad_restore_.reset();
         const auto remaining = std::ranges::find_if(
             outputs_, [](const auto &record) { return record.second.connected; });
         primary_output_ = remaining == outputs_.end()
@@ -324,7 +379,10 @@ bool WindowManager::remove_output(std::string_view id) {
     if (focused_output_ == name) {
         focused_output_.reset();
     }
-    return reconcile_workspaces(previous_workspace, scratchpad_focused);
+    if (!primary_output_) {
+        disconnected_workspace_ = previous_workspace;
+    }
+    return reconcile_outputs();
 }
 
 bool WindowManager::update_output(std::string_view id, WindowRect bounds, WindowRect usable) {
@@ -390,12 +448,9 @@ bool WindowManager::set_primary_output(std::string_view id) {
     if (found == outputs_.end() || !found->second.connected || primary_output_ == id) {
         return false;
     }
-    const auto previous_workspace = numbered_focus();
-    cancel_active_move();
-    finish_focus_cycle();
-    scratchpad_restore_.reset();
+    // Only decides where windows of an unplugged monitor wait.
     primary_output_ = found->first;
-    return reconcile_workspaces(previous_workspace, false);
+    return true;
 }
 
 bool WindowManager::has_fullscreen(std::string_view id) const {
@@ -421,7 +476,10 @@ bool WindowManager::focus_output_at(double x, double y) {
 
 std::optional<std::string_view> WindowManager::workspace_output(WorkspaceId id) const noexcept {
     if (id == scratchpad_workspace) {
-        return primary_output_;
+        // Hidden, it opens on the focused monitor next.
+        return scratchpad_output_ ? scratchpad_output_
+               : focused_output_  ? focused_output_
+                                  : primary_output_;
     }
     const auto *workspace = state_.workspace(id);
     if (workspace && workspace->owner_or_last_output) {
@@ -484,50 +542,135 @@ bool WindowManager::select_workspace(WorkspaceId id) {
 }
 
 bool WindowManager::toggle_scratchpad() {
-    if (!primary_output_) {
+    if (!focused_output_) {
         return false;
     }
     cancel_active_move();
     finish_focus_cycle();
-    const auto primary = *primary_output_;
-    if (scratchpad_restore_) {
-        if (!show_workspace(primary, *scratchpad_restore_)) {
+    const auto focused = *focused_output_;
+    if (scratchpad_output_) {
+        const auto shown_on = *scratchpad_output_;
+        if (!show_workspace(shown_on, *scratchpad_restore_)) {
             return false;
         }
-        if (focused_output_ == primary) {
-            restore_focus();
+        // Asked for on another monitor, it moves there.
+        if (shown_on != focused) {
+            return show_scratchpad(focused) && focus_on_output(focused, true);
         }
+        restore_focus();
         return true;
     }
-    return show_scratchpad() && focus_on_output(primary, true);
+    return show_scratchpad(focused) && focus_on_output(focused, true);
 }
 
-bool WindowManager::show_scratchpad() {
-    const auto previous = state_.output(*primary_output_)->shown;
-    if (!previous || !state_.show_scratchpad(*primary_output_)) {
+bool WindowManager::show_scratchpad(std::string_view output) {
+    const auto previous = state_.output(output)->shown;
+    if (!previous || previous == scratchpad_workspace || !state_.show_scratchpad(output)) {
         return false;
     }
+    scratchpad_output_ = outputs_.find(output)->first;
     scratchpad_restore_ = previous;
     update_layout_area(scratchpad_workspace);
     return true;
 }
 
+std::optional<WorkspaceId> WindowManager::workspace_on(std::string_view output,
+                                                       WorkspaceId number) const noexcept {
+    const auto found = outputs_.find(output);
+    if (found == outputs_.end() || number == 0 || number > workspace_count) {
+        return {};
+    }
+    return slot_workspace(found->second.slot, number);
+}
+
+std::optional<std::string_view> WindowManager::output_in(Direction direction) const noexcept {
+    if (!focused_output_ || direction == Direction::none) {
+        return {};
+    }
+    const auto &from = outputs_.find(*focused_output_)->second.bounds;
+    const auto end = [](std::int64_t start, int extent) { return start + extent; };
+    const bool horizontal = direction == Direction::left || direction == Direction::right;
+    std::optional<std::string_view> best;
+    std::pair<std::int64_t, std::int64_t> best_distance{};
+    for (const auto &[name, output] : outputs_) {
+        const auto &box = output.bounds;
+        if (!output.connected || name == *focused_output_) {
+            continue;
+        }
+        // Only monitors wholly on that side count.
+        std::int64_t gap = 0;
+        switch (direction) {
+        case Direction::left:
+            gap = from.x - end(box.x, box.width);
+            break;
+        case Direction::right:
+            gap = box.x - end(from.x, from.width);
+            break;
+        case Direction::up:
+            gap = from.y - end(box.y, box.height);
+            break;
+        default:
+            gap = box.y - end(from.y, from.height);
+            break;
+        }
+        if (gap < 0) {
+            continue;
+        }
+        const auto offset = horizontal ? distance_of(std::int64_t{box.y} * 2 + box.height -
+                                                     (std::int64_t{from.y} * 2 + from.height))
+                                       : distance_of(std::int64_t{box.x} * 2 + box.width -
+                                                     (std::int64_t{from.x} * 2 + from.width));
+        const std::pair distance{gap, offset};
+        if (!best || distance < best_distance) {
+            best = name;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+std::optional<std::string_view> WindowManager::next_output(int step) const noexcept {
+    std::vector<std::pair<std::pair<int, int>, std::string_view>> order;
+    for (const auto &[name, output] : outputs_) {
+        if (output.connected) {
+            order.push_back({{output.bounds.x, output.bounds.y}, name});
+        }
+    }
+    if (!focused_output_ || order.size() < 2) {
+        return {};
+    }
+    std::ranges::sort(order);
+    const auto count = static_cast<std::int64_t>(order.size());
+    const auto current = std::ranges::find(
+        order, *focused_output_, &std::pair<std::pair<int, int>, std::string_view>::second);
+    const auto index = ((current - order.begin() + step) % count + count) % count;
+    return order[static_cast<std::size_t>(index)].second;
+}
+
 std::optional<WindowId> WindowManager::create_window(std::optional<WindowId> parent,
                                                      std::optional<WorkspaceId> workspace) {
     auto home = workspace.value_or(focused_workspace().value_or(disconnected_workspace_));
+    std::optional<OutputId> return_output;
     if (parent) {
         const auto *parent_state = state_.window(*parent);
         if (!parent_state) {
             return {};
         }
         home = parent_state->home_workspace;
+    } else if (const auto owner = workspace_owner(home);
+               home != scratchpad_workspace && owner && !connected(*owner) && primary_output_) {
+        // Launched onto a monitor that went away meanwhile.
+        return_output = OutputId(*owner);
+        home = *workspace_on(*primary_output_, workspace_number(home));
     }
     auto id = state_.create_window(home);
     if (!id) {
         return {};
     }
     try {
-        windows_.try_emplace(*id).first->second.parent = parent;
+        auto &window = windows_.try_emplace(*id).first->second;
+        window.parent = parent;
+        window.return_output = std::move(return_output);
     } catch (...) {
         (void)state_.destroy_window(*id);
         throw;
@@ -711,6 +854,9 @@ bool WindowManager::relocate_window(WindowId id, WorkspaceId workspace, Workspac
         const auto old = state_.window(member)->home_workspace;
         if (!state_.move_window(member, workspace)) {
             return false;
+        }
+        if (!migrating_) {
+            windows_.at(member).return_output.reset();
         }
         if (old != workspace) {
             if (workspace == scratchpad_workspace) {
@@ -1242,7 +1388,7 @@ bool WindowManager::focus_window(WindowId id) {
         cancel_active_move();
         const auto workspace =
             follows_output && scratchpad_restore_ ? *scratchpad_restore_ : entry->home_workspace;
-        if (workspace == scratchpad_workspace ? !show_scratchpad()
+        if (workspace == scratchpad_workspace ? !show_scratchpad(*output)
                                               : !show_workspace(*output, workspace)) {
             return false;
         }
@@ -1327,7 +1473,7 @@ bool WindowManager::focus_direction(Direction direction) {
         }
         const auto rect = view(id).geometry;
         const auto [towards, across] = center(rect);
-        const auto cross = distance(across - from_cross);
+        const auto cross = distance_of(across - from_cross);
         if (can_wrap) {
             const auto next = std::tuple(towards, cross, id);
             if (!wrap || next < *wrap) {
@@ -1449,6 +1595,17 @@ bool WindowManager::move_background_window(WindowId id, WorkspaceId destination)
     return relocate_window(root, destination, nullptr, true);
 }
 
+bool WindowManager::move_to_output(WindowId id, std::string_view output) {
+    if (!connected(output)) {
+        return false;
+    }
+    auto shown = state_.output(output)->shown;
+    if (shown == scratchpad_workspace) {
+        shown = scratchpad_restore_;
+    }
+    return shown && move_to_workspace(id, *shown);
+}
+
 bool WindowManager::move_to_scratchpad(WindowId id) {
     const auto *entry = state_.window(id);
     if (!entry || !entry->mapped || entry->home_workspace == scratchpad_workspace) {
@@ -1459,8 +1616,8 @@ bool WindowManager::move_to_scratchpad(WindowId id) {
     if (!relocate_window(transient_root(id), scratchpad_workspace)) {
         return false;
     }
-    if (scratchpad_restore_ && is_visible(id)) {
-        set_focused_output(*primary_output_);
+    if (scratchpad_output_ && is_visible(id)) {
+        set_focused_output(*scratchpad_output_);
         set_focus(id);
     } else if (focused_window_ && !is_visible(*focused_window_)) {
         restore_focus();

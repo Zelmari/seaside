@@ -282,11 +282,26 @@ its ID for the whole session, also while it is unplugged. To recognise a monitor
 in the next session, use its `identity_selector` from
 [`query.outputs`](#queryoutputs).
 
-**Workspaces** are numbered from 1 to 10. The scratchpad has no number. Where a
-result or event names a workspace, it has one of these two forms:
+**Workspaces** are numbered from 1 to 10 on each monitor, so every monitor has
+its own workspace 3. A workspace is a number together with the monitor it
+belongs to. Results and events that name a workspace also name that monitor in
+`output_id` or `owner_output_id`. The scratchpad has no number and no monitor
+of its own. Where a result or event names a workspace, it has one of these two
+forms:
 
 - a numbered workspace: `"workspace_id": 3`
 - the scratchpad: `"workspace_id": null, "workspace_name": "scratchpad"`
+
+Methods that take a `workspace_id` also take an optional `output_id`. Without
+it, the number counts on the active monitor, or for methods that act on a
+window, on that window's monitor. An `output_id` must name a monitor that is
+plugged in, or the method fails with `not_found`.
+
+When a monitor is unplugged, its windows wait on the workspaces with the same
+numbers of the primary monitor. When it comes back, they return to it, unless
+you moved them meanwhile. A window that opens for an unplugged monitor, for
+example from [`action.launch_workspace`](#actionlaunch_workspace), waits the
+same way.
 
 If there is no workspace at all, `workspace_id` is null and `workspace_name` is
 missing.
@@ -616,16 +631,16 @@ monitor.
 
 ### `query.workspaces`
 
-Lists the ten workspaces and the scratchpad.
+Lists the ten workspaces of each monitor of this session, and the scratchpad.
 
 No parameters. Command: `seasidectl workspaces`
 
 | Field | Type | Meaning |
 |---|---|---|
-| `workspaces` | array | Workspaces 1 to 10, in order |
-| `workspaces[].id` | integer | The number of the workspace |
-| `workspaces[].owner_output_id` | string or null | The monitor the workspace belongs to. It stays the same while that monitor is missing. |
-| `workspaces[].output_id` | string or null | The monitor that shows the workspace, or would show it. Null if there is no monitor. |
+| `workspaces` | array | Workspaces 1 to 10 of the first monitor, then those of the next, in the order the monitors first appeared |
+| `workspaces[].id` | integer | The number of the workspace on its monitor |
+| `workspaces[].owner_output_id` | string or null | The monitor the workspace belongs to. It stays the same while that monitor is missing. Null only before the first monitor appears. |
+| `workspaces[].output_id` | string or null | The monitor that shows the workspace, or would show it. Null while its monitor is unplugged. |
 | `workspaces[].visible` | boolean | Whether it is on a monitor now |
 | `workspaces[].focused` | boolean | Whether it is the active workspace |
 | `scratchpad` | object | `name` is `scratchpad`. `visible` and `focused` are as above. `output_id` is the monitor that shows it, or null while it is hidden. |
@@ -634,7 +649,7 @@ No parameters. Command: `seasidectl workspaces`
 {"v":1,"id":6,"method":"query.workspaces","params":{}}
 ```
 
-This reply is shortened to two of the ten workspaces.
+This reply is shortened to two of the ten workspaces of one monitor.
 
 ```json
 {"v":1,"id":6,"seq":57,"ok":true,"result":{
@@ -986,10 +1001,12 @@ Shows a workspace on the monitor it belongs to and makes it active.
 | Parameter | Required | Value |
 |---|---|---|
 | `workspace_id` | yes | integer from 1 to 10 |
+| `output_id` | no | output ID of the monitor. Without it, the active monitor. |
 
-Command: `seasidectl workspace N`
+Command: `seasidectl workspace N [--monitor OUTPUT_ID]`
 
-Fails with `no_target` if there is no monitor.
+Fails with `no_target` if there is no monitor, and with `not_found` if
+`output_id` names no plugged-in monitor.
 
 ```json
 {"v":1,"id":22,"method":"action.workspace_select","params":{"workspace_id":2}}
@@ -999,9 +1016,32 @@ Fails with `no_target` if there is no monitor.
 {"v":1,"id":22,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
 ```
 
+### `action.output_focus`
+
+Makes a monitor active, so that its workspaces and windows get the keyboard.
+Shortcuts can also go to the monitor in a direction or to the next one, with
+`focus_monitor` in the [user guide](user-guide.md#workspaces-and-the-scratchpad).
+
+| Parameter | Required | Value |
+|---|---|---|
+| `output_id` | yes | output ID |
+
+Command: `seasidectl monitor focus OUTPUT_ID`
+
+Fails with `not_found` if the monitor is not plugged in.
+
+```json
+{"v":1,"id":38,"method":"action.output_focus","params":{"output_id":"out-2"}}
+```
+
+```json
+{"v":1,"id":38,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
 ### `action.scratchpad_toggle`
 
-Shows the scratchpad on the primary monitor, or hides it.
+Shows the scratchpad on the active monitor, or hides it. If it is open on
+another monitor, it moves to the active one.
 
 No parameters. Command: `seasidectl scratchpad toggle`
 
@@ -1046,8 +1086,9 @@ the window.
 |---|---|---|
 | `workspace_id` | yes | integer from 1 to 10 |
 | `window_id` | no | window ID. Without it, the window with the keyboard. |
+| `output_id` | no | output ID of the monitor. Without it, the window's own monitor. |
 
-Command: `seasidectl window to-workspace N`
+Command: `seasidectl window to-workspace N [--monitor OUTPUT_ID]`
 
 Fails with `invalid_state` for a dialog that is not in the scratchpad, because
 it stays with its parent window, and if there is no monitor.
@@ -1060,6 +1101,29 @@ it stays with its parent window, and if there is no monitor.
 {"v":1,"id":25,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
 ```
 
+### `action.window_to_output`
+
+Moves a window and its dialogs to the workspace another monitor shows, makes
+that monitor active and focuses the window.
+
+| Parameter | Required | Value |
+|---|---|---|
+| `output_id` | yes | output ID |
+| `window_id` | no | window ID. Without it, the window with the keyboard. |
+
+Command: `seasidectl window to-monitor OUTPUT_ID`
+
+Fails with `not_found` if the monitor is not plugged in, and with
+`invalid_state` for a dialog, which stays with its parent window.
+
+```json
+{"v":1,"id":39,"method":"action.window_to_output","params":{"output_id":"out-2"}}
+```
+
+```json
+{"v":1,"id":39,"seq":57,"ok":true,"result":{"accepted":true,"changed":true}}
+```
+
 ### `action.window_move_background`
 
 Moves a window and its dialogs from one hidden workspace to another, without
@@ -1069,8 +1133,9 @@ changing what you see.
 |---|---|---|
 | `window_id` | yes | window ID |
 | `workspace_id` | yes | integer from 1 to 10 |
+| `output_id` | no | output ID of the monitor. Without it, the window's own monitor. |
 
-Command: `seasidectl window move-background ID --workspace N`
+Command: `seasidectl window move-background ID --workspace N [--monitor OUTPUT_ID]`
 
 Fails with `invalid_state` if either workspace is visible on any monitor, or if
 the window or one of its dialogs is pinned.
@@ -1301,14 +1366,16 @@ Starts a Wayland app so that its windows open on a hidden workspace.
 | Parameter | Required | Value |
 |---|---|---|
 | `workspace_id` | yes | integer from 1 to 10 |
+| `output_id` | no | output ID of the monitor. Without it, the active monitor. |
 | `argv` | yes | array of strings: the program and its arguments. No shell is involved. The program must not be empty, and no string may contain a NUL byte. |
 
-Command: `seasidectl launch --workspace N -- PROGRAM [ARGUMENT...]`
+Command: `seasidectl launch --workspace N [--monitor OUTPUT_ID] -- PROGRAM [ARGUMENT...]`
 
 | Field | Type | Meaning |
 |---|---|---|
 | `accepted` | boolean | Always true |
 | `workspace_id` | integer | The workspace you asked for |
+| `output_id` | string | The monitor it belongs to |
 | `pid` | integer | The process ID of the program |
 | `window_id` | integer | The first window it opened |
 
@@ -1329,7 +1396,7 @@ about this](user-guide.md#control-the-session).
 ```
 
 ```json
-{"v":1,"id":37,"seq":57,"ok":true,"result":{"accepted":true,"workspace_id":5,"pid":4711,"window_id":13}}
+{"v":1,"id":37,"seq":57,"ok":true,"result":{"accepted":true,"workspace_id":5,"output_id":"out-1","pid":4711,"window_id":13}}
 ```
 
 ### `action.night_light_set`
@@ -1958,11 +2025,13 @@ unmapped.
 
 ### `workspace.changed`
 
-A workspace or the scratchpad was shown, hidden or given to another monitor.
+A workspace or the scratchpad was shown or hidden, or its monitor was plugged
+in or out.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `workspace_id` | integer or null | The workspace. For the scratchpad, see [Shared values](#shared-values). |
+| `owner_output_id` | string or null | As in [`query.workspaces`](#queryworkspaces). Null for the scratchpad. |
 | `output_id` | string or null | As in [`query.workspaces`](#queryworkspaces) |
 | `visible` | boolean | Whether it is on a monitor now |
 
@@ -1970,7 +2039,7 @@ Switching workspaces sends two of these, one for the old workspace and one for
 the new. Which workspace is active is in `window.focused`.
 
 ```json
-{"v":1,"event":"workspace.changed","seq":65,"data":{"workspace_id":3,"output_id":"out-1","visible":true}}
+{"v":1,"event":"workspace.changed","seq":65,"data":{"workspace_id":3,"owner_output_id":"out-1","output_id":"out-1","visible":true}}
 ```
 
 ### `output.changed`
