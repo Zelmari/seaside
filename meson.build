@@ -38,14 +38,17 @@ endif
 
 add_project_arguments('-DWLR_USE_UNSTABLE', language: ['c', 'cpp'])
 
-# The private scene implementation separates transform and DMA-BUF feedback.
-# Both the installed compositor and its headless fixtures use this dependency.
+# The private scene implementation separates transform and DMA-BUF feedback,
+# and rounds window corners. Both the installed compositor and its headless
+# fixtures use this dependency.
 wlroots_tree = 'subprojects/wlroots-0.20.2'
-applied_patch = wlroots_tree / 'scanout-transform.patch'
-current_patch = fs.read('subprojects/packagefiles/wlroots/scanout-transform.patch')
-if fs.exists(wlroots_tree) and (not fs.is_file(applied_patch) or fs.read(applied_patch) != current_patch)
-  error('Stale private wlroots extraction: move subprojects/wlroots-0.20.2 aside, then rerun Meson. See docs/CONTRIBUTING.md for the non-destructive refresh.')
-endif
+foreach wlroots_patch : ['scanout-transform.patch', 'rounded-corners.patch']
+  applied_patch = wlroots_tree / wlroots_patch
+  current_patch = fs.read('subprojects/packagefiles/wlroots' / wlroots_patch)
+  if fs.exists(wlroots_tree) and (not fs.is_file(applied_patch) or fs.read(applied_patch) != current_patch)
+    error('Stale private wlroots extraction: move subprojects/wlroots-0.20.2 aside, then rerun Meson. See docs/CONTRIBUTING.md for the non-destructive refresh.')
+  endif
+endforeach
 private_wlroots = subproject('wlroots', default_options: [
   'examples=false', 'backends=drm,libinput,x11', 'renderers=gles2,vulkan',
   'xwayland=enabled', 'session=enabled', 'color-management=enabled', 'libliftoff=enabled',
@@ -287,7 +290,7 @@ core = static_library(
   ['src/server.cpp', 'src/wlroots_bridge.cpp',
    'src/scene.cpp', 'src/scene_bridge.cpp', 'src/scene_blur.cpp', 'src/layer_scene.cpp', 'src/lock_scene.cpp', 'src/popup_grab.cpp', layer_server,
    'src/background_effect.cpp', background_effect_server, display_protocols['ext-background-effect-v1'][1],
-   'src/window_capture.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'] + blur_gpu_sources,
+   'src/window_capture.cpp', 'src/window_corners.cpp', 'src/render_assets.cpp', 'src/workspace_launch.cpp', 'src/workspace_runtime.cpp'] + blur_gpu_sources,
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server, pixman, threads, libdrm, libpng, turbojpeg, libwebp, pangocairo, glib] + gles_dependencies,
   cpp_args: jpeg_cpp_args,
@@ -403,6 +406,15 @@ cursor_layout_tests = executable(
 )
 test('part6-cursor-layout', cursor_layout_tests, suite: ['unit', 'part6'], timeout: 10,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '5.2,6.2,12.2b'},
+)
+
+window_corners_tests = executable(
+  'seaside-window-corners-tests', ['tests/unit/window_corners_test.cpp', 'src/window_corners.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: [gtest, wlroots, wayland_server, pixman, libdrm], install: false,
+)
+test('part4-window-corners', window_corners_tests, suite: ['unit', 'part4'], timeout: 10,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '4,12.2b'},
 )
 
 cursor_theme_tests = executable(
@@ -1200,6 +1212,10 @@ if grim.found()
     env: {'SEASIDE_TEST_PART': '6', 'SEASIDE_REQUIREMENTS': '10,12.2b'},
   )
 endif
+test('part4-rounded-corners', part4_fixture, args: ['rounded-corners'],
+  suite: ['integration', 'part4'], timeout: 20,
+  env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '4,12.2b'},
+)
 test('part4-application-titlebars', part4_fixture, args: ['titlebars'],
   suite: ['integration', 'part4'], timeout: 20,
   env: {'SEASIDE_TEST_PART': '4', 'SEASIDE_REQUIREMENTS': '4,8.1,12.2b'},

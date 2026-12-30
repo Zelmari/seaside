@@ -177,6 +177,19 @@ their own appearance setting can override the session preference. Set
 `[window].active_border_color` and `inactive_border_color` to quoted
 `"#RRGGBB"` hex colors.
 
+Set `[window].corner_radius` to round window corners, from 1 to 128 logical
+pixels. The default, 0, keeps them square. The window and its border round
+together, and the border follows the curve with a smooth edge. Without a border
+the edge of the window itself is not smoothed. Fullscreen and maximized windows
+stay square. The rounding works with every renderer. It applies to what Seaside
+shows on screen; screenshots and screen sharing of a single window keep its
+square corners. Menus and other popups of a window are not rounded.
+
+```toml
+[window]
+corner_radius = 10
+```
+
 ### Change the pointer
 
 Seaside includes a complete cursor set, also called `Seaside`. The packages

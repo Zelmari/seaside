@@ -33,8 +33,8 @@ source installation below install the default wallpaper and portal
 configuration. [Install Seaside](user-guide.md#install)
 
 The compositor and its fixtures link a private wlroots 0.20.2 with the scene
-transform-feedback patch in `subprojects/packagefiles`. Meson verifies and
-unpacks the bundled source archive offline. Its library installs under
+transform-feedback and rounded-corner patches in `subprojects/packagefiles`.
+Meson verifies and unpacks the bundled source archive offline. Its library installs under
 `lib/seaside/`; system wlroots packages and headers remain independently usable.
 The Arch build needs `glslang`, `vulkan-headers` and `hwdata` for this library.
 
