@@ -768,8 +768,14 @@ std::expected<Config, Diagnostic> parse_config(std::string_view text, std::strin
             }
         }
         if (auto *table = v.table(parsed, "clipboard", "clipboard")) {
-            v.keys(*table, {"history"}, "clipboard");
+            v.keys(*table, {"history", "persist", "persist_primary", "persist_max_mb"},
+                   "clipboard");
             v.boolean(*table, "history", "clipboard.history", config.clipboard.history);
+            v.boolean(*table, "persist", "clipboard.persist", config.clipboard.persist);
+            v.boolean(*table, "persist_primary", "clipboard.persist_primary",
+                      config.clipboard.persist_primary);
+            v.integer(*table, "persist_max_mb", "clipboard.persist_max_mb",
+                      config.clipboard.persist_max_mb, 1, 1024);
         }
         if (auto *table = v.table(parsed, "audio", "audio")) {
             v.keys(*table, {"default_output", "default_input"}, "audio");

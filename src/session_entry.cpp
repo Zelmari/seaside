@@ -10,6 +10,7 @@
 #include "output_capture.hpp"
 #include "satellite.hpp"
 #include "scene.hpp"
+#include "selection_keeper.hpp"
 #include "server.hpp"
 #include "service_retry.hpp"
 #include "session_activation.hpp"
@@ -153,6 +154,11 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             return false;
         }
         idle_->set_seat(input_->seat());
+        selections_ = seaside::SelectionKeeper::create(loop_, input_->seat(),
+                                                       selection_options(config.config));
+        if (!selections_) {
+            return false;
+        }
         auto capture = seaside::OutputCapture::create(server_.display());
         if (!capture) {
             return false;
@@ -207,6 +213,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         input_->set_inverse_scroll(config.config.input.mouse.scroll_direction ==
                                    seaside::ScrollDirection::inverse);
         input_->set_auto_center_on_lock(config.config.input.mouse.auto_center_on_lock);
+        selections_->set_options(selection_options(config.config)); // After any recovery.
         attaching_startup_ = false;
         const auto attach = [this](const seaside::OutputConfig::Output &output) {
             const auto &state = output.status;
@@ -901,7 +908,14 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         input_->set_inverse_scroll(candidate.input.mouse.scroll_direction ==
                                    seaside::ScrollDirection::inverse);
         input_->set_auto_center_on_lock(candidate.input.mouse.auto_center_on_lock);
+        selections_->set_options(selection_options(candidate));
         return {};
+    }
+
+    static seaside::SelectionKeeperOptions selection_options(const seaside::Config &config) {
+        return {.clipboard = config.clipboard.persist,
+                .primary = config.clipboard.persist_primary,
+                .max_bytes = static_cast<std::size_t>(config.clipboard.persist_max_mb) << 20};
     }
 
     void show_config_error(const seaside::Diagnostic &diagnostic) {
@@ -1704,6 +1718,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::SessionControl control_;
     std::unique_ptr<LiveConfig> config_;
     std::unique_ptr<seaside::IdlePower> idle_;
+    std::unique_ptr<seaside::SelectionKeeper> selections_;
     std::unique_ptr<seaside::Trace> trace_;
     std::unique_ptr<seaside::IpcServer> ipc_;
     seaside::ConfigStore browser_store_;

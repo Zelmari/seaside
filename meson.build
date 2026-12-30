@@ -537,7 +537,8 @@ bridge_version = run_command(bridge_program, '-version', check: false)
 bridge_patches = files('packaging/xwayland-bridge/data-control.patch',
   'packaging/xwayland-bridge/tearing-control.patch', 'packaging/xwayland-bridge/background-input.patch',
   'packaging/xwayland-bridge/active-window.patch',
-  'packaging/xwayland-bridge/unparented-popups.patch')
+  'packaging/xwayland-bridge/unparented-popups.patch',
+  'packaging/xwayland-bridge/selection-owner.patch')
 # Track each input so Meson rechecks even a user-supplied helper when a patch changes.
 patch_hashes = []
 foreach patch : bridge_patches
@@ -722,7 +723,7 @@ test('part6-cli', python, args: [files('tests/integration/test_seasidectl.py'), 
 )
 
 idle_foundation = static_library(
-  'seaside-idle-foundation', 'src/idle_power.cpp',
+  'seaside-idle-foundation', ['src/idle_power.cpp', 'src/selection_keeper.cpp'],
   include_directories: include_directories('src'),
   dependencies: [wlroots, wayland_server], install: false,
 )
@@ -736,6 +737,15 @@ idle_tests = executable(
 )
 test('part9-idle-power', idle_tests, suite: ['unit', 'part9'], timeout: 20,
   env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '9', 'SEASIDE_REQUIREMENTS': '7.4,11,12.2b'},
+)
+selection_keeper_tests = executable(
+  'seaside-selection-keeper-tests', 'tests/unit/selection_keeper_test.cpp',
+  include_directories: include_directories('src', 'tests/unit'),
+  dependencies: [gtest, wlroots, wayland_server],
+  link_with: [idle_foundation], install: false,
+)
+test('part12-selection-keeper', selection_keeper_tests, suite: ['unit', 'part12'], timeout: 30,
+  env: {'SEASIDE_GTEST': '1', 'SEASIDE_TEST_PART': '12'},
 )
 
 trace_foundation = static_library(
