@@ -18,6 +18,8 @@ inline constexpr auto methods_while_locked = std::to_array<std::string_view>({
     "query.version",
     "query.status",
     "events.subscribe",
+    // Nothing about windows either, and a lock screen may use the colors.
+    "query.colors",
 });
 
 inline constexpr auto events_while_locked = std::to_array<std::string_view>({
@@ -30,6 +32,7 @@ inline constexpr auto events_while_locked = std::to_array<std::string_view>({
     "config.recovered",
     "integration.failed",
     "integration.recovered",
+    "colors.changed",
 });
 
 // Switching consoles is not an action: see TtyInputObserver::locked_shortcut_pressed.

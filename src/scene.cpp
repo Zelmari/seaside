@@ -308,6 +308,10 @@ void Scene::set_border_colors(std::uint32_t active, std::uint32_t inactive) noex
     seaside_scene_set_border_colors(bridge_.get(), active, inactive);
 }
 
+void Scene::set_corner_radius(int radius) noexcept {
+    seaside_scene_set_corner_radius(bridge_.get(), radius);
+}
+
 void Scene::set_dark_appearance(bool dark) noexcept try {
     if (dark != appearance_->dark_appearance) {
         appearance_->dark_appearance = dark;
@@ -505,6 +509,10 @@ void Scene::publish_window_text(std::uint64_t id) noexcept {
 
 seaside_scene_window_metadata Scene::window_metadata(std::uint64_t id) noexcept {
     return seaside_scene_get_window_metadata(bridge_.get(), id);
+}
+
+pid_t Scene::window_pid(std::uint64_t id) noexcept {
+    return seaside_scene_window_pid(bridge_.get(), id);
 }
 
 bool Scene::window_at(double x, double y, seaside_scene_target &target) noexcept {

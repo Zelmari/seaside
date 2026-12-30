@@ -1,0 +1,191 @@
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index 444b38b..f419d5e 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -92,6 +92,11 @@ struct wlr_scene_tree {
+ 	struct wlr_scene_node node;
+ 
+ 	struct wl_list children; // wlr_scene_node.link
++
++	// Seaside: rounds the corners of every descendant buffer and rect to this
++	// box, in tree-local coordinates. A radius of zero disables it.
++	struct wlr_box rounded_clip_box;
++	float rounded_clip_radius, rounded_clip_margin;
+ };
+ 
+ /** The root scene-graph node. */
+@@ -702,6 +707,24 @@ struct wlr_scene_tree *wlr_scene_subsurface_tree_create(
+  *
+  * A NULL or empty clip will disable clipping
+  */
++/**
++ * Seaside: cut the corners of everything drawn below this tree to a rounded
++ * rectangle. The box is in the tree's local coordinates and the radius in
++ * logical pixels. Pixels whose centre lies further than radius + margin from
++ * the centre of a corner's curve are not drawn, do not occlude and leave what
++ * lies below visible. A NULL box or a radius of zero disables it. The nearest
++ * such tree above a node applies.
++ */
++void wlr_scene_tree_set_rounded_clip(struct wlr_scene_tree *tree,
++	const struct wlr_box *box, float radius, float margin);
++
++/**
++ * Seaside: remove the corners cut by the nearest rounded clip at or above
++ * this node from a region in layout coordinates. Returns false if none applies.
++ */
++bool wlr_scene_node_subtract_rounded_clip(struct wlr_scene_node *node,
++	pixman_region32_t *region);
++
+ void wlr_scene_subsurface_tree_set_clip(struct wlr_scene_node *node,
+ 	const struct wlr_box *clip);
+ 
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index 62a47bc..e94f521 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <wlr/backend.h>
+@@ -217,6 +218,30 @@ struct wlr_scene_tree *wlr_scene_tree_create(struct wlr_scene_tree *parent) {
+ typedef bool (*scene_node_box_iterator_func_t)(struct wlr_scene_node *node,
+ 	int sx, int sy, void *data);
+ 
++static void scene_node_update(struct wlr_scene_node *node,
++		pixman_region32_t *damage);
++
++void wlr_scene_tree_set_rounded_clip(struct wlr_scene_tree *tree,
++		const struct wlr_box *box, float radius, float margin) {
++	struct wlr_box next = {0};
++	if (box != NULL && radius > 0 && !wlr_box_empty(box)) {
++		next = *box;
++	} else {
++		radius = 0;
++	}
++	if (margin < 0 || radius == 0) {
++		margin = 0;
++	}
++	if (wlr_box_equal(&tree->rounded_clip_box, &next) &&
++			tree->rounded_clip_radius == radius && tree->rounded_clip_margin == margin) {
++		return;
++	}
++	tree->rounded_clip_box = next;
++	tree->rounded_clip_radius = radius;
++	tree->rounded_clip_margin = margin;
++	scene_node_update(&tree->node, NULL);
++}
++
+ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
+ 		scene_node_box_iterator_func_t iterator, void *user_data, int lx, int ly) {
+ 	if (!node->enabled) {
+@@ -579,6 +604,79 @@ static void restack_xwayland_surface(struct wlr_scene_node *node,
+ }
+ #endif
+ 
++static struct wlr_scene_tree *scene_node_rounded_clip_tree(struct wlr_scene_node *node) {
++	struct wlr_scene_tree *tree = node->type == WLR_SCENE_NODE_TREE ?
++		wlr_scene_tree_from_node(node) : node->parent;
++	for (; tree != NULL; tree = tree->node.parent) {
++		if (tree->rounded_clip_radius > 0 && !wlr_box_empty(&tree->rounded_clip_box)) {
++			return tree;
++		}
++	}
++	return NULL;
++}
++
++// The pixels of a box whose centre lies outside its rounded corners.
++static void rounded_corner_region(pixman_region32_t *corners, const struct wlr_box *box,
++		float radius, float margin) {
++	pixman_region32_init(corners);
++	float limit = (float)(box->width < box->height ? box->width : box->height) / 2;
++	if (radius > limit) {
++		radius = limit;
++	}
++	int rows = (int)ceilf(radius);
++	if (rows <= 0) {
++		return;
++	}
++	pixman_box32_t *rects = calloc((size_t)rows * 4, sizeof(*rects));
++	if (rects == NULL) {
++		return;
++	}
++	int count = 0;
++	for (int row = 0; row < rows; row++) {
++		float dy = radius - ((float)row + 0.5f);
++		if (dy <= 0) {
++			break;
++		}
++		float reach = radius + margin;
++		int cut = (int)ceilf(radius - sqrtf(reach * reach - dy * dy) - 0.5f);
++		if (cut <= 0) {
++			continue;
++		}
++		int top = box->y + row, bottom = box->y + box->height - row - 1;
++		int left = box->x, right = box->x + box->width;
++		rects[count++] = (pixman_box32_t){ left, top, left + cut, top + 1 };
++		rects[count++] = (pixman_box32_t){ right - cut, top, right, top + 1 };
++		rects[count++] = (pixman_box32_t){ left, bottom, left + cut, bottom + 1 };
++		rects[count++] = (pixman_box32_t){ right - cut, bottom, right, bottom + 1 };
++	}
++	if (count > 0) {
++		pixman_region32_fini(corners);
++		pixman_region32_init_rects(corners, rects, count);
++	}
++	free(rects);
++}
++
++bool wlr_scene_node_subtract_rounded_clip(struct wlr_scene_node *node,
++		pixman_region32_t *region) {
++	struct wlr_scene_tree *tree = scene_node_rounded_clip_tree(node);
++	int x, y;
++	if (tree == NULL || !wlr_scene_node_coords(&tree->node, &x, &y)) {
++		return false;
++	}
++	struct wlr_box box = tree->rounded_clip_box;
++	box.x += x;
++	box.y += y;
++	if (!pixman_region32_not_empty(region)) {
++		return true;
++	}
++	pixman_region32_t corners;
++	rounded_corner_region(&corners, &box, tree->rounded_clip_radius,
++		tree->rounded_clip_margin);
++	pixman_region32_subtract(region, region, &corners);
++	pixman_region32_fini(&corners);
++	return true;
++}
++
+ static bool scene_node_update_iterator(struct wlr_scene_node *node,
+ 		int lx, int ly, void *_data) {
+ 	struct scene_update_data *data = _data;
+@@ -590,11 +688,16 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
+ 	pixman_region32_union(&node->visible, &node->visible, data->visible);
+ 	pixman_region32_intersect_rect(&node->visible, &node->visible,
+ 		lx, ly, box.width, box.height);
++	// Cut corners are neither drawn nor occluding.
++	bool rounded = wlr_scene_node_subtract_rounded_clip(node, &node->visible);
+ 
+ 	if (data->calculate_visibility) {
+ 		pixman_region32_t opaque;
+ 		pixman_region32_init(&opaque);
+ 		scene_node_opaque_region(node, lx, ly, &opaque);
++		if (rounded) {
++			pixman_region32_intersect(&opaque, &opaque, &node->visible);
++		}
+ 		pixman_region32_subtract(data->visible, data->visible, &opaque);
+ 		pixman_region32_fini(&opaque);
+ 	}
+@@ -2087,6 +2190,11 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
+ 		return SCANOUT_INELIGIBLE;
+ 	}
+ 
++	if (scene_node_rounded_clip_tree(node) != NULL) {
++		// Scanout would show the corners.
++		return SCANOUT_INELIGIBLE;
++	}
++
+ 	if (state->committed & (WLR_OUTPUT_STATE_MODE |
+ 			WLR_OUTPUT_STATE_ENABLED |
+ 			WLR_OUTPUT_STATE_RENDER_FORMAT)) {

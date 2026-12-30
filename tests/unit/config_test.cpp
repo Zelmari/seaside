@@ -42,6 +42,7 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.window.gaps_outer, 10);
     EXPECT_EQ(value.window.gaps_inner, 5);
     EXPECT_EQ(value.window.border_width, 2);
+    EXPECT_EQ(value.window.corner_radius, 0);
     EXPECT_TRUE(value.window.titlebars);
     EXPECT_FALSE(value.window.allow_edge_drag);
     EXPECT_TRUE(value.window.float_fixed_size);
@@ -60,6 +61,11 @@ TEST_F(ConfigTest, CompiledDefaultsMatchApprovedValues) {
     EXPECT_EQ(value.input.mouse.sensitivity, 0.0);
     EXPECT_FALSE(value.input.mouse.auto_center_on_lock);
     EXPECT_EQ(value.idle.display_off_after_minutes, 15);
+    EXPECT_TRUE(value.idle.app_inhibitors);
+    EXPECT_TRUE(value.idle.media_keeps_awake);
+    EXPECT_TRUE(value.idle.games_keep_awake);
+    EXPECT_EQ(value.idle.game_app_ids, (std::vector<std::string>{"steam_app_*", "gamescope"}));
+    EXPECT_TRUE(value.idle.gamepad_activity);
     EXPECT_TRUE(value.render.direct_scanout);
     EXPECT_EQ(value.render.adaptive_sync, seaside::AdaptiveSync::off);
     EXPECT_EQ(value.render.tearing, seaside::TearingMode::client);
@@ -109,6 +115,46 @@ TEST_F(ConfigTest, ClipboardHistoryIsAnOnOffSetting) {
     EXPECT_FALSE(seaside::parse_config("[clipboard]\n").value().clipboard.history);
     EXPECT_FALSE(seaside::parse_config("[clipboard]\nhistory = 1\n"));
     EXPECT_FALSE(seaside::parse_config("[clipboard]\nsize = 5\n"));
+}
+
+TEST_F(ConfigTest, BorderColorsCanNameWallpaperColors) {
+    auto parsed = seaside::parse_config("[window]\nactive_border_color = 'colors:accent'\n"
+                                        "inactive_border_color = 'colors:accent_700'\n"
+                                        "[colors]\nenabled = false\n"
+                                        "templates = [{ input = '/a', output = '/b' }]\n");
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    EXPECT_EQ(parsed->window.active_border_role, "accent");
+    EXPECT_EQ(parsed->window.inactive_border_role, "accent_700");
+    // The fixed colors stay as the fallback.
+    EXPECT_EQ(parsed->window.active_border_color, 0xbfbfbfU);
+    EXPECT_FALSE(parsed->colors.enabled);
+    ASSERT_EQ(parsed->colors.templates.size(), 1U);
+    EXPECT_EQ(parsed->colors.templates[0].input, "/a");
+    EXPECT_EQ(parsed->colors.templates[0].output, "/b");
+    for (const auto *text : {"[window]\nactive_border_color = 'colors:nope'",
+                             "[colors]\ntemplates = [{ input = 'a', output = '/b' }]",
+                             "[colors]\ntemplates = [{ input = '/a' }]",
+                             "[colors]\ntemplates = [{ input = '/a', output = '/b', x = 1 }]",
+                             "[colors]\ntemplates = ['/a']"}) {
+        EXPECT_FALSE(seaside::parse_config(text)) << text;
+    }
+}
+
+TEST_F(ConfigTest, ClipboardPersistenceDefaultsToTheClipboardOnly) {
+    const auto defaults = seaside::parse_config("[clipboard]\n").value().clipboard;
+    EXPECT_TRUE(defaults.persist);
+    EXPECT_FALSE(defaults.persist_primary);
+    EXPECT_EQ(defaults.persist_max_mb, 16);
+    const auto set = seaside::parse_config("[clipboard]\npersist = false\npersist_primary = true\n"
+                                           "persist_max_mb = 64\n")
+                         .value()
+                         .clipboard;
+    EXPECT_FALSE(set.persist);
+    EXPECT_TRUE(set.persist_primary);
+    EXPECT_EQ(set.persist_max_mb, 64);
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\npersist = 1\n"));
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\npersist_max_mb = 0\n"));
+    EXPECT_FALSE(seaside::parse_config("[clipboard]\npersist_max_mb = 2048\n"));
 }
 
 TEST_F(ConfigTest, TearingModeReadsTheOldBoolAndPrefersTheNewKey) {
@@ -397,6 +443,7 @@ layout='scrolling'
 gaps_outer=21
 gaps_inner=22
 border_width=23
+corner_radius=14
 active_border_color='#00d0Ef'
 inactive_border_color='#123456'
 [appearance]
@@ -427,6 +474,11 @@ scroll_direction='inverse'
 auto_center_on_lock=true
 [idle]
 display_off_after_minutes=42
+app_inhibitors=false
+media_keeps_awake=false
+games_keep_awake=false
+game_app_ids=['steam_app_*', 'Deadlock*']
+gamepad_activity=false
 [render]
 direct_scanout=false
 adaptive_sync='always'
@@ -464,6 +516,7 @@ temperature_kelvin=6000
     EXPECT_EQ(c.window.gaps_outer, 21);
     EXPECT_EQ(c.window.gaps_inner, 22);
     EXPECT_EQ(c.window.border_width, 23);
+    EXPECT_EQ(c.window.corner_radius, 14);
     EXPECT_EQ(c.window.active_border_color, 0x00d0efU);
     EXPECT_EQ(c.window.inactive_border_color, 0x123456U);
     EXPECT_EQ(c.appearance.color_scheme, seaside::ColorScheme::light);
@@ -486,6 +539,11 @@ temperature_kelvin=6000
     EXPECT_EQ(c.input.mouse.scroll_direction, seaside::ScrollDirection::inverse);
     EXPECT_TRUE(c.input.mouse.auto_center_on_lock);
     EXPECT_EQ(c.idle.display_off_after_minutes, 42);
+    EXPECT_FALSE(c.idle.app_inhibitors);
+    EXPECT_FALSE(c.idle.media_keeps_awake);
+    EXPECT_FALSE(c.idle.games_keep_awake);
+    EXPECT_EQ(c.idle.game_app_ids, (std::vector<std::string>{"steam_app_*", "Deadlock*"}));
+    EXPECT_FALSE(c.idle.gamepad_activity);
     EXPECT_FALSE(c.render.direct_scanout);
     EXPECT_EQ(c.render.adaptive_sync, seaside::AdaptiveSync::always);
     EXPECT_EQ(c.render.tearing, seaside::TearingMode::off);
@@ -596,6 +654,9 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[window]\ngaps_outer=true",
         "[window]\ngaps_inner=1.0",
         "[window]\nborder_width='2'",
+        "[window]\ncorner_radius=-1",
+        "[window]\ncorner_radius=129",
+        "[window]\ncorner_radius=4.5",
         "[window]\nactive_border_color='#ffcc'",
         "[window]\ninactive_border_color='#12345z'",
         "[appearance]\ncolor_scheme='automatic'",
@@ -644,6 +705,13 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[render.blur]\npasses=0",
         "[render.blur]\npasses=5",
         "[idle]\ndisplay_off_after_minutes=1.0",
+        "[idle]\napp_inhibitors='yes'",
+        "[idle]\nmedia_keeps_awake=1",
+        "[idle]\ngames_keep_awake='true'",
+        "[idle]\ngamepad_activity=0",
+        "[idle]\ngame_app_ids='steam_app_*'",
+        "[idle]\ngame_app_ids=['']",
+        "[idle]\ngame_app_ids=[1]",
         "[render]\ndirect_scanout='true'",
         "[render]\nadaptive_sync=true",
         "[render]\nadaptive_sync='auto'",

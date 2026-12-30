@@ -11,6 +11,7 @@
 #include "scene_blur.hpp"
 #include "scene_blur_gles.hpp"
 #include "window_capture.hpp"
+#include "window_corners.hpp"
 #include "wlr_compat.hpp"
 #include "wlr_input_method_compat.hpp"
 #include "wlr_scene_compat.hpp"
@@ -128,6 +129,15 @@ struct seaside_scene_bridge {
     bool attached;
     bool titlebars;
     uint32_t active_border_color, inactive_border_color;
+    // Logical pixels; 0 keeps windows square.
+    int corner_radius;
+    struct corner_image {
+        seaside::CornerShape shape;
+        uint32_t rgb;
+        struct wlr_buffer *buffer;
+    };
+    // Borders of the same look share their corner pieces.
+    std::vector<corner_image> corner_images;
     bool direct_scanout, night_light;
     enum seaside_tearing_mode tearing_mode;
     int temperature_kelvin;
@@ -190,6 +200,10 @@ struct scene_view {
     struct seaside_blur_host *blur;
     struct wlr_scene_rect *fullscreen_background;
     struct wlr_scene_rect *borders[4];
+    // Rounded border corners, above the content so their soft inner edge
+    // covers its cut. The images are borrowed from the scene's cache.
+    struct wlr_scene_buffer *corners[4];
+    struct wlr_buffer *corner_images[4];
     struct wl_list link;
     struct wl_listener commit;
     struct wl_listener map;
@@ -3576,6 +3590,23 @@ void seaside_scene_set_border_colors(struct seaside_scene_bridge *scene, uint32_
     scene->inactive_border_color = inactive;
 }
 
+static void project_borders(struct scene_view *view);
+
+void seaside_scene_set_corner_radius(struct seaside_scene_bridge *scene, int radius) {
+    radius = std::max(radius, 0);
+    if (scene->corner_radius == radius) {
+        return;
+    }
+    scene->corner_radius = radius;
+    struct scene_view *view;
+    wl_list_for_each(view, &scene->views, link) {
+        // The content shape changes, and with it what lies behind it.
+        drop_window_blur(view);
+        project_borders(view);
+    }
+    blur_may_change(scene);
+}
+
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
                                      enum seaside_tearing_mode tearing, bool night_light,
                                      int temperature_kelvin) {
@@ -3764,10 +3795,13 @@ void seaside_scene_move_drag_icon(struct seaside_scene_bridge *scene, int x, int
     }
 }
 
+static void drop_corner_images(struct seaside_scene_bridge *scene);
+
 void seaside_scene_destroy(struct seaside_scene_bridge *scene) {
     if (scene) {
         seaside_scene_set_input_flush(scene, nullptr, nullptr, nullptr);
         detach(scene);
+        drop_corner_images(scene);
         delete scene;
     }
 }
@@ -4060,16 +4094,144 @@ static struct wlr_box border_bounds(const struct seaside_scene_window_placement 
     return intersection(clip, x, y, width, height);
 }
 
+static void drop_corner_images(struct seaside_scene_bridge *scene) {
+    for (auto &image : scene->corner_images) {
+        wlr_buffer_drop(image.buffer);
+    }
+    scene->corner_images.clear();
+}
+
+static struct wlr_buffer *corner_image(struct seaside_scene_bridge *scene,
+                                       const seaside::CornerShape &shape, uint32_t rgb) {
+    for (const auto &image : scene->corner_images) {
+        if (image.shape == shape && image.rgb == rgb) {
+            return image.buffer;
+        }
+    }
+    // Two colours, four corners and a few scales. More means stale sizes.
+    constexpr size_t cache_limit = 64;
+    if (scene->corner_images.size() >= cache_limit) {
+        drop_corner_images(scene);
+    }
+    struct wlr_buffer *buffer = seaside::create_corner_buffer(shape, rgb);
+    if (!buffer) {
+        return nullptr;
+    }
+    try {
+        scene->corner_images.push_back({shape, rgb, buffer});
+    } catch (...) {
+        wlr_buffer_drop(buffer);
+        return nullptr;
+    }
+    return buffer;
+}
+
+static bool ignore_corner_input(struct wlr_scene_buffer *, double *, double *) {
+    return false;
+}
+
+// The scale of the output that shows most of the window, for crisp corners.
+static float view_scale(const struct scene_view *view) {
+    const struct seaside_scene_rect box = view->placement.geometry;
+    float scale = 0;
+    int64_t best = -1;
+    const struct scene_output *output;
+    wl_list_for_each(output, &view->owner->outputs, link) {
+        int width, height;
+        wlr_output_effective_resolution(output->viewport->output, &width, &height);
+        const struct wlr_box shared = intersection(
+            seaside_scene_rect{output->viewport->x, output->viewport->y, width, height}, box.x,
+            box.y, box.width, box.height);
+        const int64_t area = (int64_t)shared.width * shared.height;
+        if (area > best) {
+            best = area;
+            scale = output->viewport->output->scale;
+        }
+    }
+    return scale > 0 ? scale : 1;
+}
+
+static void project_corner(struct scene_view *view, size_t corner, struct wlr_box piece,
+                           struct wlr_box bounds, const seaside::CornerShape &shape, uint32_t rgb) {
+    struct wlr_scene_buffer *node = view->corners[corner];
+    if (bounds.width <= 0 || bounds.height <= 0) {
+        if (node) {
+            wlr_scene_node_set_enabled(&node->node, false);
+        }
+        return;
+    }
+    struct wlr_buffer *image = corner_image(view->owner, shape, rgb);
+    if (!image) {
+        if (node) {
+            wlr_scene_node_set_enabled(&node->node, false);
+        }
+        fail(view->owner);
+        return;
+    }
+    if (!node) {
+        node = wlr_scene_buffer_create(view->tree, nullptr);
+        if (!node) {
+            fail(view->owner);
+            return;
+        }
+        node->point_accepts_input = ignore_corner_input;
+        view->corners[corner] = node;
+        wlr_scene_node_place_above(&node->node, &view->xdg_tree->node);
+    }
+    if (view->corner_images[corner] != image) {
+        view->corner_images[corner] = image;
+        wlr_scene_buffer_set_buffer(node, image);
+        seaside_scene_blur_mark_image(node, true);
+    }
+    const double scale = shape.scale;
+    const struct wlr_fbox source{(bounds.x - piece.x) * scale, (bounds.y - piece.y) * scale,
+                                 bounds.width * scale, bounds.height * scale};
+    wlr_scene_buffer_set_source_box(node, &source);
+    wlr_scene_buffer_set_dest_size(node, bounds.width, bounds.height);
+    const struct seaside_scene_rect box = view->placement.geometry;
+    wlr_scene_node_set_position(&node->node, clamp_coordinate((int64_t)bounds.x - box.x),
+                                clamp_coordinate((int64_t)bounds.y - box.y));
+    wlr_scene_node_set_enabled(&node->node, true);
+}
+
+static void hide_corners(struct scene_view *view) {
+    for (auto *corner : view->corners) {
+        if (corner) {
+            wlr_scene_node_set_enabled(&corner->node, false);
+        }
+    }
+}
+
+// Rounded corners for ordinary windows. Fullscreen and maximized ones fill
+// the screen and stay square.
+static int view_corner_radius(const struct scene_view *view, int border) {
+    const struct seaside_scene_window_placement *placement = &view->placement;
+    const struct seaside_scene_rect box = placement->geometry;
+    if (view->owner->corner_radius <= 0 || placement->fullscreen || placement->maximized ||
+        !has_viewport(box)) {
+        return 0;
+    }
+    const int64_t limit = (std::min<int64_t>(box.width, box.height) + 2 * (int64_t)border) / 2;
+    return (int)std::min<int64_t>(view->owner->corner_radius, limit);
+}
+
 static void project_borders(struct scene_view *view) {
     const struct seaside_scene_window_placement *placement = &drawn(view);
     const struct seaside_scene_rect clip =
         placement->tiled || has_viewport(placement->clip) ? placement->clip : placement->output;
     const struct seaside_scene_rect box = placement->geometry;
-    const int64_t width = placement->border_width;
+    const int64_t width = placement->border_width > 0 ? placement->border_width : 0;
+    const int radius = view_corner_radius(view, (int)width);
+    // The content inside the border follows the inner curve.
+    const struct wlr_box content{-view->xdg_tree->node.x, -view->xdg_tree->node.y, box.width,
+                                 box.height};
+    const auto cut = seaside::content_corner(radius, (int)width);
+    wlr_scene_tree_set_rounded_clip(view->xdg_tree, &content, cut.radius, cut.margin);
     if (width <= 0 || !has_viewport(box) || (!placement->unclipped_move && !has_viewport(clip))) {
         for (size_t side = 0; side < sizeof(view->borders) / sizeof(view->borders[0]); ++side) {
             project_border(view, side, wlr_box{});
         }
+        hide_corners(view);
         return;
     }
     const int64_t left = (int64_t)box.x - width;
@@ -4077,10 +4239,42 @@ static void project_borders(struct scene_view *view) {
     const int64_t right = (int64_t)box.x + box.width;
     const int64_t bottom = (int64_t)box.y + box.height;
     const int64_t span = box.width + 2 * width;
-    project_border(view, 0, border_bounds(placement, clip, left, top, span, width));
-    project_border(view, 1, border_bounds(placement, clip, left, bottom, span, width));
-    project_border(view, 2, border_bounds(placement, clip, left, box.y, width, box.height));
-    project_border(view, 3, border_bounds(placement, clip, right, box.y, width, box.height));
+    const int64_t height = box.height + 2 * width;
+    // Straight sides stop where the corner pieces start.
+    const int64_t inset = radius;
+    project_border(view, 0,
+                   border_bounds(placement, clip, left + inset, top, span - 2 * inset, width));
+    project_border(view, 1,
+                   border_bounds(placement, clip, left + inset, bottom, span - 2 * inset, width));
+    project_border(view, 2,
+                   border_bounds(placement, clip, left, top + inset, width, height - 2 * inset));
+    project_border(view, 3,
+                   border_bounds(placement, clip, right, top + inset, width, height - 2 * inset));
+    if (radius <= 0) {
+        hide_corners(view);
+        return;
+    }
+    const uint32_t rgb = placement->activated ? view->owner->active_border_color
+                                              : view->owner->inactive_border_color;
+    const float scale = view_scale(view);
+    const int64_t far_x = left + span - radius, far_y = top + height - radius;
+    const struct {
+        seaside::WindowCorner corner;
+        int64_t x, y;
+    } pieces[4] = {
+        {seaside::WindowCorner::top_left, left, top},
+        {seaside::WindowCorner::top_right, far_x, top},
+        {seaside::WindowCorner::bottom_left, left, far_y},
+        {seaside::WindowCorner::bottom_right, far_x, far_y},
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        const seaside::CornerShape shape{radius, (int)width, scale, pieces[i].corner};
+        const struct wlr_box piece{clamp_coordinate(pieces[i].x), clamp_coordinate(pieces[i].y),
+                                   radius, radius};
+        project_corner(view, i, piece,
+                       border_bounds(placement, clip, pieces[i].x, pieces[i].y, radius, radius),
+                       shape, rgb);
+    }
 }
 
 // A game that waits for a frame callback before each frame stops on the first
@@ -4818,6 +5012,16 @@ seaside_scene_get_window_metadata(struct seaside_scene_bridge *scene, uint64_t i
         .icon_revision = view->icon_revision,
         .identifier = seaside_window_capture_identifier(view->capture),
     };
+}
+
+pid_t seaside_scene_window_pid(struct seaside_scene_bridge *scene, uint64_t id) {
+    struct scene_view *view = find_view(scene, id);
+    if (!view || !view->toplevel->base->client) {
+        return 0;
+    }
+    pid_t pid = 0;
+    wl_client_get_credentials(view->toplevel->base->client->client, &pid, nullptr, nullptr);
+    return pid;
 }
 
 void seaside_scene_publish_window_text(struct seaside_scene_bridge *scene, uint64_t id) {

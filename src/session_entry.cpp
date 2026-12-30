@@ -3,13 +3,18 @@
 #include "build_info.hpp"
 #include "cursor_theme.hpp"
 #include "file_limit.hpp"
+#include "gamepad_activity.hpp"
+#include "idle_policy.hpp"
 #include "idle_power.hpp"
 #include "ipc_protocol.hpp"
 #include "lock_policy.hpp"
 #include "media_playback.hpp"
 #include "output_capture.hpp"
+#include "palette.hpp"
+#include "render_assets.hpp"
 #include "satellite.hpp"
 #include "scene.hpp"
+#include "selection_keeper.hpp"
 #include "server.hpp"
 #include "service_retry.hpp"
 #include "session_activation.hpp"
@@ -17,6 +22,7 @@
 #include "session_commands.hpp"
 #include "session_control.hpp"
 #include "session_environment.hpp"
+#include "session_idle.hpp"
 #include "session_lock.hpp"
 #include "session_portal.hpp"
 #include "session_preferences.hpp"
@@ -43,6 +49,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -99,6 +106,14 @@ seaside::LoadedConfig startup_defaults(seaside::Diagnostic error) {
             seaside::ConfigSource::defaults, std::move(error)};
 }
 
+// What the configuration worker prepares: the decoded wallpaper and, when
+// it is needed, its colors.
+struct PreparedConfig {
+    seaside::Wallpaper wallpaper;
+    bool has_palette = false;
+    std::shared_ptr<const seaside::Palette> palette;
+};
+
 struct Outcome {
     const char *failure_stage = nullptr;
     bool cleanup_failed = false;
@@ -128,6 +143,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     bool configure(seaside::LoadedConfig config, const seaside::ConfigStore &store,
                    seaside::Wallpaper wallpaper, std::string_view runtime) {
         wayland_socket_path_ = std::string(runtime) + "/" + std::string(socket_);
+        const char *cache = std::getenv("XDG_CACHE_HOME");
+        colors_directory_ = cache && cache[0] == '/'
+                                ? std::string(cache) + "/seaside/colors"
+                                : std::string(std::getenv("HOME")) + "/.cache/seaside/colors";
         auto trace = seaside::Trace::create(loop_, paths_.recovery.parent_path());
         if (!trace) {
             std::fprintf(stderr, "seaside: trace setup: %s\n", trace.error().c_str());
@@ -145,14 +164,16 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 return true;
             },
             [this](wlr_surface *surface) { return scene_.visible_output(surface); },
-            [this](wlr_output *output) {
-                // A hidden game must not keep a locked display on.
-                return !locked() && desktop_.fullscreen_inhibits_idle(output);
-            });
+            [this](wlr_output *output) { return keeps_awake(output); });
         if (!idle_) {
             return false;
         }
         idle_->set_seat(input_->seat());
+        selections_ = seaside::SelectionKeeper::create(loop_, input_->seat(),
+                                                       selection_options(config.config));
+        if (!selections_) {
+            return false;
+        }
         auto capture = seaside::OutputCapture::create(server_.display());
         if (!capture) {
             return false;
@@ -207,6 +228,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         input_->set_inverse_scroll(config.config.input.mouse.scroll_direction ==
                                    seaside::ScrollDirection::inverse);
         input_->set_auto_center_on_lock(config.config.input.mouse.auto_center_on_lock);
+        selections_->set_options(selection_options(config.config)); // After any recovery.
         attaching_startup_ = false;
         const auto attach = [this](const seaside::OutputConfig::Output &output) {
             const auto &state = output.status;
@@ -224,6 +246,11 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
         outputs_.set_primary();
 
+        if (config.config.colors.enabled) {
+            palette_ = std::make_shared<const seaside::Palette>(
+                seaside::wallpaper_palette(wallpaper.get()));
+            desktop_.set_palette(palette_);
+        }
         auto image = scene_.prepare_wallpaper(std::move(wallpaper));
         if (!image) {
             std::fputs("seaside: could not prepare startup wallpaper buffer\n", stderr);
@@ -235,7 +262,10 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             [path = paths_.user.string()](const seaside::Config &candidate,
                                           const seaside::Config &active)
                 -> std::expected<LiveConfig::Prepared, seaside::Diagnostic> {
-                if (candidate.wallpaper == active.wallpaper) {
+                const bool wallpaper = candidate.wallpaper != active.wallpaper;
+                const bool colors =
+                    candidate.colors.enabled && (wallpaper || !active.colors.enabled);
+                if (!wallpaper && !colors) {
                     return LiveConfig::Prepared{};
                 }
                 auto image = seaside::decode_wallpaper(candidate.wallpaper.path);
@@ -245,14 +275,21 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                     error.path = path;
                     return std::unexpected(std::move(error));
                 }
-                return *std::move(image);
+                auto prepared = std::make_shared<PreparedConfig>();
+                if (colors) {
+                    prepared->has_palette = true;
+                    prepared->palette = std::make_shared<const seaside::Palette>(
+                        seaside::wallpaper_palette(image->get()));
+                }
+                prepared->wallpaper = *std::move(image);
+                return prepared;
             },
             [this](const seaside::Config &active, const seaside::Config &candidate,
                    const LiveConfig::Prepared &prepared) {
                 return apply_config(active, candidate, prepared);
             },
-            [this](LiveConfig::Change change, const LiveConfig::Prepared &) {
-                config_changed(change);
+            [this](LiveConfig::Change change, const LiveConfig::Prepared &prepared) {
+                config_changed(change, prepared);
             });
         if (!live) {
             std::fprintf(stderr, "seaside: configuration watch: %s\n", live.error().c_str());
@@ -357,6 +394,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         log_applications_status();
         if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 2}); queue)
             browser_queue_ = std::move(*queue);
+        if (auto queue = seaside::WorkQueue::create(loop_, {.workers = 1, .max_tasks = 4}); queue)
+            colors_queue_ = std::move(*queue);
+        publish_colors();
         outputs_.on_adaptive_sync_changed([this] { publish(); });
         const auto accepts_requests = [this] { return ready_ && !ending() && !locked(); };
         window_list_ = seaside::WindowList::create(server_.display(), desktop_, accepts_requests);
@@ -387,6 +427,8 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
         desktop_.on_metadata([this](seaside::WindowId id) {
             window_list_->update_metadata(id);
+            // An app ID can name a game.
+            idle_->visibility_changed();
             if (ipc_ && !stopping_ && !locked()) {
                 control_.publish_metadata(*ipc_, id);
             }
@@ -432,12 +474,15 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         pipewire_retry_.stop();
         update_clipboard_history(false);
         browser_queue_.reset();
+        colors_queue_.reset();
         scene_.set_frame_observer(nullptr, nullptr);
         idle_->set_active(false);
         portal_.reset();
         systemd_.reset();
         pipewire_.reset();
         media_.reset();
+        idle_bus_.reset();
+        gamepads_.reset();
         power_.stop();
         if (activation_) {
             // Waiting for the private units also dispatches the Wayland loop.
@@ -787,6 +832,9 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                            {"width", info->width},
                            {"height", info->height}};
         }
+        if (method == "query.colors") {
+            return colors_json();
+        }
         if (method.starts_with("query.")) {
             publish_before(method);
             auto last_error = last_error_;
@@ -872,7 +920,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         std::optional<seaside::SceneImage> wallpaper;
         if (candidate.wallpaper != active.wallpaper) {
             auto pending = scene_.prepare_wallpaper(
-                std::static_pointer_cast<const seaside::PixelImage>(prepared));
+                std::static_pointer_cast<const PreparedConfig>(prepared)->wallpaper);
             if (!pending) {
                 return reject(
                     {{}, 0, 0, "wallpaper.path", "Could not allocate the wallpaper buffer"});
@@ -901,7 +949,14 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         input_->set_inverse_scroll(candidate.input.mouse.scroll_direction ==
                                    seaside::ScrollDirection::inverse);
         input_->set_auto_center_on_lock(candidate.input.mouse.auto_center_on_lock);
+        selections_->set_options(selection_options(candidate));
         return {};
+    }
+
+    static seaside::SelectionKeeperOptions selection_options(const seaside::Config &config) {
+        return {.clipboard = config.clipboard.persist,
+                .primary = config.clipboard.persist_primary,
+                .max_bytes = static_cast<std::size_t>(config.clipboard.persist_max_mb) << 20};
     }
 
     void show_config_error(const seaside::Diagnostic &diagnostic) {
@@ -954,8 +1009,59 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     }
 
     void apply_idle_timeout() {
-        idle_->set_timeout(
-            std::chrono::minutes(config_->transaction().active().idle.display_off_after_minutes));
+        const auto &idle = config_->transaction().active().idle;
+        idle_->set_timeout(std::chrono::minutes(idle.display_off_after_minutes));
+        if (!idle.gamepad_activity) {
+            gamepads_.reset();
+        } else if (!gamepads_) {
+            gamepads_ = seaside::GamepadActivity::start(loop_, [this] { input_activity(false); });
+            if (!gamepads_) {
+                std::fputs("seaside: could not watch game controllers\n", stderr);
+            }
+        }
+        idle_->visibility_changed();
+    }
+
+    // Whether something on this output keeps the displays on. A hidden game
+    // must not keep a locked display on, so nothing here counts while locked.
+    bool keeps_awake(wlr_output *output) {
+        if (locked()) {
+            return false;
+        }
+        if (desktop_.fullscreen_inhibits_idle(output)) {
+            return true;
+        }
+        const auto &idle = config_->transaction().active().idle;
+        if (idle.app_inhibitors && idle_bus_ && idle_bus_->inhibited()) {
+            return true;
+        }
+        std::set<pid_t> playing;
+        if (idle.media_keeps_awake && idle_bus_) {
+            playing = idle_bus_->playing();
+        }
+        if (!idle.games_keep_awake && playing.empty()) {
+            return false;
+        }
+        const seaside::IdleRules rules{.games = idle.games_keep_awake,
+                                       .game_app_ids = idle.game_app_ids,
+                                       .media = !playing.empty(),
+                                       .playing = &playing};
+        const auto bounds = desktop_.output_bounds(output);
+        for (const auto id : desktop_.visible_windows(output)) {
+            const auto view = desktop_.windows().view(id);
+            const auto metadata = scene_.window_metadata(id);
+            const seaside::IdleWindow window{
+                .app_id = metadata.app_id ? metadata.app_id : "",
+                .pid = playing.empty() ? 0 : scene_.window_pid(id),
+                .geometry = view.geometry,
+                .fullscreen = view.fullscreen,
+                .floating = !view.tiled && !view.maximized,
+            };
+            if (seaside::window_keeps_awake(rules, window, bounds)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void use_cursor(const seaside::Config::Cursor &requested) {
@@ -1151,6 +1257,66 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
         }
     }
 
+    seaside::PaletteSource colors_source() const {
+        const auto &active = config_->transaction().active();
+        seaside::PaletteSource source;
+        source.scheme = active.appearance.color_scheme;
+        if (active.wallpaper.path != seaside::Config{}.wallpaper.path) {
+            source.wallpaper = active.wallpaper.path;
+        }
+        return source;
+    }
+
+    IpcJson colors_json() const {
+        IpcJson result =
+            palette_ ? IpcJson::parse(seaside::palette_json_text(*palette_, colors_source()))
+                     : IpcJson{{"version", 1},
+                               {"wallpaper", nullptr},
+                               {"scheme", nullptr},
+                               {"colors", nullptr},
+                               {"dark", nullptr},
+                               {"light", nullptr},
+                               {"extracted", IpcJson::array()}};
+        result["enabled"] = palette_ != nullptr;
+        result["directory"] = colors_directory_;
+        return result;
+    }
+
+    // Writes the files on a worker and tells subscribers, when anything they
+    // show has changed.
+    void publish_colors() {
+        const auto &active = config_->transaction().active();
+        PublishedColors next{palette_, colors_source(), active.colors.templates};
+        if (colors_published_ && colors_published_->palette == next.palette &&
+            colors_published_->source.wallpaper == next.source.wallpaper &&
+            colors_published_->source.scheme == next.source.scheme &&
+            colors_published_->templates == next.templates) {
+            return;
+        }
+        colors_published_ = next;
+        ipc_->event("colors.changed", colors_json());
+        if (!palette_ || !colors_queue_) {
+            return;
+        }
+        const auto generation = ++colors_generation_;
+        auto submitted = colors_queue_->set_generation(generation);
+        if (submitted) {
+            submitted = colors_queue_->submit(
+                generation, colors_job_, 4 * 1024 * 1024,
+                [directory = colors_directory_, next = std::move(next)](std::stop_token) {
+                    for (const auto &problem : seaside::write_palette_files(
+                             directory, *next.palette, next.source, next.templates)) {
+                        std::fprintf(stderr, "seaside colors: %s\n", problem.c_str());
+                    }
+                    return seaside::WorkResult{};
+                },
+                [](seaside::WorkResult) {});
+        }
+        if (!submitted) {
+            std::fputs("seaside colors: could not schedule writing the color files\n", stderr);
+        }
+    }
+
     IpcJson power_status() const {
         const auto &profile = config_->transaction().active().power.profile;
         const auto &power = power_.status();
@@ -1160,9 +1326,16 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 {"state", power.state}};
     }
 
-    void config_changed(LiveConfig::Change change) {
+    void config_changed(LiveConfig::Change change, const LiveConfig::Prepared &prepared) {
         const auto &transaction = config_->transaction();
         if (change == LiveConfig::Change::committed) {
+            if (!transaction.active().colors.enabled) {
+                palette_.reset();
+            } else if (const auto *ready = static_cast<const PreparedConfig *>(prepared.get());
+                       ready && ready->has_palette) {
+                palette_ = ready->palette;
+            }
+            desktop_.set_palette(palette_);
             remember_adaptive_sync(transaction.active().render.adaptive_sync);
             apply_render_policy();
             apply_idle_timeout();
@@ -1178,6 +1351,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
                 ipc_->event("config.recovered", {{"source", "user"}});
             }
             ipc_->event("settings.changed", {{"revision", config_->revision()}});
+            publish_colors();
             publish();
         } else if (change == LiveConfig::Change::rejected && transaction.diagnostic()) {
             show_config_error(*transaction.diagnostic());
@@ -1492,12 +1666,16 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
             }
             settings_.reset();
             media_.reset();
+            idle_bus_.reset();
             bus_ = std::move(*replacement);
             bus_->on_lost([this] {
                 report_external_fault(StartupService::systemd_user,
                                       {ServiceFailure::disconnected, -ENOTCONN});
             });
             media_ = seaside::MediaPlayback::start(*bus_);
+            idle_bus_ =
+                seaside::IdleBus::start(*bus_, {.changed = [this] { idle_->visibility_changed(); },
+                                                .activity = [this] { input_activity(false); }});
         }
         if (!settings_) {
             settings_ = seaside::SettingsPortal::start(*bus_, appearance());
@@ -1704,6 +1882,7 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     seaside::SessionControl control_;
     std::unique_ptr<LiveConfig> config_;
     std::unique_ptr<seaside::IdlePower> idle_;
+    std::unique_ptr<seaside::SelectionKeeper> selections_;
     std::unique_ptr<seaside::Trace> trace_;
     std::unique_ptr<seaside::IpcServer> ipc_;
     seaside::ConfigStore browser_store_;
@@ -1711,11 +1890,26 @@ class Session : public seaside::TtyInputObserver, public seaside::TtyDrmObserver
     std::shared_ptr<seaside::WorkLifetime> browser_job_;
     std::unique_ptr<seaside::WorkQueue> browser_queue_;
     std::uint64_t browser_generation_ = 0;
+    // Null while [colors] is off.
+    std::shared_ptr<const seaside::Palette> palette_;
+    std::unique_ptr<seaside::WorkQueue> colors_queue_;
+    std::uint64_t colors_generation_ = 0;
+    // What the files and the last colors.changed event show.
+    struct PublishedColors {
+        std::shared_ptr<const seaside::Palette> palette;
+        seaside::PaletteSource source;
+        std::vector<seaside::Config::Colors::Template> templates;
+    };
+    std::optional<PublishedColors> colors_published_;
+    std::shared_ptr<seaside::WorkLifetime> colors_job_ = std::make_shared<seaside::WorkLifetime>();
+    std::string colors_directory_;
     IpcJson last_error_ = nullptr;
     seaside::TtyInput *input_ = nullptr;
     std::optional<seaside::OutputCapture> capture_;
     std::unique_ptr<seaside::SessionBus> bus_;
     std::unique_ptr<seaside::MediaPlayback> media_;
+    std::unique_ptr<seaside::IdleBus> idle_bus_;
+    std::unique_ptr<seaside::GamepadActivity> gamepads_;
     std::unique_ptr<seaside::SettingsPortal> settings_;
     seaside::PowerProfiles power_;
     std::unique_ptr<seaside::SystemdUserProbe> systemd_;
