@@ -606,12 +606,18 @@ def check_clipboard():
             proc.terminate()
         for proc in procs:
             proc.wait(timeout=5)
-    # With every owner gone, neither side keeps serving stale data.
+    # With every owner gone, Seaside keeps the clipboard ([clipboard] persist) but not the
+    # primary selection (persist_primary is off by default), and X11 can paste the kept copy.
+    settle(lambda: wl_read(False), w_text[0], "Seaside to keep the clipboard")
+    wait_for(lambda: wl_read(True) is None, "the primary selection to clear", timeout=5)
+    settle(lambda: (x11_read() or [None])[0], w_text[0], "X11 to read the kept clipboard")
+    # Clearing it drops the kept copy, so nothing stale is served.
+    subprocess.run(["wl-copy", "--clear"], timeout=5)
     wait_for(lambda: subprocess.run(["wl-paste", "--list-types"], capture_output=True).returncode != 0,
              "the Wayland clipboard to clear", timeout=5)
     if ctl("focus") != focus_before:
         raise AssertionError("keyboard focus changed during the transfers")
-    return "both selections, both directions, owner replacement and clearing"
+    return "both selections, both directions, owner replacement, keeping and clearing"
 
 
 @check("IPC: a stalled event subscriber does not hold up the session")
