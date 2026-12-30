@@ -71,6 +71,9 @@ class WindowManager final {
     bool set_size_limits(WindowId id, int min_width, int min_height, int max_width, int max_height);
     WindowView view(WindowId id) const;
     WindowFlags window_flags(WindowId id) const;
+    // Grows each time the window gets the keyboard. Null until it has had it
+    // since it was mapped. Higher means more recently used.
+    std::optional<std::uint64_t> last_focused(WindowId id) const;
     std::optional<WindowId> parent(WindowId id) const;
     bool is_descendant(WindowId id, WindowId ancestor) const;
     WindowId transient_root(WindowId id) const;

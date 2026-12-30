@@ -669,12 +669,19 @@ No parameters. Command: `seasidectl windows`
 | `windows[].pinned` | boolean | Whether it stays visible on every workspace of its monitor |
 | `windows[].always_on_top` | boolean | Whether it stays above other windows |
 | `windows[].attention` | boolean | Whether the app asked for attention and you have not looked yet |
+| `windows[].last_focused` | integer or null | When the window last had the keyboard. A higher number means more recently. Null if it has not had the keyboard since it was mapped. |
 
 `sandbox` has two fields: `engine`, such as `org.flatpak`, and `app_id`, the
 name the sandbox knows the app by. The sandbox sets them, so the app cannot fake
 them, unlike the `app_id` of the window. A null `sandbox` does not prove that an
 app is not sandboxed. A sandboxed app that connects over X11 is not recognised,
 for example.
+
+Sort by `last_focused`, highest first, for the order of a window switcher such
+as Alt+Tab. The numbers only compare with each other. After a
+[`window.focused`](#windowfocused) event, the window it names is the most
+recent one: no `window.changed` event is sent for this field. See
+[Alt+Tab in a shell](user-guide.md#alttab-in-a-shell).
 
 ```json
 {"v":1,"id":7,"method":"query.windows","params":{}}
@@ -697,7 +704,8 @@ for example.
   "maximized":false,
   "pinned":false,
   "always_on_top":false,
-  "attention":false}]}}
+  "attention":false,
+  "last_focused":41}]}}
 ```
 
 ### `query.window_icon`
@@ -1835,7 +1843,8 @@ The same window can appear and disappear several times.
   "maximized":false,
   "pinned":false,
   "always_on_top":false,
-  "attention":false}}
+  "attention":false,
+  "last_focused":null}}
 ```
 
 ### `window.unmapped`

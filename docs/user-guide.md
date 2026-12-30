@@ -880,6 +880,36 @@ Seaside. For example, add Waybar's workspace buttons to
 - **Who can use it.** The same programs as the
   [window list](#taskbars-and-docks).
 
+### Alt+Tab in a shell
+
+A shell such as Minnow or Quickshell can draw its own window switcher. Bind
+Alt+Tab to a command of the shell instead of `cycle_focus_mru`, for Minnow:
+
+```toml
+"Alt+Tab" = "exec minnowctl call switcher"
+"Alt+Shift+Tab" = "exec minnowctl call switcher-back"
+```
+
+The shell decides what `switcher` and `switcher-back` do.
+
+- **Which windows, in which order.** [`query.windows`](ipc.md#querywindows)
+  lists every window with its workspace and monitor. Sort by `last_focused`,
+  highest first, to put the window you used last first. After that, a
+  [`window.focused`](ipc.md#windowfocused) event makes its window the most
+  recent one.
+- **Pictures.** Each row has an `identifier`, the window's ID in
+  `ext_foreign_toplevel_list_v1`. Capture it with
+  `ext_foreign_toplevel_image_capture_source_manager_v1` and
+  `ext_image_copy_capture_manager_v1`. This works for windows on hidden
+  workspaces too.
+- **Hold Alt, press Tab.** Open the switcher as a layer surface that takes the
+  keyboard. Seaside still runs the binding each time Tab is pressed while Alt is
+  held, so make the command move to the next window when the switcher is
+  already open. The switcher gets the release of Alt: focus the chosen window
+  then, with `action.window_focus` or the window list protocol. Alt may already
+  be up when the switcher gets the keyboard, so check the modifiers it gets
+  with the keyboard too.
+
 ### Blur behind bars and menus
 
 A see-through bar, menu or window can ask Seaside to blur what is behind it
