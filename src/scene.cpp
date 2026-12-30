@@ -327,6 +327,22 @@ void Scene::set_render_policy(bool direct_scanout, seaside_tearing_mode tearing,
                                     temperature_kelvin);
 }
 
+void Scene::set_animations(const seaside_scene_animations &animations) noexcept {
+    seaside_scene_set_animations(bridge_.get(), &animations);
+}
+
+void Scene::begin_workspace_switch(seaside_scene_rect output, int direction) noexcept {
+    seaside_scene_begin_workspace_switch(bridge_.get(), output, direction);
+}
+
+void Scene::end_workspace_switch() noexcept {
+    seaside_scene_end_workspace_switch(bridge_.get());
+}
+
+bool Scene::animating() const noexcept {
+    return seaside_scene_animating(bridge_.get());
+}
+
 void Scene::set_blur(bool enabled, double strength, int passes) noexcept {
     seaside_scene_set_blur(bridge_.get(), enabled, strength, passes);
 }

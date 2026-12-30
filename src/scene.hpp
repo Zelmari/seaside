@@ -54,6 +54,10 @@ class Scene final {
     void set_render_policy(bool direct_scanout, seaside_tearing_mode tearing, bool night_light,
                            int temperature_kelvin) noexcept;
     void set_blur(bool enabled, double strength, int passes) noexcept;
+    void set_animations(const seaside_scene_animations &animations) noexcept;
+    void begin_workspace_switch(seaside_scene_rect output, int direction) noexcept;
+    void end_workspace_switch() noexcept;
+    bool animating() const noexcept;
     void set_failure_handler(seaside_scene_failure_fn callback, void *data) noexcept;
     void set_frame_observer(seaside_scene_frame_fn callback, void *data) noexcept;
     void set_before_frame(seaside_scene_before_frame_fn callback, void *data) noexcept;

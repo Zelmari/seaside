@@ -33,6 +33,8 @@ enum class FullscreenAspect { preserve, stretch };
 enum class ColorScheme { dark, light };
 enum class ScrollDirection { normal, inverse };
 enum class PowerProfile { saver, balanced, performance };
+enum class AnimationCurve { linear, ease_out_cubic, ease_out_quint, ease_out_expo };
+enum class WorkspaceAnimation { slide, slide_vertical, fade };
 
 struct Resolution {
     std::int32_t width = 0;
@@ -189,6 +191,17 @@ struct Config {
         } blur;
         bool operator==(const Render &) const = default;
     } render;
+    struct Animations {
+        bool enabled = false;
+        // Higher is faster: durations are divided by it.
+        double speed = 1.0;
+        std::uint32_t duration_ms = 180;
+        // Unset follows duration_ms.
+        std::optional<std::uint32_t> window_ms, layout_ms, workspace_ms;
+        AnimationCurve curve = AnimationCurve::ease_out_cubic;
+        WorkspaceAnimation workspace = WorkspaceAnimation::slide;
+        bool operator==(const Animations &) const = default;
+    } animations;
     struct NightLight {
         bool enabled = false;
         std::int32_t temperature_kelvin = 4500;

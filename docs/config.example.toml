@@ -230,6 +230,28 @@ strength = 0.5
 # Number of blur passes, 1..4. More passes can increase rendering cost.
 passes = 2
 
+[animations]
+# Smooth window, layout and workspace changes, like Hyprland or niri.
+# Off by default. Only the drawing moves: focus, clicks and layout change at once.
+# Fullscreen games, the lock screen and the pointer's own drags never animate.
+enabled = false
+# Speed multiplier, 0.1..10. 2.0 plays everything twice as fast.
+speed = 1.0
+# Base duration in milliseconds, 0..2000. 0 turns animations off.
+duration_ms = 180
+# Per-kind durations, 0..2000; each defaults to duration_ms and 0 turns that kind off.
+# window_ms: open and close (fade and slight zoom).
+# layout_ms: tiles moving, resizing, scrolling, maximize, fullscreen and
+# floating windows moved or resized from the keyboard.
+# workspace_ms: workspace switches.
+# window_ms = 180
+# layout_ms = 180
+# workspace_ms = 180
+# "ease-out-cubic" (default), "ease-out-quint", "ease-out-expo" (snappiest) or "linear".
+curve = "ease-out-cubic"
+# Workspace switch: "slide" (default, sideways), "slide-vertical" or "fade".
+workspace = "slide"
+
 [night_light]
 # false (default) or true; manual global hardware-only night light.
 # No schedule, per-monitor setting or GPU post-processing fallback.

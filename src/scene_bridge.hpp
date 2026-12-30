@@ -125,6 +125,8 @@ struct seaside_scene_window_placement {
     bool unconstrained_restore;
     bool interactive_resize;
     bool unclipped_move;
+    /* Show the new geometry at once, as while the pointer drags a window. */
+    bool instant;
 };
 
 struct seaside_scene_target {
@@ -177,6 +179,38 @@ void seaside_scene_set_corner_radius(struct seaside_scene_bridge *scene, int rad
 void seaside_scene_set_render_policy(struct seaside_scene_bridge *scene, bool direct_scanout,
                                      enum seaside_tearing_mode tearing, bool night_light,
                                      int temperature_kelvin);
+enum seaside_scene_animation_curve {
+    SEASIDE_ANIMATION_LINEAR,
+    SEASIDE_ANIMATION_EASE_OUT_CUBIC,
+    SEASIDE_ANIMATION_EASE_OUT_QUINT,
+    SEASIDE_ANIMATION_EASE_OUT_EXPO,
+};
+
+enum seaside_scene_workspace_animation {
+    SEASIDE_WORKSPACE_SLIDE,
+    SEASIDE_WORKSPACE_SLIDE_VERTICAL,
+    SEASIDE_WORKSPACE_FADE,
+};
+
+/* Durations in milliseconds before the speed multiplier. Zero turns that
+ * kind off. Only the drawing animates: input, focus and layout do not wait. */
+struct seaside_scene_animations {
+    bool enabled;
+    double speed;
+    uint32_t window_ms, layout_ms, workspace_ms;
+    enum seaside_scene_animation_curve curve;
+    enum seaside_scene_workspace_animation workspace;
+};
+
+void seaside_scene_set_animations(struct seaside_scene_bridge *scene,
+                                  const struct seaside_scene_animations *animations);
+/* Brackets the placements for a workspace switch on one output. direction is
+ * positive when the new workspace follows the old one. */
+void seaside_scene_begin_workspace_switch(struct seaside_scene_bridge *scene,
+                                          struct seaside_scene_rect output, int direction);
+void seaside_scene_end_workspace_switch(struct seaside_scene_bridge *scene);
+/* Whether any window is still animating. */
+bool seaside_scene_animating(const struct seaside_scene_bridge *scene);
 void seaside_scene_set_blur(struct seaside_scene_bridge *scene, bool enabled, double strength,
                             int passes);
 typedef void (*seaside_scene_failure_fn)(void *data);

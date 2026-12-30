@@ -489,6 +489,15 @@ overlays_over_fullscreen=true
 enabled=true
 strength=0.75
 passes=4
+[animations]
+enabled=true
+speed=2.5
+duration_ms=120
+window_ms=90
+layout_ms=0
+workspace_ms=300
+curve='ease-out-expo'
+workspace='slide-vertical'
 [night_light]
 enabled=true
 temperature_kelvin=6000
@@ -543,6 +552,14 @@ temperature_kelvin=6000
     EXPECT_TRUE(c.render.blur.enabled);
     EXPECT_EQ(c.render.blur.strength, 0.75);
     EXPECT_EQ(c.render.blur.passes, 4);
+    EXPECT_TRUE(c.animations.enabled);
+    EXPECT_EQ(c.animations.speed, 2.5);
+    EXPECT_EQ(c.animations.duration_ms, 120U);
+    EXPECT_EQ(c.animations.window_ms, 90U);
+    EXPECT_EQ(c.animations.layout_ms, 0U);
+    EXPECT_EQ(c.animations.workspace_ms, 300U);
+    EXPECT_EQ(c.animations.curve, seaside::AnimationCurve::ease_out_expo);
+    EXPECT_EQ(c.animations.workspace, seaside::WorkspaceAnimation::slide_vertical);
     EXPECT_TRUE(c.night_light.enabled);
     EXPECT_EQ(c.night_light.temperature_kelvin, 6000);
     ASSERT_EQ(c.keybinds.size(), 1U);
@@ -553,10 +570,25 @@ temperature_kelvin=6000
         seaside::AdaptiveSync::fullscreen);
 }
 
+TEST_F(ConfigTest, AnimationsAreOffAndFastByDefault) {
+    const auto defaults = seaside::default_config().animations;
+    EXPECT_FALSE(defaults.enabled);
+    EXPECT_EQ(defaults.speed, 1.0);
+    EXPECT_EQ(defaults.duration_ms, 180U);
+    EXPECT_FALSE(defaults.window_ms || defaults.layout_ms || defaults.workspace_ms);
+    EXPECT_EQ(defaults.curve, seaside::AnimationCurve::ease_out_cubic);
+    EXPECT_EQ(defaults.workspace, seaside::WorkspaceAnimation::slide);
+    const auto parsed = seaside::parse_config("[animations]\nenabled=true\nworkspace='fade'");
+    ASSERT_TRUE(parsed);
+    EXPECT_TRUE(parsed->animations.enabled);
+    EXPECT_EQ(parsed->animations.duration_ms, 180U);
+    EXPECT_EQ(parsed->animations.workspace, seaside::WorkspaceAnimation::fade);
+}
+
 TEST_F(ConfigTest, EveryTableRejectsUnknownFields) {
     for (auto table : {"autostart", "wallpaper", "window", "appearance", "audio", "power",
                        "workspaces", "monitors", "dwindle", "scrolling", "input", "input.mouse",
-                       "idle", "render", "render.blur", "night_light"}) {
+                       "idle", "render", "render.blur", "animations", "night_light"}) {
         const std::string text = "[" + std::string(table) + "]\nunknown_setting=1";
         SCOPED_TRACE(text);
         auto parsed = seaside::parse_config(text);
@@ -687,6 +719,15 @@ TEST_F(ConfigTest, WrongTypesUnknownFieldsAndInvalidEnumsAreRejected) {
         "[render]\nfullscreen_aspect='cover'",
         "[render]\noverlays_over_fullscreen='true'",
         "[render]\nexplicit_sync=false",
+        "[animations]\nenabled='true'",
+        "[animations]\nspeed=0",
+        "[animations]\nspeed=10.5",
+        "[animations]\nduration_ms=-1",
+        "[animations]\nduration_ms=2001",
+        "[animations]\nduration_ms=180.0",
+        "[animations]\nwindow_ms=2001",
+        "[animations]\ncurve='bounce'",
+        "[animations]\nworkspace='zoom'",
         "[night_light]\nenabled=0",
         "[night_light]\ntemperature_kelvin=4500.0",
         "keybinds=[]",
