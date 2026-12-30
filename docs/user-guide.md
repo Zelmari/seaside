@@ -428,6 +428,29 @@ The setting updates open windows when you save the file. Set it to `true`
 to restore app-drawn title bars. Seaside's focus border is controlled by
 `border_width`. Apps that draw a header as part of their content can keep it.
 
+### Paste after closing the app
+
+What you copy stays pasteable after you close the app you copied it from, as
+long as you have not copied something else since. On plain Wayland and X11, the
+copy goes away with its app. Seaside instead takes its own copy of the text,
+one image (PNG if the app offers it) and copied files each time you copy, and
+offers that once the app is gone. It does this for Wayland and X11 apps alike.
+
+The copy stays in memory only. Seaside leaves out copies that a password manager
+marks as private, as KeePassXC does, and an app that clears the clipboard
+clears it for good. A copy larger than `persist_max_mb` in total keeps only the
+types that fit.
+
+```toml
+[clipboard]
+persist = true          # Keep the clipboard (default)
+persist_primary = false # Also keep the middle-click selection
+persist_max_mb = 16     # Most a single copy may hold, from 1 to 1024
+```
+
+The primary selection, the text you select and paste with the middle mouse
+button, changes every time you select something. It is not kept by default.
+
 ### Keep a clipboard history
 
 Clipboard history is off by default. Press Super+V and choose **Turn on
@@ -781,7 +804,8 @@ asked for exclusive keyboard use.
 - **Clipboard.** Local Wayland clients running as your user, except
   [sandboxed apps](#sandboxed-apps), can read and replace clipboard and primary
   selections in the background. Use `wl-copy` and
-  `wl-paste` for command-line transfers. Seaside can
+  `wl-paste` for command-line transfers. Seaside keeps a copy
+  [after its app closes](#paste-after-closing-the-app) and can
   [keep a history](#keep-a-clipboard-history). A background X11 app can also
   exchange either selection with a Wayland app while your current window keeps
   keyboard focus. For example, text copied with `xclip -selection clipboard`

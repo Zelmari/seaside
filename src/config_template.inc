@@ -79,6 +79,15 @@ default_browser = "firefox"
 # Keeps the last 50 texts in memory, not in a file on disk. Turning it off or
 # exiting Seaside deletes them, and so does `seaside-clipboard clear`.
 history = false
+# Keep what you copied pasteable after the app you copied it from closes: true
+# (default), or false. Seaside keeps text, one image and copied files, in memory
+# only, and leaves out copies that a password manager marks as private.
+persist = true
+# The same for the primary selection, the text you select to paste with the
+# middle mouse button: true, or false (default).
+persist_primary = false
+# The most one copy may hold, in MiB, from 1 to 1024. Larger types are left out.
+persist_max_mb = 16
 
 [audio]
 # Run `wpctl get-volume @DEFAULT_AUDIO_SINK@` to see the current playback volume.

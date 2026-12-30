@@ -104,6 +104,10 @@ struct Config {
     } applications;
     struct Clipboard {
         bool history = false;
+        // Seaside keeps a copy of what was copied, to offer once its app closes.
+        bool persist = true;
+        bool persist_primary = false;
+        std::int32_t persist_max_mb = 16;
         bool operator==(const Clipboard &) const = default;
     } clipboard;
     struct Audio {
