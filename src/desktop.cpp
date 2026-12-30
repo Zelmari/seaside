@@ -76,8 +76,9 @@ Desktop::Desktop(Scene &scene, const Config &config)
     : scene_(scene), windows_(config, /*track_keyboard_focus=*/true), bindings_(config.keybinds),
       fullscreen_aspect_(config.render.fullscreen_aspect) {
     scene_.set_titlebars(config.window.titlebars);
-    scene_.set_border_colors(config.window.active_border_color,
-                             config.window.inactive_border_color);
+    border_ = config.window;
+    color_scheme_ = config.appearance.color_scheme;
+    apply_border_colors();
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
     scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
     scene_.set_window_handler(on_window, this);
@@ -251,6 +252,19 @@ void Desktop::set_primary_output(std::string_view id) noexcept try {
     fail();
 }
 
+void Desktop::set_palette(std::shared_ptr<const Palette> palette) noexcept {
+    palette_ = std::move(palette);
+    apply_border_colors();
+}
+
+void Desktop::apply_border_colors() noexcept {
+    scene_.set_border_colors(resolve_color(border_.active_border_color, border_.active_border_role,
+                                           palette_.get(), color_scheme_),
+                             resolve_color(border_.inactive_border_color,
+                                           border_.inactive_border_role, palette_.get(),
+                                           color_scheme_));
+}
+
 void Desktop::apply_config(const Config &config) noexcept try {
     auto bindings = config.keybinds;
     if (config.window.allow_edge_drag != windows_.allow_edge_drag()) {
@@ -263,8 +277,9 @@ void Desktop::apply_config(const Config &config) noexcept try {
     }
     fullscreen_aspect_ = config.render.fullscreen_aspect;
     scene_.set_titlebars(config.window.titlebars);
-    scene_.set_border_colors(config.window.active_border_color,
-                             config.window.inactive_border_color);
+    border_ = config.window;
+    color_scheme_ = config.appearance.color_scheme;
+    apply_border_colors();
     scene_.set_dark_appearance(config.appearance.color_scheme == ColorScheme::dark);
     scene_.set_overlays_over_fullscreen(config.render.overlays_over_fullscreen);
     if (windows_.apply_layout_config(config)) {

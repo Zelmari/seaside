@@ -95,6 +95,7 @@ constexpr std::array methods{
     Method{"query.adaptive_sync"},
     Method{"query.tearing"},
     Method{"query.settings"},
+    Method{"query.colors"},
     Method{"action.focus", direction},
     Method{"action.cycle_focus_mru"},
     Method{"action.workspace_select", workspace},

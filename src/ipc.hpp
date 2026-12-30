@@ -47,6 +47,7 @@ inline constexpr auto ipc_event_names = std::to_array<std::string_view>({
     "integration.failed",
     "integration.recovered",
     "session.lock_changed",
+    "colors.changed",
 });
 // Each listener keeps its choice of events in a 64-bit mask.
 static_assert(ipc_event_names.size() <= 64);
